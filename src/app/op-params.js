@@ -295,7 +295,8 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'peck', label: 'Peck depth (mm)', min: 0, ops: ['drill'],
-        hint: '0 drills in one go (G81); above 0 pecks and clears chips (G83)',
+        hint: '0 drills in one go (G81) up to 5× the drill diameter and pecks one diameter '
+          + 'at a time beyond that; above 0 pecks at that depth and clears chips (G83)',
       },
       {
         key: 'spotDiameter', label: 'Spot across (mm)', min: 0, step: 0.1, ops: ['spot'],
@@ -439,6 +440,18 @@ export const OP_PARAM_GROUPS = [
           + 'one already took off, so a second cutter only visits what the '
           + 'first could not reach. They have to have been generated for this '
           + 'to know what they did.',
+        // A raster and a scallop pass are the ones that go over the faces
+        // themselves, so for them it is a question of height: a surface the
+        // passes above left at the height this one would cut it needs nothing.
+        // A facing pass above is always left out, with or without the switch
+        // (engine/rest.js FINISHES_FLATS).
+        hintFor: (op) => (op.type === 'parallel3d' || op.type === 'scallop'
+          ? 'Rest machining: leave out the surfaces the operations above this one '
+            + 'already left at the height this pass would cut them — a floor the '
+            + 'roughing took to size — and the ground they cleared. A facing pass '
+            + 'above is always left out. They have to have been generated for this '
+            + 'to know what they did.'
+          : null),
       },
       {
         key: 'finishPasses', label: 'Finish passes', step: 1, min: 0, max: 20,

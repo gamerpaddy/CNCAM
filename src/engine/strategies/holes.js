@@ -23,6 +23,23 @@ import { tipAngleOf, fluteLengthOf, shankWidthBetween } from '../tool-geometry.j
 import { findHoles, findBosses, orderHoles, roomAroundHole } from './drill.js';
 
 /**
+ * How much narrower than a cutter an opening may measure and still let it down,
+ * as a share of the opening. A round hole in a mesh is a polygon whose corners
+ * are on the circle and whose flats are inside it, and the room is measured to
+ * a flat: 0.2% short at 48 sides, 0.9% at 24.
+ */
+const FLATS_OF_A_CIRCLE = 0.01;
+
+/**
+ * How many cutters across a thread may be before a thread mill asked to do
+ * every hole is probably being asked to do one it was not meant for. A ⌀5 mill
+ * threads an M6 or an M12 as a matter of course; it does not usually thread a
+ * ⌀40 bore as M41, and that is what "every hole it fits down" came to on a part
+ * with one.
+ */
+const WIDE_THREAD = 4;
+
+/**
  * How much smaller than the thread the hole is, as a share of the pitch.
  *
  * The tapping-drill rule every workshop uses is *nominal minus the pitch*: an
@@ -122,7 +139,7 @@ export function generateSpot({
   }
 
   const wanted = params.spotDiameter > 0 ? params.spotDiameter : 0;
-  const { holes, topZ } = holesFor(cl, {
+  const { holes: found, topZ } = holesFor(cl, {
     mesh,
     tool,
     params,
@@ -134,7 +151,7 @@ export function generateSpot({
     radiusUsed: Math.max(wanted, 1) / 2,
     what: '',
   });
-  if (holes.length === 0) return cl.finish();
+  if (found.length === 0) return cl.finish();
 
   const half = (angle * Math.PI) / 360;
   const clearance = params.clearanceHeight;
@@ -148,23 +165,50 @@ export function generateSpot({
   // A hole at the bottom of a pocket is reached through the pocket: a cutter
   // wider than the way down stops on the rim, and the program is a spot in the air.
   const partTop = computeBounds(mesh.positions).max[2];
-  const topmost = new Map();     // the spot goes down to the highest hole on a centre
-  for (const h of holes) {
-    const key = `${Math.round(h.cx / 0.05)},${Math.round(h.cy / 0.05)}`;
+  const keyOf = (h) => `${Math.round(h.cx / 0.05)},${Math.round(h.cy / 0.05)}`;
+  const topmost = new Map();     // the highest hole on a centre
+  for (const h of found) {
+    const key = keyOf(h);
     if (!topmost.has(key) || h.top > topmost.get(key).top) topmost.set(key, h);
   }
   const slices = new Map();
+  // Every hole is asked, not only the highest on its centre. A stepped hole is
+  // several holes on one centre, and the lower ones are reached through the
+  // upper ones: on a ⌀3.1 neck over a ⌀3.5 bore the second spot was written
+  // for the bore, and a ⌀6 spot drill sunk to it cut a ⌀7 countersink through
+  // the neck — up to 2.1mm below the face — rather than dimpling anything.
+  // A hole the cutter cannot get down to is not spotted: what is commanded is
+  // a plunge, and the part of the cutter wider than the way down goes into the
+  // edge of it.
   const blocked = [];
+  const holes = [];
   let narrowest = Infinity;
-  for (const h of topmost.values()) {
+  let beneath = 0;
+  for (const h of found) {
     const room = roomAroundHole(mesh, h, partTop, slices);
-    if (tool.diameter > room + 1e-6) { blocked.push(h); narrowest = Math.min(narrowest, room); }
+    // The room is measured to the flats of a polygon, and a round opening is a
+    // polygon whose corners are on the circle: a ⌀12 cutter in a ⌀12 counterbore
+    // has 11.97 of it at 48 sides, and was refused. A percent covers the sagitta
+    // of anything tessellated finely enough to be read as a circle at all.
+    if (tool.diameter > room * (1 + FLATS_OF_A_CIRCLE) + 1e-6) {
+      blocked.push(h);
+      narrowest = Math.min(narrowest, room);
+      if (topmost.get(keyOf(h)) !== h) beneath++;
+    } else {
+      holes.push(h);
+    }
   }
   if (blocked.length) {
-    cl.warn(`${plural(blocked.length, 'hole')} ${verb(blocked.length, 'is', 'are')} reached through an opening `
-      + `${narrowest.toFixed(1)}mm wide, narrower than this ⌀${tool.diameter} cutter — it stops on the rim and `
-      + 'never reaches the hole; use a narrower spot drill or a centre drill');
+    // A section under another on the same centre is the shape of the hole, not
+    // a problem with the choice of cutter, so it is reported as the former.
+    const stepped = beneath === blocked.length;
+    (stepped ? cl.info : cl.warn).call(cl,
+      `${plural(blocked.length, 'hole')} ${verb(blocked.length, 'is', 'are')} reached through `
+      + `an opening ${narrowest.toFixed(1)}mm wide, narrower than this ⌀${tool.diameter} cutter — `
+      + `${blocked.length === 1 ? 'it is' : 'they are'} not spotted, because the cutter would `
+      + `cut the edge of the opening instead${stepped ? '' : '; use a narrower spot drill or a centre drill'}`);
   }
+  if (holes.length === 0) return cl.finish();
 
   cl.rapid(holes[0].cx, holes[0].cy, clearance);
   let clipped = 0;
@@ -371,6 +415,8 @@ export function generateThreadMill({
   let tooBig = 0;
   let tight = 0;
   let rubbing = 0;
+  let wide = 0;
+  let widest = 0;
   // the threads actually cut, not the ones looked at: reporting a size that was
   // skipped two lines above reads as though it had been made
   const made = new Set();
@@ -483,6 +529,10 @@ export function generateThreadMill({
     cl.rapid(h.cx + entryR, h.cy, clearance);
     made.add(nominal.toFixed(1));
     cut++;
+    if (internal && nominal > cutter * WIDE_THREAD) {
+      wide++;
+      widest = Math.max(widest, nominal);
+    }
   }
 
   if (cut > 0) {
@@ -499,6 +549,12 @@ export function generateThreadMill({
     cl.warn(`⌀${cutter} is more than two thirds of the thread in `
       + `${plural(tight, 'hole')} — it will cut, but the chips have nowhere to go. `
       + 'A smaller cutter is the usual answer.');
+  }
+  if (wide > 0) {
+    cl.warn(`${plural(wide, 'thread')} ${verb(wide, 'is', 'are')} more than ${WIDE_THREAD}x this `
+      + `⌀${cutter} cutter across (up to M${widest.toFixed(1)}) — this operation threads every hole the `
+      + 'cutter fits down, so a bore that was never meant to take a thread takes one. '
+      + 'Pick the holes to thread in the regions.');
   }
   if (rubbing > 0) {
     const flute = fluteLengthOf(tool);

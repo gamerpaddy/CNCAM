@@ -33,7 +33,9 @@ import { offsetLoops, clipOpenPaths, loopToOpenPath } from '../../geom/clipper.j
 import { segmentInLoops } from '../../geom/inside.js';
 import { silhouetteAbove } from '../../geom/silhouette.js';
 import { depthPasses, stockReach } from '../stock.js';
-import { orderByProximity, cutLoopWithRamp, cutSpanWithRamp } from '../linking.js';
+import {
+  orderByProximity, cutLoopWithRamp, cutSpanWithRamp, SteepRamps,
+} from '../linking.js';
 import { orientLoop } from '../leads.js';
 import { applyRegionsToPaths } from '../regions.js';
 import { entryPlane, crossingPlane, goHome, EntrySurface } from '../heights.js';
@@ -140,6 +142,8 @@ export function generateSlot({
   const levels = [...depthPasses(params.topZ, floorZ, params.stepdown)];
 
   let cutAnything = false;
+  // Ramps that had to come down steeper than the angle set — see SteepRamps.
+  const ramps = new SteepRamps();
   // The line is fixed now, so a pass normally enters through what the level
   // above cut. This still tracks it, because the *regions* can clip a line
   // differently at different depths — a picked face, a clamp — and a span that
@@ -182,8 +186,14 @@ export function generateSlot({
 
       for (const points of ordered) {
         const { closed } = byPoints.get(points);
+        // Asked at the depth this level cuts to. Without one the cleared ground
+        // is read at its deepest slice, and after a facing pass that is the one
+        // at the faced plane — the whole billet, cleared down to a depth the slot
+        // is nowhere near finished at — so every line was clipped away as "already
+        // cleared" and a slot after a face cut nothing at all, at the default
+        // Top Z.
         const { closed: keptLoops, open: keptOpen } = applyRegionsToPaths(
-          [points], regions, { radius: r, tolerance });
+          [points], regions, { radius: r, tolerance, z });
         // A clipped loop is not a loop any more. `applyRegionsToPaths` hands
         // the surviving spans back as open polylines — and whenever any region
         // is active it returns *everything* that way, with `closed` empty — so
@@ -221,6 +231,7 @@ export function generateSlot({
             const pass = {
               z: zz, zEntry: from, clearanceZ, crossAt, rampAngle,
               feedPlane: entryPlane(params, from, zz), direction,
+              onSteepen: (degrees) => ramps.note(degrees),
             };
             from = zz;
             if (cutOne(cl, piece.path, piece.closed, pass)) {
@@ -245,6 +256,7 @@ export function generateSlot({
   // the passes are allowed below clearance, so the last one has to put the tool
   // back before the next operation or tool change assumes it is there
   goHome(cl, clearanceZ);
+  ramps.report(cl, rampAngle);
   const wallLeft = Math.min(allowance, Math.max(0, (width - diameter) / 2));
   cl.info(`${width.toFixed(2)}mm slot with a ⌀${diameter} cutter — `
     + `${plural(lanes.length, 'lane')} × ${pluralEs(levels.length, 'depth pass')}, `
@@ -347,7 +359,7 @@ function shiftPath(points, closed, d, tolerance) {
  * away again, because nothing here can route around a clamp.
  */
 function cutOne(cl, path, closed,
-  { z, zEntry, clearanceZ, crossAt, rampAngle, feedPlane, direction }) {
+  { z, zEntry, clearanceZ, crossAt, rampAngle, feedPlane, direction, onSteepen = null }) {
   const n = path.length / 2;
   const home = crossAt != null && crossAt > z + 1e-9
     ? Math.min(crossAt, clearanceZ) : clearanceZ;
@@ -369,7 +381,7 @@ function cutOne(cl, path, closed,
     if (n < 3) return false;
     const loop = orientLoop(path, direction, false);
     if (!standingAt(loop[0], loop[1])) travelTo(loop[0], loop[1]);
-    cutLoopWithRamp(cl, loop, zEntry, z, rampAngle, { feedPlane });
+    cutLoopWithRamp(cl, loop, zEntry, z, rampAngle, { feedPlane, onSteepen });
     return true;
   }
   if (n < 2) return false;
@@ -382,6 +394,6 @@ function cutOne(cl, path, closed,
     if (feedPlane != null && feedPlane > z + 1e-9) cl.rapid(pts[0][0], pts[0][1], feedPlane);
   }
   cutSpanWithRamp((x, y, zz, feed = FEED.CUT) => cl.cut(x, y, zz, feed),
-    pts, zEntry, z, rampAngle);
+    pts, zEntry, z, rampAngle, { onSteepen });
   return true;
 }

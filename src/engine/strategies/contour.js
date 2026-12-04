@@ -32,9 +32,9 @@ import {
   offsetLoops, loopArea, unionWithHoles, diffLoops, clipOpenPaths, loopToOpenPath,
 } from '../../geom/clipper.js';
 import { SilhouetteStack, silhouetteAbove } from '../../geom/silhouette.js';
-import { depthPasses, stockReach } from '../stock.js';
+import { depthPasses, stockReach, isRoundStock } from '../stock.js';
 import {
-  cutLoopWithRamp, cutPerimeter, orderByProximity, startNearest, startNearestSlide,
+  cutLoopWithRamp, cutPerimeter, orderByProximity, startNearest, startNearestSlide, SteepRamps,
 } from '../linking.js';
 import {
   orientLoop, leadInPoints, leadOutPoints, emitLeadOut,
@@ -91,6 +91,9 @@ export function generateContour({
   };
   // Leads left off because they would have swung into the part — see leadRoomFor.
   const leadNotes = { gouged: 0 };
+  // Ramps that had to come down steeper than the angle set — see SteepRamps.
+  const ramps = new SteepRamps();
+  const onSteepen = (degrees) => ramps.note(degrees);
   const roomFor = (raw) => contourLeadRoom(raw, side, regions, r, tolerance, stock, leadNotes);
   let finalShadow = null;
   const clip = { radius: r, tolerance };
@@ -128,6 +131,9 @@ export function generateContour({
   // Loops started again from the top of the metal rather than from the level
   // above — see emitLevel.
   let restarted = 0;
+  // The tool-centre loops the first pass of the cut follows, kept to say how much
+  // of it is a slot — see fullWidthShare.
+  let centreLoops = null;
   // Where a pass along `path` may come down from: no higher than the stock can
   // stand under it, when earlier passes cleared the ground round the path above
   // this level — see regions.standingTopOver. Rest machining only.
@@ -143,6 +149,7 @@ export function generateContour({
     // setting that does not work. See the note where this is reported.
     const raw = centresOf(profiles, allowance);
     const { closed, open } = applyRegionsToPaths(raw, regions, { ...clip, z });
+    centreLoops ??= closed;
     const leadRoom = lead.type !== 'none' && closed.length ? roomFor(raw) : null;
     let any = false;
     // nearest first, from wherever the tool finished the level above — the
@@ -167,6 +174,7 @@ export function generateContour({
         const useTabsHere = (useTabs && zz <= z + 1e-9) || zz < tabTop - 1e-9;
         if (cutLoopPass(cl, loop, from, zz, {
           clearance, direction, lead, params, tabs: useTabsHere ? tabs : null, crossAt, entry, leadRoom,
+          onSteepen,
         })) any = true;
         from = zz;
       }
@@ -247,11 +255,12 @@ export function generateContour({
     // avoid/include are depth-invariant, so clipping once at the bottom holds
     // for the whole descent.
     const { closed, open } = applyRegionsToPaths(raw, regions, { ...clip, z: params.bottomZ });
+    centreLoops = closed;
     const leadRoom = lead.type !== 'none' && closed.length ? roomFor(raw) : null;
     // Each closed loop is one continuous descent.
     for (const loop of orderByProximity(closed, cl.count > 0 ? lastXY(cl) : null)) {
       if (cutLoopColumn(cl, loop, params.topZ, levels, {
-        clearance, direction, lead, params, tabs, tabTop, crossAt, entry, leadRoom,
+        clearance, direction, lead, params, tabs, tabTop, crossAt, entry, leadRoom, onSteepen,
       })) cutAnything = true;
     }
     // A loop an avoid region has cut open cannot spiral; take it level by level.
@@ -336,6 +345,23 @@ export function generateContour({
   if (offBillet > 0 && cutAnything) {
     cl.info(`${plural(offBillet, 'outline')} left uncut — ${offBillet === 1 ? 'it lies' : 'they lie'} `
       + 'wholly outside the billet, where the cutter has nothing to remove.');
+  }
+  if (cutAnything) ramps.report(cl, params.rampAngle ?? 0);
+  // How hard the cut is on the cutter, which the depth of it says nothing about.
+  // An outline inside a billet that stands round it is a slot, cut full width at
+  // every level; on three of the twelve real parts this was measured on, a
+  // quarter to a third of the pass was one, at half a diameter a pass — twice
+  // what the slot operation takes of the same cutter.
+  if (cutAnything && side === 'outside' && centreLoops?.length && stock
+    && params.stepdown > SLOT_STEPDOWN_D * tool.diameter + 1e-9) {
+    const share = fullWidthShare(centreLoops, stock, r);
+    if (share >= SLOT_SHARE_WORTH_SAYING) {
+      cl.warn(`${Math.round(share * 100)}% of this contour is a full-width slot — the billet stands on `
+        + `both sides of the ⌀${tool.diameter} cutter — cut ${params.stepdown.toFixed(1)}mm a pass `
+        + `(${(params.stepdown / tool.diameter).toFixed(2)}xD). That is the heaviest cut a cutter makes, `
+        + `and slotting takes a quarter of the diameter (${(SLOT_STEPDOWN_D * tool.diameter).toFixed(1)}mm) `
+        + 'a pass: lower Stepdown, or clear the waste away first with a pocket or adaptive pass.');
+    }
   }
   if (!cutAnything && offBillet > 0) {
     cl.warn('contour produced no passes — the billet does not reach past the part on the '
@@ -458,10 +484,22 @@ export function loopExitPoint(loop, lead) {
  *   standing in the allowance it is there to take off.
  * @param options.leadRoom where a lead may take the tool centre at this depth —
  *   see leadRoomFor. A lead that would leave it is left off.
+ * @param options.onSteepen called with the angle, in degrees, a ramp had to be
+ *   steepened to — see SteepRamps in engine/linking.js
+ * @param options.link `([x, y], [x, y]) => height | null`, asked once the pass
+ *   knows where it starts: how high the tool may travel from where the last pass
+ *   left it to here, or null where only the crossing plane is known to be clear.
+ *   Without it the pass arrives at `crossAt`, which it may have been left
+ *   standing below by an `exitAt` that expected the link to be low — so a pass
+ *   given `link` climbs where the tool is, straight up, before it crosses
+ *   anywhere it was not told is clear. A caller that sets `exitAt` below the
+ *   crossing plane and does not give `link` has said that the pass after this
+ *   one arrives from there.
  */
 export function cutLoopPass(cl, rawLoop, zEntry, z, {
   clearance, direction, lead, params, tabs, crossAt = null, exitAt = null,
   atDepth = false, runIn = 0, entry = null, stepIn = 0, leadRoom = null,
+  onSteepen = null, link = null,
 }) {
   if (rawLoop.length / 2 < 3) return false;
   // Where this pass comes from and goes back to. A pass cannot know what the
@@ -471,8 +509,9 @@ export function cutLoopPass(cl, rawLoop, zEntry, z, {
   // followed it were at the same XY and the peephole dropped the pair. With
   // several rings per level, as a Z-level rough or a waterline finish has,
   // every transition between them was a full climb and a full descent.
-  const home = crossAt != null && crossAt > z + 1e-9
+  const ceiling = crossAt != null && crossAt > z + 1e-9
     ? Math.min(crossAt, clearance) : clearance;
+  let home = ceiling;
   // Where the pass *leaves* the cut, which is a different question from where
   // it arrived: the caller knows what comes next and this pass does not. A
   // caller that can plan the link (see zLevelLinker) sets it to the height that
@@ -480,7 +519,7 @@ export function cutLoopPass(cl, rawLoop, zEntry, z, {
   // same feature lifts by an entry gap rather than by the whole part.
   // …and null means "stay where you are": the next pass steps across at depth,
   // so a retract here would be a lift the very next block undoes.
-  const exit = exitAt == null ? home
+  const exit = exitAt == null ? ceiling
     : exitAt > z + 1e-9 ? Math.min(Math.max(exitAt, z), clearance)
       : null;
   // The same question the caller asked, asked the same way — including the
@@ -506,6 +545,20 @@ export function cutLoopPass(cl, rawLoop, zEntry, z, {
   } else if (inPts.length && entry && !leadInAllowed(entry, inPts, loop, zEntry, entryZ)) {
     inPts = [];
     entry.dropped++;
+  }
+  // How high to cross from where the last pass left the tool to where this one
+  // starts, now that both are known. Straight up first and never diagonally: a
+  // pass that was left low expecting a low link is standing in its own cut, and
+  // a rapid that climbed as it crossed would pass through whatever stands
+  // between at the height it had reached by then.
+  if (link && cl.count > 0) {
+    const at = lastXY(cl);
+    const here = lastZ(cl);
+    const over = link(at, inPts.length ? inPts[0] : [loop[0], loop[1]]);
+    const level = over != null && Number.isFinite(over)
+      ? Math.min(ceiling, Math.max(over, here ?? over)) : ceiling;
+    if (here != null && here < level - 1e-9) cl.rapid(at[0], at[1], level);
+    home = level;
   }
   // The tool only has to *feed* through the material this pass removes: from
   // the level above (already cut away at this XY) down to this one. Feeding
@@ -554,7 +607,7 @@ export function cutLoopPass(cl, rawLoop, zEntry, z, {
       arrive(cl, loop[0], loop[1], home);
       // ramp-in then walk with tabs applied only at final depth
       finished = cutLoopWithRamp(cl, loop, zEntry, z, params.rampAngle ?? 0,
-        { walkPerimeter: walk, feedPlane: plane, lift: tabLift(loop, tabs, z) });
+        { walkPerimeter: walk, feedPlane: plane, lift: tabLift(loop, tabs, z), onSteepen });
     }
   } else {
     /**
@@ -580,8 +633,9 @@ export function cutLoopPass(cl, rawLoop, zEntry, z, {
     // there rather than at loop[0], and leading out of the wrong point re-cuts
     // the wall backwards. See cutLoopWithRamp.
     finished = ramping
-      ? cutLoopWithRamp(cl, loop, zEntry, z, rampAngle,
-        { walkPerimeter: walk, feedPlane, alreadyThere: true, lift: tabLift(loop, tabs, z) })
+      ? cutLoopWithRamp(cl, loop, zEntry, z, rampAngle, {
+        walkPerimeter: walk, feedPlane, alreadyThere: true, lift: tabLift(loop, tabs, z), onSteepen,
+      })
       : (walk(loop, z), loop);
   }
   if (entry) {
@@ -805,6 +859,7 @@ function arrive(cl, x, y, home) {
  */
 function cutLoopColumn(cl, rawLoop, zTop, passes, {
   clearance, direction, lead, params, tabs, tabTop, crossAt, entry = null, leadRoom = null,
+  onSteepen = null,
 }) {
   if (rawLoop.length / 2 < 3 || passes.length === 0) return false;
   const zBottom = passes[passes.length - 1];
@@ -848,7 +903,7 @@ function cutLoopColumn(cl, rawLoop, zTop, passes, {
       if (inPts.length === 0) {
         cl.rapid(loop0[0], loop0[1], home);
         current = cutLoopWithRamp(cl, loop0, from, z, rampAngle,
-          { walkPerimeter: walk, feedPlane, lift: liftFor(loop0, z) });
+          { walkPerimeter: walk, feedPlane, lift: liftFor(loop0, z), onSteepen });
       } else {
         const ramping = rampAngle > 0 && from > z + 1e-9;
         const entryZ = ramping ? from : z;
@@ -858,7 +913,7 @@ function cutLoopColumn(cl, rawLoop, zTop, passes, {
         cl.cut(loop0[0], loop0[1], entryZ, FEED.LEAD);
         current = ramping
           ? cutLoopWithRamp(cl, loop0, from, z, rampAngle,
-            { walkPerimeter: walk, feedPlane, alreadyThere: true, lift: liftFor(loop0, z) })
+            { walkPerimeter: walk, feedPlane, alreadyThere: true, lift: liftFor(loop0, z), onSteepen })
           : (walk(loop0, z), loop0);
       }
     } else {
@@ -867,7 +922,7 @@ function cutLoopColumn(cl, rawLoop, zTop, passes, {
       // going round — no lead, no retract, no travel. `alreadyThere` is what
       // tells the ramp not to lift first.
       current = cutLoopWithRamp(cl, current, from, z, rampAngle,
-        { walkPerimeter: walk, alreadyThere: true, lift: liftFor(current, z) });
+        { walkPerimeter: walk, alreadyThere: true, lift: liftFor(current, z), onSteepen });
     }
     from = z;
   });
@@ -923,6 +978,70 @@ export function offsetFor(side, radius, allowance) {
   if (side === 'inside') return -(radius + allowance);
   if (side === 'on') return 0;
   return radius + allowance;
+}
+
+/** A quarter of the diameter a pass: what the slot operation takes of a cutter by default. */
+const SLOT_STEPDOWN_D = 0.25;
+
+/** The share of the outline that has to be a slot before it is worth a word. */
+const SLOT_SHARE_WORTH_SAYING = 0.2;
+
+/**
+ * The share of the tool-centre path, by length, along which the whole cutter
+ * stands inside the billet.
+ *
+ * There the material is on both sides of the tool and the cut is a slot at full
+ * width, whatever the part looks like: the cutter is tangent to the outline, and
+ * the channel it opens is its own width wide. Where the disc overhangs the
+ * billet's edge the same pass is a side cut, which is what the whole of a
+ * contour is when the stock is cut to the part. Only outlines that enclose metal
+ * count: a hole's loop is the cutter going round the inside of air.
+ *
+ * Judged against the billet as it stands, on the first pass of the cut: what
+ * the passes after it leave is the channel they are all cutting.
+ */
+export function fullWidthShare(loops, stock, r) {
+  if (!stock || !(r > 0)) return 0;
+  let inside;
+  if (isRoundStock(stock) && stock.cylinder) {
+    const { center, diameter, innerDiameter = 0 } = stock.cylinder;
+    const outer = diameter / 2 - r;
+    const bore = innerDiameter / 2 + r;
+    inside = outer > 0
+      ? (x, y) => {
+        const d = Math.hypot(x - center[0], y - center[1]);
+        return d <= outer && (!(innerDiameter > 0) || d >= bore);
+      }
+      : () => false;
+  } else {
+    const [x0, y0] = stock.min;
+    const [x1, y1] = stock.max;
+    inside = (x, y) => x >= x0 + r && x <= x1 - r && y >= y0 + r && y <= y1 - r;
+  }
+  let total = 0;
+  let slot = 0;
+  for (const loop of loops) {
+    const n = loop.length / 2;
+    if (n < 3 || !(loopArea(loop) > 0)) continue;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const ax = loop[i * 2];
+      const ay = loop[i * 2 + 1];
+      const bx = loop[j * 2];
+      const by = loop[j * 2 + 1];
+      const len = Math.hypot(bx - ax, by - ay);
+      if (!(len > 0)) continue;
+      // a sample every half radius, so a short edge and a long one weigh what
+      // their lengths say they do
+      const steps = Math.max(1, Math.ceil(len / (r / 2)));
+      for (let s = 0; s < steps; s++) {
+        const t = (s + 0.5) / steps;
+        total += len / steps;
+        if (inside(ax + (bx - ax) * t, ay + (by - ay) * t)) slot += len / steps;
+      }
+    }
+  }
+  return total > 0 ? slot / total : 0;
 }
 
 /**

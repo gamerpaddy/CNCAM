@@ -283,6 +283,13 @@ function currentZ(cl) {
 const RADIAL_GAP = 0.5;
 
 /**
+ * How close to the tool's own radius the work may come and still be counted as
+ * metal when looking for where a threading pass first touches: a tenth of a
+ * millimetre, which is what a profile read off a mesh is good to.
+ */
+const AIR_MARGIN = 0.1;
+
+/**
  * Come in to the cutting radius: rapid to just off it, then feed.
  *
  * The bit that has to be a feed is the bit that might be touching metal, and
@@ -616,6 +623,13 @@ function unroughed(samples, passes, { allowance, nose, step, bar }) {
 const SHELF_MIN_LENGTH = 1;
 
 /**
+ * How far apart two roughing levels have to be to be two levels, in mm of
+ * radius. Closer than this is the same diameter measured twice, and a pass
+ * between them cuts nothing a finishing pass would not.
+ */
+const SLIVER = 0.02;
+
+/**
  * The radii the roughing passes are taken at, outside in.
  *
  * Stepping down from the bar by the depth of cut is right for a plain taper and
@@ -694,7 +708,19 @@ export function roughLevels(profile, {
   // The radii the cycle *must* stop at, in the order it meets them: the bar or
   // the pilot it starts from, every plateau, and the size the finishing pass
   // wants to find.
-  const fixed = [barRadius, ...shelves.sort((a, b) => (internal ? a - b : b - a)), finishR];
+  const ladder = [barRadius, ...shelves.sort((a, b) => (internal ? a - b : b - a)), finishR];
+  // A level a hair from the one after it is the same level read off two places on
+  // the model: a shelf at ⌀25.300 and a smallest diameter at ⌀25.296 are one
+  // cylinder to a thousandth of tessellation, and the second was a pass 0.002mm
+  // deep along the whole of the bar. The bar and the finishing size are never
+  // dropped — those are what the cycle starts from and has to arrive at.
+  const fixed = [ladder[0]];
+  for (let i = 1; i < ladder.length - 1; i++) {
+    if (Math.abs(ladder[i] - fixed[fixed.length - 1]) < SLIVER
+      || Math.abs(ladder[i] - ladder[i + 1]) < SLIVER) continue;
+    fixed.push(ladder[i]);
+  }
+  fixed.push(ladder[ladder.length - 1]);
   const levels = [];
   for (let i = 1; i < fixed.length; i++) {
     const from = fixed[i - 1];
@@ -1442,6 +1468,70 @@ function clearOfWork(profile, radius, {
 }
 
 /**
+ * Whether the part is there at all at this Z, by its real ends. radiusAtZ
+ * answers the last sample for half a sample past either end, which protects a
+ * caller stepping along by dz from float overshoot and here read as metal: 600
+ * samples of a part longer than 120mm put that half sample past the 0.1mm a walk
+ * steps by, so every thread started at the free end of a long part was "blocked"
+ * at its first step — no run-in, and the tool rapided to full depth at the end
+ * face with half its flank over the bar.
+ */
+function presentAt(profile, z) {
+  return z >= profile.zMin - 1e-9 && z <= profile.zMax + 1e-9
+    && radiusAtZ(profile, z) > 1e-6;
+}
+
+/**
+ * What a tool standing at `radius` finds at a given Z: the work it is up
+ * against, and whether that is metal in its way.
+ *
+ * @param slack how much the work may close on the tool and still count as
+ *   clear; negative to count it as metal from a little before it gets there
+ */
+function metalProbe(profile, radius, { internal, bore, slack = 0 }) {
+  const limit = radius + (internal ? -slack : slack);
+  // the work the tool is up against: the outside of the part, or the wall of
+  // the hole it is threading
+  const work = (z) => radiusAtZ(internal ? bore ?? profile : profile, z);
+  const metal = (z) => {
+    // Past the end of the part there is nothing at all, inside or out. That is
+    // the commonest run-in there is — a thread at the free end leads in through
+    // air — and it has to be tested before either of the cases below, because
+    // the *bore* also reads zero out there and would otherwise be mistaken for
+    // solid metal. This was wrong for exactly one release: an internal thread
+    // with all the space in the world was told it had none.
+    if (!presentAt(profile, z)) return false;
+    // Inside a bore the work is outside the tool, so the test flips: a hole
+    // narrower than the pass blocks it. No hole where the part *is* — a blind
+    // bore that has ended, or solid bar — blocks it too.
+    if (internal) return !(work(z) > limit + 1e-6);
+    return work(z) > limit + 1e-6;
+  };
+  return { work, metal };
+}
+
+/**
+ * Where the work first stands in a threading pass's way, walking along it from
+ * `from` toward `to`: the Z of the first metal the tool at `radius` would touch,
+ * or null when the whole stretch is air.
+ *
+ * `clearOfWork` asks the opposite question from the thread's end outward — how
+ * far the run-in may go — and never looks *inside* the range it was given. A
+ * thread asked for over the length of a part that has a neck before its screw
+ * is a pass of air for as long as the neck is.
+ */
+function firstMetal(profile, radius, { from, to, internal, bore, margin = 0 }) {
+  const { metal } = metalProbe(profile, radius, { internal, bore, slack: -margin });
+  const span = to - from;
+  const steps = Math.max(1, Math.ceil(Math.abs(span) / 0.05));
+  for (let i = 0; i <= steps; i++) {
+    const z = from + (span * i) / steps;
+    if (metal(z)) return z;
+  }
+  return null;
+}
+
+/**
  * Walk from `from` toward `at` and stop where the work rises to meet `radius`.
  *
  * When it does, `hit` says what it met: the Z where the tool first touches, and
@@ -1463,19 +1553,8 @@ function walkClear(profile, radius, {
 }) {
   const span = at - from;
   if (Math.abs(span) < 1e-9) return { z: at, clear: true };
-  const limit = radius + (internal ? -slack : slack);
-  // Where the part is, by its real ends. radiusAtZ answers the last sample for
-  // half a sample past either end, which protects a caller stepping along by dz
-  // from float overshoot and here read as metal: 600 samples of a part longer
-  // than 120mm put that half sample past the 0.1mm this walk steps by, so every
-  // thread started at the free end of a long part was "blocked" at its first
-  // step — no run-in, and the tool rapided to full depth at the end face with
-  // half its flank over the bar.
-  const present = (z) => z >= profile.zMin - 1e-9 && z <= profile.zMax + 1e-9
-    && radiusAtZ(profile, z) > 1e-6;
-  // the work the tool is up against: the outside of the part, or the wall of
-  // the hole it is threading
-  const work = (z) => radiusAtZ(internal ? bore ?? profile : profile, z);
+  const { work, metal } = metalProbe(profile, radius, { internal, bore, slack });
+  const present = (z) => presentAt(profile, z);
   // How far the profile smears a step: dilated by a sample (the bore eroded by
   // one), then interpolated across the next. The thread's own surface ends
   // where the thread does, and within this of that end it is the profile's blur
@@ -1483,20 +1562,6 @@ function walkClear(profile, radius, {
   // groove, which is how a thread is cut up to a shoulder, was refused its
   // run-in by its own crest and plunged at full depth at the end of the thread.
   const blur = 2 * profile.dz;
-  const metal = (z) => {
-    // Past the end of the part there is nothing at all, inside or out. That is
-    // the commonest run-in there is — a thread at the free end leads in through
-    // air — and it has to be tested before either of the cases below, because
-    // the *bore* also reads zero out there and would otherwise be mistaken for
-    // solid metal. This was wrong for exactly one release: an internal thread
-    // with all the space in the world was told it had none.
-    if (!present(z)) return false;
-    // Inside a bore the work is outside the tool, so the test flips: a hole
-    // narrower than the pass blocks it. No hole where the part *is* — a blind
-    // bore that has ended, or solid bar — blocks it too.
-    if (internal) return !(work(z) > limit + 1e-6);
-    return work(z) > limit + 1e-6;
-  };
   const smear = (z) => {
     if (Math.abs(z - from) > blur) return false;
     const w = work(z);
@@ -1724,6 +1789,33 @@ export function generateTurnThread({ mesh, tool, params, stock, fixtures }) {
       + 'end of the thread, or shorten it.');
   }
 
+  // Where the passes begin. A run-in ahead of the thread's own end is for the
+  // carriage to reach speed before the tool touches — and the tool touches where
+  // the metal is, which is not always where the range starts. A thread asked for
+  // from the end face of a knob, over a neck and on to the screw beyond it, ran
+  // fifteen passes at 3.75mm a second through nine and a half millimetres of air
+  // each: thirty-eight seconds of the carriage keeping time with nothing. So the
+  // pass starts a run-in ahead of the first metal at the full depth, which is
+  // where the tool is for all of it, and a flank's reach before that.
+  let start = from;
+  if (runInClear) {
+    const metalAt = firstMetal(ctx.profile, deepest, {
+      from, to, internal, bore, margin: AIR_MARGIN,
+    });
+    if (metalAt != null) {
+      const ahead = leftHand ? metalAt - reach - lead : metalAt + reach + lead;
+      const nearer = Math.max(floor, leftHand ? Math.max(from, ahead) : Math.min(from, ahead));
+      // a pitch is where it starts to be worth saying, and to be moved for
+      if (Math.abs(from - nearer) >= Math.max(pitch, 1)
+        && (leftHand ? nearer < to - 1e-6 : nearer > to + 1e-6)) {
+        cl.info(`nothing stands at ⌀${dia(deepest)} between Z${round(from)} and Z${round(metalAt)}, `
+          + `so the passes start at Z${round(nearer)} — ${round(Math.abs(from - nearer))}mm closer than `
+          + `the range asked for, and still a ${round(lead)}mm run-in before the insert meets the metal`);
+        start = nearer;
+      }
+    }
+  }
+
   const firstDepth = Math.max(0, params.threadFirstDepth ?? 0.25);
   const schedule = threadInfeed({
     depth,
@@ -1762,8 +1854,8 @@ export function generateTurnThread({ mesh, tool, params, stock, fixtures }) {
    * clearance at the start, because that is where the previous operation left
    * it.
    */
-  const spanLo = Math.min(from, to);
-  const spanHi = Math.max(from, to);
+  const spanLo = Math.min(start, to);
+  const spanHi = Math.max(start, to);
   let overWork = 0;
   for (const [, radius] of profileRange(ctx.profile, spanLo, spanHi)) {
     if (radius > overWork) overWork = radius;
@@ -1776,19 +1868,19 @@ export function generateTurnThread({ mesh, tool, params, stock, fixtures }) {
   for (const d of schedule) {
     const at = major + sign * d;
     if (!started) {
-      if (internal) safeToInternal(cl, safeX, from);
-      else safeTo(cl, clearX, from);
+      if (internal) safeToInternal(cl, safeX, start);
+      else safeTo(cl, clearX, start);
       started = true;
     }
     // back along the corridor the last pass left by, at the radius it left at
-    if (!internal) cl.rapid(retractX, 0, from);
-    else safeToInternal(cl, safeX, from);
+    if (!internal) cl.rapid(retractX, 0, start);
+    else safeToInternal(cl, safeX, start);
     // Rapid to depth only where the run-in is genuinely clear. Where it is not,
     // the move is a feed: the operation has already said this thread has no run
     // in space, and if it is going to be run anyway the tool should arrive at
     // cutting rate rather than at rapid.
-    if (runInClear) cl.rapid(at, 0, from);
-    else cl.cut(at, 0, from, FEED.PLUNGE);
+    if (runInClear) cl.rapid(at, 0, start);
+    else cl.cut(at, 0, start, FEED.PLUNGE);
     // the cut itself is locked to the spindle; the approach and the retract
     // around it are not
     cl.threadPass(pitch);

@@ -208,6 +208,137 @@ export function clearedEdgeAt(regions, { radius = 0, tolerance = 0.01, z, minCle
   return toolAdjusted(regions, radius, tolerance, -radius, true, z, minClearedWidth).cleared;
 }
 
+/** The most cells a `clearedProbe` mask may have, per slice — 4MB of bytes. */
+const MAX_MASK_CELLS = 4_000_000;
+
+/**
+ * Whether a cutter whose tip is at height `z` would find nothing to cut at
+ * (x, y) — because an earlier pass has already taken everything above `z` off
+ * the ground under the whole of it.
+ *
+ * A 3D finishing pass asks this and a 2D pass does not, because it has no
+ * level. `clearedAt` answers a question about *a depth*, and a finishing pass
+ * runs at whatever depth the surface is at: on a faced top it is the face's
+ * own level, on a pocket floor it is the floor, on a dome it changes by the
+ * millimetre. Given no depth the stack answers with its deepest slice, which is
+ * the one that claims the least — so after a facing pass the pass was told the
+ * *whole billet* was cleared (the face's slice is the only one with anything in
+ * it) and cut nothing, and after a roughing pass it was told only the margin
+ * round the part was, and cut everything. Neither is what the earlier passes
+ * did.
+ *
+ * What an earlier pass did is a statement about one level: at `slice.z` and
+ * above, within `slice.loops`, there is no metal. A cutter with its tip at or
+ * above that level, whose disc stands wholly inside those loops, has nothing
+ * under it to touch — and that is the whole of the condition. It is read off the
+ * highest slice at or below the tip, because cleared ground only grows toward
+ * the top of a part and that slice is the largest of the ones that qualify. A
+ * tip *below* every slice is below everything an earlier pass reached, and there
+ * the answer is no.
+ *
+ * The slices are eroded by the cutter's radius for the reason the top of this
+ * file gives, and then by a little more, because the answer is a lookup in a
+ * grid: a cell counts only when all of it is clear, so the extra is what makes a
+ * test at the cell's *centre* mean the cell's *corner*. It is `0.75` of a cell,
+ * past the half-diagonal, and costs nothing a finishing pass would notice.
+ *
+ * `slack` is what the path is chorded to anyway. A surface within it of the
+ * level an earlier pass left is already at its finished height as far as this
+ * pass can tell, and a tip that high cuts a shaving of that thickness at most.
+ *
+ * @param bounds {min:[x,y], max:[x,y]} — everything that will be asked about
+ * @returns (x, y, z) => boolean, or null when there is no height-aware cleared
+ *   ground at all, which is every first operation
+ */
+export function clearedProbe(regions, {
+  radius = 0, tolerance = 0.01, bounds = null, cell = Math.max(0.2, 2 * tolerance),
+} = {}) {
+  const stack = regions?.cleared;
+  if (!hasAny(stack) || !stack[0]?.loops || !bounds) return null;
+  const slices = stack.filter((slice) => slice.loops.length > 0).sort((a, b) => a.z - b.z);
+  if (slices.length === 0) return null;
+
+  const extent = (g) => [
+    Math.floor((bounds.max[0] - bounds.min[0]) / g) + 3,
+    Math.floor((bounds.max[1] - bounds.min[1]) / g) + 3,
+  ];
+  let g = cell;
+  while (extent(g)[0] * extent(g)[1] > MAX_MASK_CELLS) g *= 1.25;
+  const [nx, ny] = extent(g);
+  const ox = bounds.min[0] - g;
+  const oy = bounds.min[1] - g;
+
+  // Built the first time a slice is asked about, and not before: a pass over a
+  // faced top asks about one slice, and the stack holds one for every level the
+  // roughing before it cut at.
+  const masks = new Map();
+  const maskOf = (slice) => {
+    if (masks.has(slice)) return masks.get(slice);
+    const eroded = worthSkippingOnce(regions, slice.loops, radius + 0.75 * g, tolerance, 0);
+    const mask = eroded.length ? rasterise(eroded, ox, oy, g, nx, ny) : null;
+    masks.set(slice, mask);
+    return mask;
+  };
+
+  const slack = Math.max(tolerance, 1e-3);
+  return (x, y, z) => {
+    let at = null;
+    for (const slice of slices) {
+      if (slice.z <= z + slack) at = slice; else break;
+    }
+    if (!at) return false;
+    const mask = maskOf(at);
+    if (!mask) return false;
+    const i = Math.floor((x - ox) / g);
+    const j = Math.floor((y - oy) / g);
+    return i >= 0 && j >= 0 && i < nx && j < ny && mask[j * nx + i] === 1;
+  };
+}
+
+/**
+ * Fill a grid with the cells whose centres are inside `loops`, by the even-odd
+ * rule — which is the right one for what the clipper hands back, an outline and
+ * the holes in it.
+ *
+ * Row by row: every edge is dropped into the rows whose centre line it crosses,
+ * and a row is filled between its crossings in pairs. That is one pass over the
+ * edges instead of one per row, which matters on a slice with ten thousand
+ * vertices and a grid that is a thousand rows tall.
+ */
+function rasterise(loops, ox, oy, g, nx, ny) {
+  const mask = new Uint8Array(nx * ny);
+  const rows = new Array(ny).fill(null);
+  for (const loop of loops) {
+    const n = loop.length / 2;
+    for (let k = 0; k < n; k++) {
+      const ax = loop[k * 2];
+      const ay = loop[k * 2 + 1];
+      const m = (k + 1) % n;
+      const bx = loop[m * 2];
+      const by = loop[m * 2 + 1];
+      if (ay === by) continue;
+      // rows whose centre line, y = oy + (j + ½)·g, lies in [low, high)
+      const j0 = Math.max(0, Math.ceil((Math.min(ay, by) - oy) / g - 0.5));
+      const j1 = Math.min(ny - 1, Math.ceil((Math.max(ay, by) - oy) / g - 0.5) - 1);
+      for (let j = j0; j <= j1; j++) {
+        const y = oy + (j + 0.5) * g;
+        (rows[j] ??= []).push(ax + ((y - ay) * (bx - ax)) / (by - ay));
+      }
+    }
+  }
+  for (let j = 0; j < ny; j++) {
+    const xs = rows[j];
+    if (!xs) continue;
+    xs.sort((p, q) => p - q);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const i0 = Math.max(0, Math.ceil((xs[k] - ox) / g - 0.5));
+      const i1 = Math.min(nx - 1, Math.ceil((xs[k + 1] - ox) / g - 0.5) - 1);
+      for (let i = i0; i <= i1; i++) mask[j * nx + i] = 1;
+    }
+  }
+  return mask;
+}
+
 /**
  * Two stacks of cleared ground as one: at every height either of them has a
  * slice for, what the two of them cleared together.

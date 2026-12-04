@@ -5,7 +5,13 @@ import { test, assert } from './runner.js';
 import { goldenRuns, hashSim } from './sim-golden.js';
 
 const GOLDEN = {
-  'mushroom roughing, flat': '586a54b0',
+  // Re-frozen once, from '586a54b0': a clearing pass now links to the next a gap
+  // over the floor of the level above, inside what that level emptied, instead of
+  // climbing to the clearance height between every pair (clear2d.js `flyAt`). 34
+  // links, 466mm less rapid, nine seconds sooner. The simulated final surface is
+  // the same to the last cell (0 of 60516 differ, checked against the previous
+  // engine), and nothing is found and no rapid cuts into metal either way.
+  'mushroom roughing, flat': 'b4a82819',
   'mushroom raster finish, ball': 'f8ed20fb',
   // Re-frozen once, from '18d52fbc': the slot now comes in through the top of the
   // billet (toolpath.js ENTERS_AT_STOCK_TOP), so its entry ramp starts 2mm higher.

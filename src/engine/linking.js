@@ -4,6 +4,7 @@
 // The caller is responsible for positioning (rapid above loop[0]) beforehand.
 
 import { FEED } from './cl.js';
+import { plural } from './text.js';
 import { pointInLoops } from '../geom/inside.js';
 import { offsetLoops } from '../geom/clipper.js';
 
@@ -306,6 +307,53 @@ export function rampSlopeFor(depth, spanLength, rampAngleDeg, maxLaps = MAX_RAMP
   return { slope: depth / (spanLength * maxLaps), laps: maxLaps, steepened: true };
 }
 
+/**
+ * A ramp steeper than this is more plunge than ramp, and is a warning rather
+ * than a note.
+ */
+const RAMP_WARN_DEG = 30;
+
+/**
+ * The ramps of one operation that came down steeper than the angle it was set
+ * to — kept for the one sentence that says so.
+ *
+ * The angle is a limit on how hard the tool is asked to plunge, and
+ * `rampSlopeFor` overrides it wherever honouring it would mean going back over
+ * a short path more than MAX_RAMP_LAPS times. That is the right call and it was
+ * a silent one: the panel reads 3° and the program carries entries at 20°.
+ * Measured on the clamp part, a Z-level pass set to 3° had 160 of its 952
+ * entries steeper than 6°, the worst at 19.9°, and said nothing.
+ */
+export class SteepRamps {
+  constructor() {
+    this.count = 0;
+    this.steepest = 0;
+  }
+
+  /** Hand this to a ramp as `onSteepen`: the angle it actually used, in degrees. */
+  note(degrees) {
+    this.count++;
+    this.steepest = Math.max(this.steepest, degrees);
+  }
+
+  /** The sentence, or null when every ramp took the angle it was given. */
+  message(askedDeg) {
+    if (this.count === 0) return null;
+    return `${plural(this.count, 'ramp')} ${this.count === 1 ? 'comes' : 'come'} down at `
+      + `up to ${this.steepest.toFixed(1)}°, steeper than the ${askedDeg}° set: the loop or span `
+      + `${this.count === 1 ? 'it runs' : 'each runs'} along is too short to lose the depth `
+      + `at that angle without going back over itself more than ${MAX_RAMP_LAPS} times. `
+      + 'A smaller stepdown keeps them nearer the angle set.';
+  }
+
+  /** Say so on `cl` — a warning once the ramp is nearer a plunge than a ramp. */
+  report(cl, askedDeg) {
+    const text = this.message(askedDeg);
+    if (!text) return;
+    if (this.steepest > RAMP_WARN_DEG) cl.warn(text); else cl.info(text);
+  }
+}
+
 /** Length of an open polyline of [x, y] points. */
 function pathLength(pts) {
   let total = 0;
@@ -345,6 +393,9 @@ export function cutPerimeter(cl, loop, z) {
  *   plunge and the ramp have to keep above as well: a ramp is a lap and a
  *   stepdown long, and one that took no notice of them cut through the tab it
  *   was about to lift over, from the height it passed at down.
+ * @param options.onSteepen called with the angle actually used, in degrees, when
+ *   the loop is too short to descend at the one asked for without going round it
+ *   more than MAX_RAMP_LAPS times — see rampSlopeFor and SteepRamps
  * @returns the loop as it was finally walked, which is *not* the loop passed in
  *   when the ramp reached depth partway round: the last lap then starts and ends
  *   at the ramp-out point. A caller that follows the pass with a lead-out needs
@@ -375,7 +426,9 @@ export function cutLoopWithRamp(cl, loop, zEntry, zTarget, rampAngleDeg = 0, opt
   // a 3mm hole at 2° is nine laps of the circle per millimetre of depth, and
   // the blocks for all of them buy nothing a steeper descent would not.
   const perimeter = loopPerimeter(loop);
-  const { slope } = rampSlopeFor(zEntry - zTarget, perimeter, rampAngleDeg);
+  const ramp = rampSlopeFor(zEntry - zTarget, perimeter, rampAngleDeg);
+  const { slope } = ramp;
+  if (ramp.steepened) options.onSteepen?.((Math.atan(slope) * 180) / Math.PI);
   const [sx, sy] = pt(0);
   // down to the material top, where the ramp begins — unless a lead-in already
   // brought the tool there, in which case dropping again is a move to where it
@@ -474,10 +527,19 @@ export function cutLoopWithRamp(cl, loop, zEntry, zTarget, rampAngleDeg = 0, opt
  * @param options.minLength below this span length, plunge instead
  * @param options.onSteepen called with the angle actually used, in degrees,
  *   when the requested one would have needed more laps than are allowed
+ * @param options.maxPlunge the deepest, in mm, the tool goes down into solid in
+ *   one stroke when the *span* forces a plunge — one asked for with a ramp angle
+ *   of 0 is the caller's own choice and is left alone. Deeper than this the
+ *   descent is pecked: see plungeInStrokes. Needs `rapid`.
+ * @param options.rapid (x, y, z) => void, how the tool backs out between strokes
+ * @param options.onPlunge called with the depth, in mm, of a plunge the span
+ *   forced, so the caller can say that its ramp angle was not honoured
  * @returns the [x, y] the tool finishes on
  */
 export function cutSpanWithRamp(emit, pts, zEntry, zTarget, rampAngleDeg = 0, options = {}) {
-  const { minLength = 0, onSteepen = null } = options;
+  const {
+    minLength = 0, onSteepen = null, maxPlunge = Infinity, rapid = null, onPlunge = null,
+  } = options;
   const forward = pts;
   const back = [...pts].reverse();
   // The passes that follow a ramp are still part of getting in: they take off
@@ -491,8 +553,17 @@ export function cutSpanWithRamp(emit, pts, zEntry, zTarget, rampAngleDeg = 0, op
 
   const length = pathLength(pts);
   const ramping = rampAngleDeg > 0 && zEntry > zTarget + 1e-9;
+  // A plunge the caller did not ask for: a ramp *was* asked for and the span
+  // cannot take one. That is the app overriding the angle it was given, so it is
+  // the plunge that gets held to a stroke and reported; one the caller chose
+  // (ramp angle 0) is written as it was chosen.
+  const forcedPlunge = () => {
+    if (zEntry - zTarget > 1e-9) onPlunge?.(zEntry - zTarget);
+    plungeInStrokes(emit, rapid, pts[0][0], pts[0][1], zEntry, zTarget, maxPlunge);
+  };
   if (!ramping || pts.length < 2 || length < minLength) {
-    emit(pts[0][0], pts[0][1], zTarget, FEED.PLUNGE);
+    if (ramping) forcedPlunge();
+    else emit(pts[0][0], pts[0][1], zTarget, FEED.PLUNGE);
     // Which of the two this is decides how the pass that follows is classed,
     // and the distinction is not cosmetic. With no ramp asked for, a plunge is
     // simply how this operation enters and what follows is ordinary cutting,
@@ -532,8 +603,54 @@ export function cutSpanWithRamp(emit, pts, zEntry, zTarget, rampAngleDeg = 0, op
     }
   }
   // a span too short for the ramp to ever land: drop in and cut it
-  emit(pts[0][0], pts[0][1], zTarget, FEED.PLUNGE);
+  forcedPlunge();
   return walk(forward, 1, zTarget, FEED.CUT);
+}
+
+/**
+ * How far above the top of what it is entering the tool backs out to between
+ * strokes of a pecked plunge, and how far above the last depth it comes back
+ * down to at rapid before feeding on. Both in mm.
+ */
+const PECK_LIFT = 1;
+const PECK_CLEAR = 0.5;
+
+/**
+ * Straight down from `zFrom` — the top of the material being entered — to
+ * `zTo`, in strokes no deeper than `stroke`, backing out of the hole between
+ * them.
+ *
+ * A flat end mill plunged into solid cuts a hole exactly its own diameter, with
+ * nowhere for the chips to go but up the flutes, and the deeper the hole the
+ * longer they have to travel. That is the case for pecking a drill, and it is
+ * the same case here: on a square pocket in a 12mm-cutter adaptive pass, the
+ * last core of a level was entered with a single 19mm stroke — two thirds of
+ * the end face in the material and 1.3cm³ of chips to get out of a hole the
+ * cutter itself fills, in one move. Written as strokes of one cutter diameter
+ * it is two.
+ *
+ * Without a way to back out (`rapid`) the descent cannot be pecked, and is one
+ * stroke as it always was.
+ *
+ * @param emit (x, y, z, feedClass) => void, the caller's cutting-move sink
+ * @param rapid (x, y, z) => void, or null
+ * @param stroke the deepest one stroke goes, in mm; Infinity for no limit
+ */
+export function plungeInStrokes(emit, rapid, x, y, zFrom, zTo, stroke = Infinity) {
+  if (!rapid || !(stroke > 0) || zFrom - zTo <= stroke + 1e-9) {
+    emit(x, y, zTo, FEED.PLUNGE);
+    return;
+  }
+  let z = zFrom;
+  while (z - zTo > 1e-9) {
+    const next = Math.max(zTo, z - stroke);
+    emit(x, y, next, FEED.PLUNGE);
+    if (next <= zTo + 1e-9) return;
+    // out of the hole, and back to just above where the last stroke ended
+    rapid(x, y, zFrom + PECK_LIFT);
+    rapid(x, y, next + PECK_CLEAR);
+    z = next;
+  }
 }
 
 /** Return the loop rotated so it starts at `start`, with `origin` prepended. */

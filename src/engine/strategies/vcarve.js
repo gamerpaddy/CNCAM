@@ -228,6 +228,11 @@ export function generateVcarve({
   unfacedNote(cl, zEntry - surfaceZ, 'V-carving');
   let cutAnything = false;
   let at = null;
+  // How much of the cutting is the groove and how much is the flat floor, which
+  // is the part nobody sees go by: a point cannot make a floor except by running
+  // side by side a few hundredths apart across it.
+  let grooveLength = 0;
+  let floorLength = 0;
   for (const level of levels) {
     const z = surfaceZ - level.depth;
     const feedPlane = entryPlane(params, zEntry, z);
@@ -255,6 +260,8 @@ export function generateVcarve({
         cl.rapid(...lastXY(cl), clearanceZ);
         at = [oriented[0], oriented[1]];
         cutHere = true;
+        if (level.clearing) floorLength += lengthOf(oriented, true);
+        else grooveLength += lengthOf(oriented, true);
       }
       for (const path of open) {
         if (path.length < 4) continue;
@@ -263,6 +270,8 @@ export function generateVcarve({
         cl.rapid(...lastXY(cl), clearanceZ);
         at = [path[path.length - 2], path[path.length - 1]];
         cutHere = true;
+        if (level.clearing) floorLength += lengthOf(path, false);
+        else grooveLength += lengthOf(path, false);
       }
     }
     if (cutHere) { cutAnything = true; if (!level.clearing) zEntry = z; }
@@ -274,6 +283,28 @@ export function generateVcarve({
   }
   cl.info(`${plural(shape.length, 'closed shape')}, carved to ${deepest.toFixed(2)}mm with a ${groove.included}° bit`
     + `${flat ? ', flat-bottomed' : ''}${note} in ${plural(levels.length, 'pass level')}`);
+  // A flat floor is what was asked for and is not free. A ⌀44 star carved 1mm
+  // deep with a 90° point was 2 minutes of groove and 11 of floor, and the number
+  // that would have told anybody — the cutting length — was nowhere on the page.
+  if (flat && floorLength > FLOOR_WORTH_SAYING && floorLength > 2 * grooveLength) {
+    const floorPasses = levels.filter((level) => level.clearing).length;
+    cl.info(`the flat floor is ${plural(floorPasses, 'pass', 'passes')} and ${(floorLength / 1000).toFixed(1)}m of `
+      + `cutting — ${(floorLength / Math.max(1, grooveLength)).toFixed(0)}x the groove itself, because a `
+      + `${tip > 0 ? `⌀${tip}` : 'pointed'} bit can only make a floor by running side by side `
+      + `${clearStep.toFixed(2)}mm apart. Bottom: V stops at the deepest level and skips it`);
+  }
   void mesh;
   return cl.finish();
+}
+
+/** The floor passes of a flat-bottomed carve are only worth a word beyond this, in mm. */
+const FLOOR_WORTH_SAYING = 1500;
+
+/** The length of a path, closed back to its start or not. */
+function lengthOf(points, closed) {
+  let sum = 0;
+  const n = points.length / 2;
+  for (let i = 1; i < n; i++) sum += Math.hypot(points[i * 2] - points[i * 2 - 2], points[i * 2 + 1] - points[i * 2 - 1]);
+  if (closed && n > 1) sum += Math.hypot(points[0] - points[n * 2 - 2], points[1] - points[n * 2 - 1]);
+  return sum;
 }

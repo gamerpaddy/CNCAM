@@ -186,7 +186,7 @@ export function generateAdaptive({
 
   const report = {
     peak: 0, entries: 0, links: 0, hops: 0, steepest: 0, seeds: 0, opened: 0, unopened: 0,
-    leftAbove: 0,
+    leftAbove: 0, plunges: 0, plungeDepth: 0,
   };
   // where the metal stands at the first entry — see engine/toolpath.js ENTERS_AT_STOCK_TOP
   let zEntry = params.entryTopZ ?? params.topZ;
@@ -195,6 +195,11 @@ export function generateAdaptive({
   // map shares — see `unreachedAbove`. Null until a level has cut; a cell no
   // level has cut stands at the top of the billet.
   let standing = null;
+  // And the lowest level each cell of the same raster was stock at: the depth at
+  // which the part takes over from the billet there. What `standing` stands above
+  // that is stock nothing reached — see `strandedStock`.
+  let lowestStock = null;
+  let rasterGrid = null;
 
   const levels = depthLevelsFor(params, mesh, tool);
   for (const z of levels) {
@@ -222,6 +227,11 @@ export function generateAdaptive({
     // cells that really are stock here, which `standing` is only asked about.
     const grid = makeGrid(bounds, cellSize, r + 4 * cellSize);
     const stockHere = rasterizeLoops(material, grid);
+    lowestStock ??= new Float64Array(stockHere.length).fill(Infinity);
+    rasterGrid ??= grid;
+    for (let k = 0; k < stockHere.length; k++) {
+      if (stockHere[k] && z < lowestStock[k]) lowestStock[k] = z;
+    }
     if (standing) {
       const above = unreachedAbove({
         standing, z, stockHere, allowed, radius: r, grid, tolerance,
@@ -400,6 +410,38 @@ export function generateAdaptive({
       + 'the stepdown or the flutes allow. It is next to a clamp, a keep-out or the part in '
       + 'a gap narrower than this cutter can work; take it with a smaller cutter or a rest pass.');
   }
+  // Measured over the billet, so only said when the billet was the job. A picked
+  // region and ground an earlier pass cleared leave stock standing on purpose,
+  // and a keep-out does too, a cutter's radius out from its edge — those cells
+  // are left out of the count rather than the whole of it.
+  const afterRough = (regions?.cleared ?? []).some((slice) => !(slice.z >= levels[0] - 1e-6));
+  let stranded = null;
+  if (!afterRough && !(regions?.include?.length > 0)) {
+    const keepOut = regions?.avoid?.length > 0 && rasterGrid
+      ? rasterizeLoops(offsetLoops(regions.avoid, r + 2 * cellSize, tolerance), rasterGrid) : null;
+    stranded = strandedStock(lowestStock, standing, keepOut);
+  }
+  if (stranded && stranded.share >= STRANDED_SHARE) {
+    cl.warn(`${(stranded.share * 100).toFixed(stranded.share < 0.1 ? 1 : 0)}% of the stock's footprint `
+      + `is left standing, up to ${stranded.tallest.toFixed(1)}mm above the part, where this `
+      + `⌀${tool.diameter} cutter could not get at it — gaps and inside corners narrower than it. `
+      + 'A smaller cutter, or a rest pass after this one, takes it off.');
+  }
+  if (report.plunges > 0) {
+    // Said apart from the entries' summary because it is a different kind of
+    // news: the summary counts how the pass got in, and this is the one way it
+    // got in that asks something of the cutter. 10 of the 12 real parts this was
+    // measured on had at least one, and the summary did not mention any.
+    const stroke = 2 * r;
+    const deeper = report.plungeDepth > stroke + 1e-9;
+    cl.warn(`${plural(report.plunges, 'entry', 'entries')} `
+      + `${report.plunges === 1 ? 'goes' : 'go'} straight down into solid, up to `
+      + `${report.plungeDepth.toFixed(1)}mm — the span there is no longer than the cutter `
+      + 'is wide, so there is no room to ramp or helix. '
+      + (deeper ? `The deeper ones are pecked, backing out every ${stroke.toFixed(1)}mm. ` : '')
+      + 'That needs a cutter that cuts at its centre; if this one does not, pre-drill '
+      + 'those spots or open them with a smaller cutter first.');
+  }
   if (!cutAnything) {
     // Naming the heights when a picked face is the reason sends the user to the
     // one tab that is not the problem — see engine/regions.js regionRefusal.
@@ -466,6 +508,8 @@ class LevelCutter {
     }
     this.px = 0;
     this.py = 0;
+    this.pz = NaN;         // and how high, so a move can tell whether it began at depth
+    this.trail = [];       // [x0, y0, x1, y1] for every move made at depth — see stoodAt
     this.cursor = null;    // where the tool sits at depth, null when retracted
     this.cut = false;
     // How far a stay-down link may run: the vertical travel it saves, there and
@@ -504,14 +548,22 @@ class LevelCutter {
       }
     }
     this.cl.cut(x, y, z, feed);
-    if (atDepth) this.map.sweep(this.px, this.py, x, y);
+    if (atDepth) {
+      this.map.sweep(this.px, this.py, x, y);
+      // Where the cutter has stood at this depth: the whole of the move if it
+      // began there, and only where it ends if it came down on the way. See
+      // openDescent.
+      const level = this.pz <= this.z + 1e-9;
+      this.trail.push(level ? this.px : x, level ? this.py : y, x, y);
+    }
+    this.pz = z;
     this.px = x; this.py = y;
     this.cut = true;
   };
 
   rapidTo(x, y, z) {
     this.cl.rapid(x, y, z);
-    this.px = x; this.py = y;
+    this.px = x; this.py = y; this.pz = z;
   }
 
   /**
@@ -956,17 +1008,30 @@ class LevelCutter {
    * before the cut proper begins. Measured on the sloped test part, entry moves
    * were 84% of everything the program did at a feed rate.
    *
-   * @returns [x, y] or null when nothing beside the span is open yet — the
-   *   first entry of a level, or a region being opened from the inside
+   * Ground the cutter has itself stood on at this level is the only ground that
+   * is *known* to be empty. Everything else is the raster's reading of it, and a
+   * raster of cells a millimetre across cannot see a strip of billet narrower
+   * than a cell — which is how a rapid down through "open" ground came to be
+   * 1.5mm deep in the stock a tight margin leaves beside a vise jaw. So a spot
+   * the tool has been at is looked for first, and a descent there is `certain`
+   * and goes down at rapid; one only the raster vouches for is fed down, as
+   * every descent was.
+   *
+   * @returns { at: [x, y], certain } or null when nothing beside the span is
+   *   open yet — the first entry of a level, or a region being opened from the
+   *   inside
    */
   openDescent(span) {
     const [sx, sy] = span[0];
+    const r = this.map.radius;
+    for (const at of this.stoodAt(sx, sy, 2.5 * r)) {
+      if (this.canStayDown(at, span[0])) return { at, certain: true };
+    }
     // the direction the span runs, so the search starts to either side of it
     const [nx, ny] = span.length > 1
       ? [span[1][0] - sx, span[1][1] - sy] : [1, 0];
     const len = Math.hypot(nx, ny) || 1;
     const along = [nx / len, ny / len];
-    const r = this.map.radius;
     for (const reach of [r + this.bite, 1.5 * r, 2.5 * r]) {
       for (let k = 0; k < 12; k++) {
         // alternate sides, widening away from the span's own direction
@@ -979,10 +1044,41 @@ class LevelCutter {
         // nothing under the cutter here, so going down is going down through air
         if (this.map.engagementAt(x, y) > 0) continue;
         if (!this.canStayDown([x, y], span[0])) continue;
-        return [x, y];
+        return { at: [x, y], certain: false };
       }
     }
     return null;
+  }
+
+  /**
+   * The few places nearest (x, y), within `within`, where the cutter has stood
+   * at this level's depth — nearest first, as [x, y].
+   *
+   * Along a move the cutter was there for the whole of it, so the nearest point
+   * of the *segment* counts and not only its ends: the disc about any of them
+   * lies inside what the move swept, and that was cut down to the level.
+   */
+  stoodAt(x, y, within) {
+    const t = this.trail;
+    const limit = within * within;
+    const best = [];
+    for (let n = 0; n < t.length; n += 4) {
+      const ax = t[n];
+      const ay = t[n + 1];
+      const dx = t[n + 2] - ax;
+      const dy = t[n + 3] - ay;
+      const lenSq = dx * dx + dy * dy;
+      let u = lenSq > 0 ? ((x - ax) * dx + (y - ay) * dy) / lenSq : 0;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const px = ax + dx * u;
+      const py = ay + dy * u;
+      const d = (px - x) * (px - x) + (py - y) * (py - y);
+      if (d > limit || (best.length >= STOOD_TRIES && d >= best[best.length - 1][0])) continue;
+      best.push([d, px, py]);
+      best.sort((p, q) => p[0] - q[0]);
+      if (best.length > STOOD_TRIES) best.pop();
+    }
+    return best.map(([, px, py]) => [px, py]);
   }
 
   cutSpan(span, entry = false) {
@@ -1019,7 +1115,7 @@ class LevelCutter {
     // Go down where the level is already open, if anywhere near here is, and
     // walk in at depth. See openDescent.
     const open = entry ? null : this.openDescent(span);
-    const [dx, dy] = open ?? [sx, sy];
+    const [dx, dy] = open ? open.at : [sx, sy];
     // the feed plane over this spot, raised over anything left standing — see topAt
     const drop = this.dropHeight(dx, dy);
     const cross = this.cursor && hop != null && this.canHop(this.cursor, [dx, dy])
@@ -1043,8 +1139,15 @@ class LevelCutter {
     }
     this.report.entries++;
     if (open) {
-      // straight down through the space the peel has already emptied, then in
+      // straight down through the space the peel has already emptied, then in.
+      // Where the cutter has stood it is empty to the level — see openDescent — so
+      // all of it but the last hair is rapid: the plunge feed is for metal, and
+      // this was coming down a whole stepdown of nothing at it. On the NEMA 23
+      // mount that is 25mm at 350mm/min, four seconds an entry, for every one of
+      // them. Where only the raster says so, it is fed down as it always was.
       this.report.opened++;
+      const hair = this.z + OPEN_HAIR;
+      if (open.certain && (drop == null || drop > hair + 1e-9)) this.rapidTo(dx, dy, hair);
       this.px = dx; this.py = dy;
       this.emit(dx, dy, this.z, FEED.PLUNGE);
       this.emit(sx, sy, this.z, FEED.LEAD);
@@ -1076,6 +1179,16 @@ class LevelCutter {
         minLength: 2 * this.map.radius,
         onSteepen: (deg) => {
           this.report.steepest = Math.max(this.report.steepest, deg);
+        },
+        // …and so it is plunged, which is held to a stroke of one cutter
+        // diameter and counted, because what it asks of the cutter is not the
+        // ramp angle it was set to
+        maxPlunge: 2 * this.map.radius,
+        rapid: (x, y, z) => this.rapidTo(x, y, z),
+        onPlunge: (depth) => {
+          if (depth <= PLUNGE_WORTH_SAYING * 2 * this.map.radius) return;
+          this.report.plunges++;
+          this.report.plungeDepth = Math.max(this.report.plungeDepth, depth);
         },
       },
     );
@@ -1305,6 +1418,51 @@ const DEPTH_OVER_STEPDOWN = 1.25;
 /** How far over what still stands a rapid has to stop, as a floor under the feed plane's own gap. */
 const OVER_STANDING = 0.5;
 
+/** How far over the level an open descent stops rapiding and starts feeding, in mm. */
+const OPEN_HAIR = 0.5;
+
+/** How many of the places the cutter has stood nearest a span an open descent tries before the raster's. */
+const STOOD_TRIES = 4;
+
+/** How much taller than the part stock has to stand to count as left, in mm. */
+const STRANDED_HEIGHT = 5;
+
+/** And how much of the billet's footprint it has to cover before it is worth a word. */
+const STRANDED_SHARE = 0.005;
+
+/**
+ * The stock no level reached, as { share, tallest }: how much of the billet's
+ * footprint still stands more than STRANDED_HEIGHT over where the part takes
+ * over, and the tallest of it.
+ *
+ * The cutter's centre cannot go where the part is, and a round cutter cannot get
+ * into a gap narrower than itself or the corner of a wall, so there is stock that
+ * stands at the top of the billet on every level and is cut by none of them.
+ * Nothing said so: 2.5% of the footprint of one motor mount and 7.8% of another
+ * went on standing 5mm and more above the part, and the operation read "done".
+ *
+ * The arguments are on the raster every level's map shares, one cell each:
+ * `lowest` the lowest level that cell was stock at, `standing` the lowest it was
+ * cut to (the top of the billet where no level cut it), and `skip` the cells not
+ * to count, where there are any.
+ */
+function strandedStock(lowest, standing, skip = null) {
+  if (!lowest || !standing) return null;
+  let stock = 0;
+  let left = 0;
+  let tallest = 0;
+  for (let k = 0; k < lowest.length; k++) {
+    if (!(lowest[k] < Infinity) || (skip && skip[k])) continue;
+    stock++;
+    const over = standing[k] - lowest[k];
+    if (over > STRANDED_HEIGHT) {
+      left++;
+      if (over > tallest) tallest = over;
+    }
+  }
+  return stock > 0 && left > 0 ? { share: left / stock, tallest } : null;
+}
+
 /** How close to the rim of the cutter a cell has to be before it counts as touched rather than entered. */
 const RIM = 0.01;
 
@@ -1411,6 +1569,13 @@ function stepUpPasses(cl, job, levels, clearance) {
 
 /** The most turns a helical entry takes before it is steepened instead. */
 const HELIX_LAPS = 40;
+
+/**
+ * How deep a straight-down entry has to go, in cutter diameters, before it is
+ * counted and reported: a millimetre or two into solid is the last step of a
+ * ramp, not a plunge anyone needs to hear about.
+ */
+const PLUNGE_WORTH_SAYING = 0.25;
 
 /** Does a span of [x, y] points end where it began? */
 function isClosed(span) {

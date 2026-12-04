@@ -63,13 +63,24 @@ test('clear2d clears between stock and part, walls last', () => {
   assert.close(minDistToPart, 3.5, 0.05, 'respects stock to leave');
 });
 
-test('clear2d rapids travel above the stock, not through it', () => {
+test('clear2d rapids travel above the stock, or a gap over ground its own level above cleared', () => {
   // This used to insist every travelling rapid was at clearance, which is a
   // stricter claim than safety needs and cost a full climb and descent between
   // every ring of every level — 36 of them on a 24mm-deep pocket. What has to
   // be true is that a travelling rapid is above everything the job is made of,
   // and the stock top is that height by definition. See crossingPlane.
+  //
+  // There is one lower height, and it is the one pocket and adaptive have: where
+  // the whole of a link lies inside what the level above emptied, the tool goes
+  // across a gap over *that* floor (strategies/clear2d.js `flyAt`) instead of
+  // climbing out through ground that is no longer there — on a part 25mm deep
+  // that was 252 climbs to clearance, 4.7m of rapid for nothing. It is a
+  // rapid below the top of the stock and safe only because the metal under it
+  // has gone, so the claim is checked against the material, not taken on trust:
+  // engagement.test.js replays it. Here it is pinned to the two heights it may
+  // be — above the stock, or exactly a gap over the floor of the level above.
   const stockTop = 10;
+  const levelAboveFloor = 8;
   const cl = generateToolpath({
     type: 'clear2d', name: 'rough', tool: TOOL,
     mesh: makeBox(20, 20, 10),
@@ -79,22 +90,30 @@ test('clear2d rapids travel above the stock, not through it', () => {
   });
   let prev = null;
   let travels = 0;
+  let low = 0;
   eachMove(cl, (op, x, y, z) => {
     if (op === OP.RAPID && prev) {
       const moved = Math.hypot(x - prev.x, y - prev.y) > 1e-6;
       if (moved) {
         travels++;
-        assert.ok(Math.min(z, prev.z) > stockTop,
-          `a rapid travels at z=${Math.min(z, prev.z)}, into ${stockTop}mm of stock`);
+        const at = Math.min(z, prev.z);
+        if (at <= stockTop) low++;
+        assert.ok(at > stockTop || Math.abs(at - (levelAboveFloor + 1)) < 1e-6,
+          `a rapid travels at z=${at}, into ${stockTop}mm of stock`);
       }
     }
     prev = { x, y, z };
   });
   assert.ok(travels > 0, 'there are travelling rapids to check');
+  assert.ok(low > 0, 'and the level below takes the low link where it can');
 
   // and a clamp in the setup raises the plane over it rather than giving it up:
-  // the hops still travel, at a gap above the clamp (25mm), not at clearance and
-  // not below it
+  // the hops over the work still travel at a gap above the clamp (25mm), not at
+  // clearance. The low links stay inside what the level above cleared, which is
+  // as far from the jaw as the cutting itself goes — never nearer.
+  const jaw = { min: [-5, -15], max: [25, -9] };
+  const toJaw = (x, y) => Math.hypot(
+    Math.max(jaw.min[0] - x, 0, x - jaw.max[0]), Math.max(jaw.min[1] - y, 0, y - jaw.max[1]));
   const clamped = generateToolpath({
     type: 'clear2d', name: 'rough', tool: TOOL,
     mesh: makeBox(20, 20, 10),
@@ -105,15 +124,28 @@ test('clear2d rapids travel above the stock, not through it', () => {
   });
   let last = null;
   let hops = 0;
-  eachMove(clamped, (op, x, y, z) => {
+  let nearestCut = Infinity;
+  let nearestLow = Infinity;
+  eachMove(clamped, (op, x, y, z, i, j, k, feed) => {
+    if (last && op === OP.LINE && feed !== FEED.RAPID) {
+      nearestCut = Math.min(nearestCut, toJaw(x, y), toJaw(last.x, last.y));
+    }
     if (op === OP.RAPID && last && Math.hypot(x - last.x, y - last.y) > 1e-6) {
       hops++;
-      assert.ok(Math.min(z, last.z) >= 26 - 1e-6, `a hop at z=${Math.min(z, last.z)} is under the clamp`);
-      assert.ok(Math.max(z, last.z) < 40 - 1e-6, 'and does not climb to clearance for it');
+      const at = Math.min(z, last.z);
+      assert.ok(Math.max(z, last.z) < 40 - 1e-6, 'a hop does not climb to clearance');
+      if (at < 26 - 1e-6) {
+        // not over the clamp, so it is over the level above — and nowhere near the jaw
+        assert.ok(Math.abs(at - (levelAboveFloor + 1)) < 1e-6,
+          `a hop at z=${at} is neither over the clamp nor over the level above`);
+        nearestLow = Math.min(nearestLow, toJaw(x, y), toJaw(last.x, last.y));
+      }
     }
     last = { x, y, z };
   });
   assert.ok(hops > 0, 'there are hops to check');
+  assert.ok(nearestLow >= nearestCut - 1e-6,
+    `a low hop comes ${nearestLow.toFixed(2)}mm from the jaw, nearer than the cutting does (${nearestCut.toFixed(2)}mm)`);
 });
 
 // --- drill ---

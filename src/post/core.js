@@ -27,6 +27,18 @@ import { Modal, LineWriter, num, customBlock } from './format.js';
 import { planArcs } from './arcs.js';
 import { fiveAxisWriter } from './five.js';
 
+/**
+ * How far apart two holes' depths may be and still share a cycle line, in mm.
+ *
+ * The top of a hole is found by halving the step between two slices, which is
+ * good to a few thousandths and no better: nine holes in one face were found at
+ * -4.002, -4, -4.001 … and every one of them opened and cancelled a cycle of its
+ * own, three lines to a hole where one would do. That is the scan's rounding and
+ * not something anybody drew. A hole that is *really* deeper — the seven
+ * millimetres in the history of `cycle` below — is a long way outside it.
+ */
+const DEPTH_NOISE = 0.005;
+
 export function buildProgram(dialect, ops, options = {}) {
   const w = new LineWriter();
   const modal = new Modal();
@@ -63,6 +75,8 @@ export function buildProgram(dialect, ops, options = {}) {
   // followed by two bare XY lines, and the second hole was drilled seven
   // millimetres short with nothing in the file to say so.
   let cycle = null;
+  // The depth that cycle was written to, which every hole that joins it is cut to
+  let cycleZ = NaN;
   let activeWcs = null;
   // Which setup's operations are being written. A setup is a fixturing — its
   // own stock, its own clamps, its own datum — so crossing from one to the next
@@ -179,8 +193,12 @@ export function buildProgram(dialect, ops, options = {}) {
     motion(w, modal, { rapid: true, x, y, z: travel });
   };
 
-  /** Everything a cycle line states that its short form does not restate. */
-  const cycleKey = (m, feeds2) => `${m.z}|${m.retractZ}|${m.peck}|${m.dwell}|${feeds2.plunge}`;
+  /**
+   * Everything a cycle line states that its short form does not restate, bar
+   * the depth: as it is *written*. Holes whose retract planes are a float32 apart
+   * say the same R, and a cycle that is the same on the page is one cycle.
+   */
+  const cycleKey = (m, feeds2) => `${num(m.retractZ)}|${num(m.peck)}|${num(m.dwell, 2)}|${num(feeds2.plunge, 1)}`;
 
   dialect.header(w, options);
   // The machine's own opening lines, after the dialect's header rather than
@@ -587,7 +605,7 @@ export function buildProgram(dialect, ops, options = {}) {
             dwellDropped = true;
           }
           const key = cycleKey(move, feeds);
-          if (cycle === key) {
+          if (cycle === key && Math.abs(move.z - cycleZ) <= DEPTH_NOISE) {
             dialect.drill.next(w, move);
           } else {
             // a hole that differs in anything but X and Y is a new cycle, and
@@ -595,6 +613,7 @@ export function buildProgram(dialect, ops, options = {}) {
             endCycle();
             dialect.drill.start(w, move, feeds);
             cycle = key;
+            cycleZ = move.z;
           }
         } else {
           // rpm and feedMode go with it for the same reason they go with an

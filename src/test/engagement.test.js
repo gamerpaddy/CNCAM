@@ -95,7 +95,13 @@ class Material {
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         const d = Math.hypot(px - (x0 + dx * t), py - (y0 + dy * t));
         if (d > radius) continue;
-        const surface = Math.max(z0 + (z1 - z0) * t + profile(d), this.floor - 1);
+        // A move straight down has no along-the-move to project a cell onto, and
+        // its tip ends at the bottom of it — not at the top, where t = 0 would
+        // put it. Read from the top, a plunge left the last piece's worth of
+        // stock standing in its own hole, 0.29mm of it, for the rapid that backs
+        // out to find.
+        const tipZ = lenSq > 0 ? z0 + (z1 - z0) * t : Math.min(z0, z1);
+        const surface = Math.max(tipZ + profile(d), this.floor - 1);
         const was = this.top[row + i];
         if (was <= surface + 1e-6) continue;
         if (was > -1e8) {
@@ -500,6 +506,100 @@ test('nor when a deep pocket links below the top of the billet', () => {
   assert.ok(crash < 0.2,
     `pocket rapids ${crash.toFixed(2)}mm inside standing stock, ${crashes} times, `
     + `at ${JSON.stringify(crashAt)}`);
+});
+
+test('nor when clear2d links a gap over the level above, on a deep pocket or round an island', () => {
+  // Z-level clearing takes the same low link pocketing does, and only where the
+  // whole of it lies inside the region of the last level that cut: a gap over
+  // that level's floor, which is under the top of the billet and safe because
+  // the ground there has gone. efficiency.test.js exempts it from "no travelling
+  // rapid below the stock top" and points here, so the claim is replayed:
+  // thirty-odd levels of it, against the material as each move leaves it.
+  const deep = makePocketBlock({ size: 40, pocketSize: 20, height: 30, depth: 24 });
+  const island = makeStepped();
+  const cases = [
+    {
+      name: 'deep pocket', mesh: deep.mesh, stock: { min: [0, 0, 0], max: [40, 40, 30] },
+      params: { topZ: 30, bottomZ: 6, stepdown: 2, clearanceHeight: 45 },
+    },
+    {
+      name: 'island', mesh: island.mesh,
+      stock: { min: [-2, -2, 0], max: [42, 42, island.height + 2] },
+      params: {
+        topZ: island.height + 2, bottomZ: 0, stepdown: 3, clearanceHeight: island.height + 12,
+      },
+    },
+  ];
+  for (const { name, mesh, stock, params } of cases) {
+    const cl = generateToolpath({
+      type: 'clear2d', name, tool: FLAT, mesh, stock,
+      params: {
+        entryGap: 1, tolerance: 0.05, stockToLeave: 0, stepover: 3, direction: 'climb',
+        leadType: 'none', rampAngle: 3, ...params,
+      },
+    });
+    let prev = null;
+    let low = 0;
+    eachMove(cl, (op, x, y, z) => {
+      if (op === OP.RAPID && prev && Math.hypot(x - prev.x, y - prev.y) > 1e-6
+        && Math.min(z, prev.z) < stock.max[2] - 1e-6) low++;
+      prev = { x, y, z };
+    });
+    assert.ok(low > 0, `${name}: there are low links to check`);
+    const { crash, crashAt, crashes } = load(cl, { tool: FLAT, stock });
+    assert.ok(crash < 0.2,
+      `${name}: clear2d rapids ${crash.toFixed(2)}mm inside standing stock, ${crashes} times, `
+      + `at ${JSON.stringify(crashAt)}`);
+  }
+});
+
+test('nor when adaptive drops through its own level at rapid, or pecks a plunge back into its own hole', () => {
+  // Two rapids that go down below the top of the billet, and both are safe only
+  // because of what the program has already cut. An open descent comes down
+  // through ground the level above emptied, stopping half a millimetre over the
+  // floor; a pecked plunge backs out of its hole and drops back to half a
+  // millimetre over where the last stroke ended. Replayed against the material,
+  // neither may go through any that is left standing.
+  const open = makePocketBlock({ size: 80, pocketSize: 50, height: 20, depth: 14 });
+  const part = makeStepped();
+  // no flute length given, which is three radii of it: that is what makes a level
+  // of the stepped part deep enough to need a plunge at all
+  const PLAIN = { number: 1, type: 'flat', name: '6mm flat', diameter: 6, spindleRpm: 12000, feedCut: 800, feedPlunge: 250 };
+  const cases = [
+    {
+      name: 'open descents', tool: FLAT, mesh: open.mesh, stock: { min: [0, 0, 0], max: [80, 80, 20] },
+      params: { topZ: 20, bottomZ: open.floorZ, stepdown: 7, clearanceHeight: 30, rampAngle: 2 },
+    },
+    {
+      name: 'pecked plunges', tool: PLAIN, mesh: part.mesh,
+      stock: { min: [-2, -2, 0], max: [42, 42, part.height + 2] },
+      params: {
+        topZ: part.height + 2, bottomZ: 0, stepdown: 15, clearanceHeight: part.height + 12,
+        rampAngle: 3,
+      },
+    },
+  ];
+  for (const { name, tool, mesh, stock, params } of cases) {
+    const cl = generateToolpath({
+      type: 'adaptive', name, tool, mesh, stock,
+      params: {
+        entryGap: 1, tolerance: 0.01, stockToLeave: 0, stepover: 0.5, engagement: 0.2,
+        direction: 'climb', ...params,
+      },
+    });
+    let prev = null;
+    let low = 0;
+    eachMove(cl, (op, x, y, z) => {
+      if (op === OP.RAPID && prev && z < prev[2] - 1e-6 && z < stock.max[2] - 1e-6
+        && Math.hypot(x - prev[0], y - prev[1]) < 1e-9) low++;
+      prev = [x, y, z];
+    });
+    assert.ok(low > 0, `${name}: there are rapid descents below the billet to check`);
+    const { crash, crashAt, crashes } = load(cl, { tool, stock });
+    assert.ok(crash < 0.2,
+      `${name}: adaptive rapids ${crash.toFixed(2)}mm inside standing stock, ${crashes} times, `
+      + `at ${JSON.stringify(crashAt)}`);
+  }
 });
 
 test('and a pass never takes more than its stepdown at full width', () => {

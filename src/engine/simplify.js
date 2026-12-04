@@ -211,7 +211,10 @@ export class CollinearFilter {
  * it is the one this rule exists to not cause.
  *
  * Nothing is dropped ahead of a cut, ahead of a drill cycle, or as the first
- * move of a program.
+ * move of a program — nor directly after a plunge, when the caller says which
+ * feed class that is. A rapid that backs out of a plunge and one that comes
+ * back down at the same XY is a peck: the retract is the point of it, and
+ * dropping it leaves the tool where it was with half a millimetre of lift.
  *
  * Events are keyed by move index, so they are carried onto the first surviving
  * move at or after where they were — a tool change that landed on a dropped
@@ -220,7 +223,7 @@ export class CollinearFilter {
  * @param program a finished CL program
  * @returns the same shape, with the pointless rapids gone
  */
-export function dropRedundantRapids(program, stride, RAPID, DRILL = 2) {
+export function dropRedundantRapids(program, stride, RAPID, DRILL = 2, PLUNGE = null) {
   const { moves, count, events } = program;
   if (count < 2) return program;
 
@@ -249,6 +252,9 @@ export function dropRedundantRapids(program, stride, RAPID, DRILL = 2) {
     // the ones already dropped
     // purely vertical: the tool was already at this XY
     if (!same(n - 1, n)) continue;
+    // out of a plunge and back in again: a peck, not a detour
+    if (PLUNGE != null && moves[(n - 1) * stride] !== RAPID && moves[(n - 1) * stride] !== DRILL
+      && moves[(n - 1) * stride + 7] === PLUNGE) continue;
     let m = n + 1;
     while (m < count && !keep[m]) m++;
     if (m >= count || moves[m * stride] !== RAPID || !same(n, m)) continue;

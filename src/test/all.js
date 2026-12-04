@@ -28,6 +28,8 @@ import './lathe-tooling.test.js';
 import './adaptive.test.js';
 import './engagement.test.js';
 import './rest.test.js';
+import './finished-ground.test.js';
+import './audit-fixes.test.js';
 import './workpiece.test.js';
 import './verify.test.js';
 import './backplot.test.js';

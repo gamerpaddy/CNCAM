@@ -11,6 +11,7 @@
 import { CLBuilder, lastXY } from '../cl.js';
 import { plural, pluralEs } from '../text.js';
 import { concentricRings, coreEntry } from '../rings.js';
+import { SteepRamps } from '../linking.js';
 import { mergeTolerance } from '../simplify.js';
 import {
   offsetLoops, enclosedVoids, diffLoops, loopArea, intersectLoops,
@@ -119,6 +120,9 @@ export function generatePocket({
   // other wall — see contour.js leadRoomFor. A wall's lead curls into the pocket
   // and has to stay there.
   const leadNotes = { gouged: 0 };
+  // Ramps that had to come down steeper than the angle set — see SteepRamps.
+  const ramps = new SteepRamps();
+  const onSteepen = (degrees) => ramps.note(degrees);
   const roomAt = new Map();   // level → its lead room, built when a lead asks
   const roomOf = (level) => {
     if (!roomAt.has(level)) roomAt.set(level, leadRoomFor(level.area, leadNotes));
@@ -276,6 +280,7 @@ export function generatePocket({
       leadRoom: p.room,
       atDepth: p.atDepth,
       runIn: p.runIn,
+      onSteepen,
       // arrive over this pass at the height that clears what is between here
       // and the last one — inside a pocket this operation has already opened,
       // that is a lift to just above its floor rather than over the whole billet
@@ -340,6 +345,7 @@ export function generatePocket({
     cl.info(`the ${lead.type} lead is left off ${plural(leadNotes.gouged, 'pass', 'passes')} `
       + 'where it would have reached across the pocket into a wall — a smaller lead radius keeps it.');
   }
+  if (cutAnything) ramps.report(cl, params.rampAngle ?? 0);
   if (!cutAnything) {
     // "nothing here" and "nothing this tool can reach" are very different
     // problems, and only one of them is fixed by picking a smaller cutter

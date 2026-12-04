@@ -20,7 +20,7 @@
 // finished, and the tool is dropped on the same surface and judged by the same
 // links as the parallel pass (see parallel3d.js prepareFinish).
 
-import { prepareFinish, emitOrdered } from './parallel3d.js';
+import { prepareFinish, emitOrdered, noteLeftOut } from './parallel3d.js';
 import { regionRefusal } from '../regions.js';
 
 /** The spacing a ball of radius R leaves a cusp of height h at, mm. */
@@ -107,10 +107,15 @@ export function generateScallop({
   const spacing = Math.min(tool.diameter * 0.9, scallopSpacing(R, height) * 0.95);
   const prepared = prepareFinish({
     mesh, tool, params: given, stock, regions, earlier, stepOf: () => Math.max(0.05, spacing), label: 'scallop finishing',
+    skipFinished: true,
   });
   if (prepared.empty) return prepared.cl.finish();
+  // `probe` is the whole surface and `sample` is what is left to cut of it. The
+  // distance field is spaced over the former, so the passes that remain are
+  // exactly where they would have been — leaving a faced top out of the field
+  // would make its edge a boundary and move every contour on the dome beside it.
   const {
-    cl, r, tolerance, clearance, feedPlane, map, box, probe, sample, link,
+    cl, r, tolerance, clearance, feedPlane, map, box, probe, sample, link, leftOut,
   } = prepared;
 
   // --- the distance field, over a grid no finer than the spacing can use ---
@@ -294,6 +299,9 @@ export function generateScallop({
   }
 
   if (paths.length === 0) {
+    if (noteLeftOut(cl, leftOut(), { cutAnything: false, what: 'scallop finishing' })) {
+      return cl.finish();
+    }
     const why = regionRefusal(regions, r, tolerance);
     cl.warn(why
       ? `scallop finishing produced no passes — ${why}`
@@ -302,6 +310,7 @@ export function generateScallop({
   }
   cl.info(`${levels} passes ${spacing.toFixed(3)}mm apart along the surface — a ${height}mm scallop `
     + `from a ⌀${tool.diameter} cutter of radius ${R}`);
+  noteLeftOut(cl, leftOut(), { cutAnything: true, what: 'scallop finishing' });
   emitOrdered(cl, paths, { clearance, feedPlane, link });
   return cl.finish();
 }

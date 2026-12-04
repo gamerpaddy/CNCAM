@@ -7,10 +7,10 @@
 // Pass order per depth: see `orderRings`. It is the whole difference between a
 // pass that takes the stepover it was set and one that slots at full width.
 
-import { CLBuilder, FEED, lastXY } from '../cl.js';
+import { CLBuilder, FEED, lastXY, lastZ } from '../cl.js';
 import { plural, pluralEs } from '../text.js';
 import { concentricRings, coreEntry } from '../rings.js';
-import { cutSpanWithRamp } from '../linking.js';
+import { cutSpanWithRamp, SteepRamps } from '../linking.js';
 import { mergeTolerance } from '../simplify.js';
 import {
   offsetLoops, diffLoops, loopArea, unionWithHoles,
@@ -18,11 +18,13 @@ import {
 import { SilhouetteStack, silhouetteAbove } from '../../geom/silhouette.js';
 import { depthLevelsFor, depthRefusal, stockOutline } from '../stock.js';
 import { applyRegionsToArea, clearedEdgeAt, regionRefusal, standingTopAt } from '../regions.js';
-import { loopBorderedBy, pointInLoops, distanceToLoops } from '../../geom/inside.js';
+import {
+  loopBorderedBy, pointInLoops, distanceToLoops, segmentInLoops,
+} from '../../geom/inside.js';
 import { cutLoopPass, finishLaps } from './contour.js';
 import { roomOutside } from '../leads.js';
 import { applyCutting } from '../cutting.js';
-import { crossingPlane, goHome, entryPlane } from '../heights.js';
+import { crossingPlane, goHome, entryPlane, entryGapOf } from '../heights.js';
 import { Ground } from '../ground.js';
 import { fluteLengthOf } from '../tool-geometry.js';
 
@@ -147,6 +149,30 @@ export function generateClear({
   const leadNotes = { gouged: 0 };
   const roomFor = (keepout) => roomOutside(keepout, { stock, regions, radius: r, tolerance, notes: leadNotes });
   const leading = (lead.type ?? 'none') !== 'none' && lead.radius > 0;
+  // Ramps that had to come down steeper than the angle set — see SteepRamps.
+  const ramps = new SteepRamps();
+  const onSteepen = (degrees) => ramps.note(degrees);
+  // The highest the tool travels between passes, and the ground a link may fly
+  // lower over.
+  //
+  // Every link between two passes climbed to the crossing plane — an entry gap
+  // over the *billet* — and came back down: at the bottom of a 30mm pocket that
+  // is a 30mm climb and a 30mm descent to move one stepover sideways. Measured on
+  // the bracket, 252 of them, 4.7m of rapid more than the move needed, a tenth of
+  // the cycle spent in the air.
+  //
+  // The level above took everything in its region down to where this level
+  // starts, so the tool may fly an entry gap over *that* floor wherever the
+  // straight line between the two passes stays inside what it emptied — the
+  // whole of the cutter, since its centre line does, is over ground that is
+  // down. Anywhere else, across the part or out of the region, nothing is known
+  // and the crossing plane stands. Pocketing plans its links the same way, and
+  // for the reason it spells out: what the *part* is does not say what the
+  // *stock* is, which is why this reads the region the level cleared and not the
+  // part's outline.
+  const ceiling = crossAt != null ? Math.min(crossAt, clearance) : clearance;
+  const gap = entryGapOf(params);
+  let clearedAbove = null;        // the region the last level that cut anything emptied
   const levels = depthLevelsFor(params, mesh, tool);
   for (const z of levels) {
     // The part as it stands the allowance *below* the cutter, not level with
@@ -169,6 +195,11 @@ export function generateClear({
     const region = regionAt(finalShadow, allowance, z);
     if (region.length === 0) continue;
     const leadRoom = leading ? roomFor(keepout) : null;
+    // See `clearedAbove`: where a link may fly low at this level, and how low.
+    const flyAt = crossAt != null && clearedAbove ? Math.min(ceiling, zEntry + gap) : ceiling;
+    const hop = flyAt < ceiling - 1e-9
+      ? { exitAt: flyAt, link: (a, b) => (segmentInLoops(clearedAbove, a[0], a[1], b[0], b[1], 1e-3) ? flyAt : null) }
+      : {};
 
     let cutHere = false;
     // One family of concentric passes per connected piece of the region. Kept
@@ -240,11 +271,11 @@ export function generateClear({
         // the interior passes — ramp those in along the path instead
         const cut = closed
           ? cutLoopPass(cl, loop, zStart, z, {
-            clearance, direction, params, crossAt, leadRoom,
+            clearance, direction, params, crossAt, leadRoom, onSteepen, ...hop,
             lead: ringSide(loop, k === 0 ? lead : { type: 'none', radius: 0 }, keepout),
           })
           : cutSpanPass(cl, loop, zStart, z, {
-            clearance, params, crossAt, step,
+            clearance, params, crossAt, step, onSteepen, ...hop,
             // Where the pass before this one cleared, so this one can drop into
             // the space rather than ramp its way in — see `cutSpanPass`.
             cleared: clearedBeside,
@@ -256,8 +287,15 @@ export function generateClear({
     if (cutHere) {
       cutAnything = true;
       zEntry = z;
+      clearedAbove = region;
       ground.cut(offsetLoops(region, r, tolerance), z);
     }
+  }
+  // The links above may have left the tool standing low, and what follows —
+  // finish passes, then whatever the next operation is — arrives from clearance
+  // or the crossing plane and knows nothing of the ground this level emptied.
+  if (cutAnything && cl.count > 0 && (lastZ(cl) ?? ceiling) < ceiling - 1e-9) {
+    cl.rapid(...lastXY(cl), ceiling);
   }
 
   // Finish passes: walk the wall again at final depth with progressively less
@@ -312,6 +350,7 @@ export function generateClear({
     cl.info(`the ${lead.type} lead is left off ${plural(leadNotes.gouged, 'pass', 'passes')} `
       + 'where it would have swung into the part or a clamp — a smaller lead radius keeps it.');
   }
+  if (cutAnything) ramps.report(cl, params.rampAngle ?? 0);
   if (!cutAnything) {
     // see engine/regions.js regionRefusal: a picked face that leaves the cutter
     // nowhere to go is not a heights problem, and saying it is wastes the user's
@@ -666,11 +705,11 @@ function splitBySide(rawLoop, { air, part }, step) {
  * (the first pass of a level) does it fall back to ramping.
  */
 function cutSpanPass(cl, span, zEntry, z, {
-  clearance, params, crossAt, step, cleared, room,
+  clearance, params, crossAt, step, cleared, room, exitAt = null, link = null, onSteepen = null,
 }) {
   const n = span.length / 2;
   if (n < 2) return false;
-  const home = crossAt != null && crossAt > z + 1e-9 ? Math.min(crossAt, clearance) : clearance;
+  const ceiling = crossAt != null && crossAt > z + 1e-9 ? Math.min(crossAt, clearance) : clearance;
   const pts = [];
   for (let i = 0; i < n; i++) pts.push([span[i * 2], span[i * 2 + 1]]);
   // Entered from the end nearest the tool, for the same reason every other pass
@@ -682,25 +721,38 @@ function cutSpanPass(cl, span, zEntry, z, {
     const tail = Math.hypot(pts[n - 1][0] - at[0], pts[n - 1][1] - at[1]);
     if (tail < head) pts.reverse();
   }
+  const drop = entryBeside(pts, step, cleared, room);
+  // How high to cross to where the pass starts, which is known now and was not
+  // when the pass before it left: it leaves at `exitAt`, an entry gap over the
+  // floor, and a link that is not known to be over cleared ground climbs the
+  // rest of the way here — straight up, never diagonally. See cutLoopPass.
+  let home = ceiling;
+  if (link && cl.count > 0) {
+    const at = lastXY(cl);
+    const here = lastZ(cl);
+    const over = link(at, drop ?? pts[0]);
+    home = over != null && Number.isFinite(over) ? Math.min(ceiling, Math.max(over, here ?? over)) : ceiling;
+    if (here != null && here < home - 1e-9) cl.rapid(at[0], at[1], home);
+  }
+  const leaveAt = exitAt != null && exitAt > z + 1e-9 ? Math.min(exitAt, ceiling) : ceiling;
   const rawFeedPlane = entryPlane(params, zEntry, z);
   const feedPlane = rawFeedPlane == null ? null : Math.min(rawFeedPlane, home);
 
-  const drop = entryBeside(pts, step, cleared, room);
   if (drop) {
     cl.rapid(drop[0], drop[1], home);
     if (feedPlane != null && feedPlane > z + 1e-9) cl.rapid(drop[0], drop[1], feedPlane);
     cl.cut(drop[0], drop[1], z, FEED.PLUNGE);          // through air the last pass made
     cl.cut(pts[0][0], pts[0][1], z, FEED.LEAD);        // and sideways into the cut
     for (let i = 1; i < pts.length; i++) cl.cut(pts[i][0], pts[i][1], z);
-    cl.rapid(...lastXY(cl), home);
+    cl.rapid(...lastXY(cl), leaveAt);
     return true;
   }
 
   cl.rapid(pts[0][0], pts[0][1], home);
   if (feedPlane != null && feedPlane > z + 1e-9) cl.rapid(pts[0][0], pts[0][1], feedPlane);
   cutSpanWithRamp((x, y, zz, feed = FEED.CUT) => cl.cut(x, y, zz, feed),
-    pts, zEntry, z, params.rampAngle ?? 0);
-  cl.rapid(...lastXY(cl), home);
+    pts, zEntry, z, params.rampAngle ?? 0, { onSteepen });
+  cl.rapid(...lastXY(cl), leaveAt);
   return true;
 }
 

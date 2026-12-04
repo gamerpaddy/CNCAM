@@ -284,7 +284,7 @@ export class CLBuilder {
     // The link moves nobody needs: a retract to clearance followed by a rapid
     // straight back down at the same XY, which is what every depth level of
     // every 2.5D strategy emits between its passes. See engine/simplify.js.
-    return exact ? program : dropRedundantRapids(program, MOVE_STRIDE, OP.RAPID);
+    return exact ? program : dropRedundantRapids(program, MOVE_STRIDE, OP.RAPID, OP.DRILL, FEED.PLUNGE);
   }
 }
 

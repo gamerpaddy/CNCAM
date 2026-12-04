@@ -26,7 +26,9 @@ import {
   loopsBounds, offsetLoops, intersectLoops, unionWithHoles,
 } from '../../geom/clipper.js';
 import { silhouetteAbove } from '../../geom/silhouette.js';
-import { applyRegionsToArea, regionsActive, regionRefusal } from '../regions.js';
+import {
+  applyRegionsToArea, regionsActive, regionRefusal, clearedProbe,
+} from '../regions.js';
 import { pointInLoops } from '../../geom/inside.js';
 import { applyCutting } from '../cutting.js';
 import {
@@ -42,6 +44,9 @@ import {
  * to disagree about a region someone excluded. So it is answered here, once.
  *
  * @param options.radius the cutter's radius, which grows the boundary
+ * @param options.heightAware the ground earlier passes cleared is *not* taken
+ *   out of the window, because the caller asks about it point by point, at the
+ *   height it is about to cut there — see `prepareFinish` `skipFinished`
  * @returns null when no area is left after the region filter, else
  *   `{ area, boundary, limit, limited, box, insideArea, probeWith }` —
  *   `probeWith(surfaceAt)` is the `[x, y, z|null, offLimits]` probe over
@@ -49,8 +54,16 @@ import {
  *   strategy, the same for the 5-axis one)
  */
 export function finishingWindow({
-  mesh, stock, regions, params, radius: r, tolerance,
+  mesh, stock, regions: given, params, radius: r, tolerance, heightAware = false,
 }) {
+  // What an earlier pass cleared is a fact about a *level*, and a window is flat.
+  // Taken out of it as it stands, it asks the deepest level — the one that
+  // claims the least after a roughing pass and the most after a facing pass,
+  // where it is the whole billet and the window comes back empty (see
+  // regions.js clearedProbe). A plain list of loops has no levels to ask about
+  // and keeps the old meaning.
+  const regions = heightAware && given?.cleared?.[0]?.loops
+    ? { ...given, cleared: [] } : given;
   // machining area: the stock footprint, narrowed by any picked regions
   const area = applyRegionsToArea(stockOutline(stock, 0), regions, { radius: r, tolerance });
   if (area.length === 0) return null;
@@ -160,13 +173,18 @@ export function finishingWindow({
  *
  * @param stepOf (tool, params) => the spacing the pass will use, mm — it sizes
  *   the grid, so it is asked before the surface is built
+ * @param skipFinished leave out the ground that is already at its finished
+ *   height — see `sample` below. Asked by the passes that cover a whole face
+ *   with path (the raster and the scallop), where re-tracing a faced top or a
+ *   floor the roughing took to size is most of the program; the pencil pass
+ *   follows creases and has none of that to leave out.
  * @returns the working set, or `{ cl, empty: true }` when the region filter
  *   leaves nothing to machine
  */
 export function prepareFinish({
   mesh, tool, params: given, stock, regions, earlier = null,
   stepOf = (t, p) => Math.max(0.05, (p.stepover ?? 0.25) * t.diameter),
-  label = 'parallel finishing',
+  label = 'parallel finishing', skipFinished = false,
 }) {
   // clear of the steps the roughing ahead of this leaves — see heights.js
   const clear = clearOfRoughing(given, earlier);
@@ -204,7 +222,7 @@ export function prepareFinish({
   // machining area: the stock footprint, narrowed by any picked regions, and the
   // part's own boundary — shared with the 5-axis finish, see finishingWindow
   const scope = finishingWindow({
-    mesh, stock, regions, params, radius: r, tolerance,
+    mesh, stock, regions, params, radius: r, tolerance, heightAware: skipFinished,
   });
   if (!scope) {
     cl.warn(`${label} has nothing left to machine after the region filter`);
@@ -230,9 +248,64 @@ export function prepareFinish({
 
   const probe = scope.probeWith(surfaceAt);
 
+  /**
+   * The ground the passes before this one have already left at the height this
+   * one would cut it at — or null where there is none, which is every pass that
+   * did not ask, and every first operation.
+   *
+   * Whether to cut a place is a question about its *height*, so it is asked here,
+   * where the height is known, and not of the machining area up front, where it
+   * is not. See regions.js clearedProbe for what the answer rests on.
+   */
+  const finished = skipFinished
+    ? clearedProbe(regions, { radius: r, tolerance, bounds: box }) : null;
+
+  /**
+   * `probe`, less what is already at its finished height.
+   *
+   * Reported as *empty*, not off-limits: nothing is wrong with crossing it, the
+   * cutter simply has nothing to take there — so a gap in the raster that this
+   * leaves is crossed at the surface when it is short, and is a retract when it
+   * is long, the same as every other gap in the surface.
+   */
+  const probeCut = finished
+    ? (x, y) => {
+      const p = probe(x, y);
+      return p[2] !== null && finished(x, y, p[2]) ? [x, y, null, false] : p;
+    }
+    : probe;
+
   const sample = (x, y) => {
-    const p = probe(x, y);
+    const p = probeCut(x, y);
     return p[2] === null ? null : p;
+  };
+
+  /**
+   * How much of what this pass could reach is already finished, as a share of it
+   * and in mm² — asked once the pass is made, to say what it left out. A grid of
+   * samples over the window rather than a count from the raster, because the
+   * raster is walked coarsely and refined where the surface does something, so
+   * what it happens to visit is no measure of area.
+   *
+   * @returns { share, area } or null when nothing was left out
+   */
+  const leftOut = () => {
+    if (!finished) return null;
+    const width = box.max[0] - box.min[0];
+    const depth = box.max[1] - box.min[1];
+    // about ten thousand samples, whatever the size of the part
+    const pitch = Math.max(map.cellSize, Math.sqrt((width * depth) / 10_000));
+    let reachable = 0;
+    let done = 0;
+    for (let y = box.min[1] + pitch / 2; y < box.max[1]; y += pitch) {
+      for (let x = box.min[0] + pitch / 2; x < box.max[0]; x += pitch) {
+        const p = probe(x, y);
+        if (p[2] === null) continue;
+        reachable++;
+        if (finished(x, y, p[2])) done++;
+      }
+    }
+    return done > 0 ? { share: done / reachable, area: done * pitch * pitch } : null;
   };
 
   /**
@@ -287,21 +360,73 @@ export function prepareFinish({
   return {
     cl, clear, params, r, step, tolerance, clearance, stockToLeave, feedPlane,
     map, kernel, scope, area, boundary, limit, limited, box, insideArea,
-    surfaceAt, probe, sample, link,
+    surfaceAt, probe, probeCut, sample, link, leftOut,
   };
+}
+
+/**
+ * Say what a pass left out because the passes before it had already finished it
+ * — and, where that is all of it, say that instead of "produced no passes",
+ * which sends somebody to Top Z and Bottom Z for a pass that is working exactly
+ * as asked.
+ *
+ * Nothing is said for a sliver. A pass that skips 1% of its surface has not
+ * changed in any way worth a line in the operation's notes.
+ *
+ * @param left what `prepareFinish` `leftOut()` returned
+ * @param cutAnything whether the pass has any motion at all
+ * @param what the pass's name, for the sentence: "parallel finishing"
+ * @returns true when it said the pass has nothing to do — the caller then has
+ *   no other reason to give
+ */
+export function noteLeftOut(cl, left, { cutAnything, what }) {
+  if (!left) return false;
+  const area = Math.round(left.area);
+  const share = Math.round(left.share * 100);
+  if (!cutAnything) {
+    // "most of it", not "some of it": a pass that cut nothing for another reason
+    // and happens to have skipped a corner is not out of work, it is broken
+    if (left.share < 0.5) return false;
+    cl.warn(`${what} has nothing left to cut — the passes before it already leave `
+      + `the surface it could reach (${area}mm²) at its finished height`);
+    return true;
+  }
+  if (left.share >= 0.02) {
+    cl.info(`${share}% of the surface (${area}mm²) is left out: the passes before this one `
+      + 'already leave it at its finished height');
+  }
+  return false;
 }
 
 export function generateParallel3d({
   mesh, tool, params: given, stock, regions, earlier = null,
 }) {
-  const prepared = prepareFinish({ mesh, tool, params: given, stock, regions, earlier });
+  const prepared = prepareFinish({
+    mesh, tool, params: given, stock, regions, earlier, skipFinished: true,
+  });
   if (prepared.empty) return prepared.cl.finish();
   const {
-    cl, params, r, step, tolerance, clearance, feedPlane, map, box, probe, sample, link,
+    cl, params, r, step, tolerance, clearance, feedPlane, map, box, probeCut, sample, link, leftOut,
   } = prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
   const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;
+
+  // what to say once the passes are down: what was left out as already finished,
+  // or why there are none
+  const wrapUp = (what) => {
+    const left = leftOut();
+    if (cl.count > 0) {
+      noteLeftOut(cl, left, { cutAnything: true, what });
+    } else if (!noteLeftOut(cl, left, { cutAnything: false, what })) {
+      // see engine/regions.js regionRefusal
+      const why = regionRefusal(regions, r, tolerance);
+      cl.warn(why
+        ? `${what} produced no passes — ${why}`
+        : `${what} produced no passes — check Top Z and Bottom Z`);
+    }
+    return cl.finish();
+  };
 
   if (pattern === 'flow') {
     emitFlowPasses(cl, {
@@ -310,13 +435,7 @@ export function generateParallel3d({
       // to straight passes at the nominal raster angle
       flatHeading: [Math.cos(angle), Math.sin(angle)],
     });
-    if (cl.count === 0) {
-      const why = regionRefusal(regions, r, tolerance);
-      cl.warn(why
-        ? `follow-slope finishing produced no passes — ${why}`
-        : 'follow-slope finishing produced no passes — check Top Z and Bottom Z');
-    }
-    return cl.finish();
+    return wrapUp('follow-slope finishing');
   }
 
   // sweep in a rotated frame so the raster angle is just a change of basis
@@ -401,7 +520,7 @@ export function generateParallel3d({
     const dir = forward ? 1 : -1;
     const probeAt = (s) => {
       const [x, y] = toWorld(u0 + dir * s, v);
-      return probe(x, y);
+      return probeCut(x, y);
     };
     /**
      * A one-way row does not carry on from where the last one ended.
@@ -434,14 +553,7 @@ export function generateParallel3d({
   }
 
   if (state.cutting) cl.rapid(...lastXY(cl), clearance);
-  if (cl.count === 0) {
-    // see engine/regions.js regionRefusal
-    const why = regionRefusal(regions, r, tolerance);
-    cl.warn(why
-      ? `parallel finishing produced no passes — ${why}`
-      : 'parallel finishing produced no passes — check Top Z and Bottom Z');
-  }
-  return cl.finish();
+  return wrapUp('parallel finishing');
 }
 
 /**

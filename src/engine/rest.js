@@ -56,6 +56,25 @@ import { stockOutline } from './stock.js';
 const ROUGHS_THE_BILLET = new Set(['clear2d', 'adaptive', 'pocket', 'slot']);
 
 /**
+ * The finishing strategies that cover a whole face with path — and so, with a
+ * facing pass ahead of them, re-trace the face.
+ *
+ * The same argument as above, one operation later. A facing pass leaves the top
+ * of the part at its finished height, and a raster or a scallop pass over a part
+ * with a flat top puts a pass across that top at that height: 83–97% of the
+ * cutting length of a scallop pass on the bike-connector body was constant-Z
+ * motion over the faced top, in contact with metal it did not remove. Nobody
+ * means a finisher to repeat the face, and the saving is exact — these ask the
+ * question point by point, at the height they would cut (regions.js
+ * clearedProbe), so a face that stopped short of the finished height, or left
+ * an allowance, is not skipped where it did not get there.
+ *
+ * The waterline and the pencil pass are not on the list: they follow the part's
+ * contours and creases, not its faces, and have no top to re-trace.
+ */
+const FINISHES_FLATS = new Set(['parallel3d', 'scallop']);
+
+/**
  * The operations ahead of `op` whose cuts it leaves out, in program order.
  *
  * All of them with rest machining on; the facing passes otherwise, for the
@@ -69,7 +88,7 @@ const ROUGHS_THE_BILLET = new Set(['clear2d', 'adaptive', 'pocket', 'slot']);
  */
 export function deductedBefore(op, operations) {
   const all = !!op?.params?.restMachining;
-  if (!all && !ROUGHS_THE_BILLET.has(op?.type)) return [];
+  if (!all && !ROUGHS_THE_BILLET.has(op?.type) && !FINISHES_FLATS.has(op?.type)) return [];
   const out = [];
   for (const previous of operations ?? []) {
     if (previous.id === op.id) break;

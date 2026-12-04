@@ -30,6 +30,14 @@ import { tipLengthOf, tipAngleOf } from '../tool-geometry.js';
 const EPS = 1e-3;
 const MAX_SLICES = 96;      // scan budget; slicing a real mesh is not free
 
+/**
+ * How deep, in drill diameters, a hole may be and still be drilled in one go
+ * when no peck was asked for. Past it the chips do not get out ahead of the
+ * drill: a standard drill is good for three or four diameters unaided and five
+ * with coolant, and the number here is the top of that.
+ */
+const PLAIN_DEPTH_D = 5;
+
 export function generateDrill({
   mesh, tool, params, regions, drawing, stock,
 }) {
@@ -119,6 +127,16 @@ export function generateDrill({
   const point = tipLengthOf(tool);
   const underside = bounds.min[2];
   let brokeThrough = 0;
+  // What a drill is good for in one go, and what it is not. Both are about the
+  // chips: a drill's flutes carry them out of the hole, so a hole longer than the
+  // flutes cannot be cleared whatever is done about the peck, and one deeper than
+  // a handful of diameters packs them in before the drill gets to the bottom.
+  const flutes = tool.fluteLength > 0 ? tool.fluteLength : 0;
+  const peckAsked = Math.max(0, params.peck ?? 0);
+  const dwell = Math.max(0, params.dwell ?? 0);
+  let autoPecked = 0;
+  let pastFlutes = 0;
+  let deepest = 0;
   cl.rapid(holes[0].cx, holes[0].cy, clearance);
   for (const h of holes) {
     // a blind hole modelled to its own floor should be drilled to that floor,
@@ -128,11 +146,23 @@ export function generateDrill({
       z -= point;
       brokeThrough++;
     }
-    cl.drill(h.cx, h.cy, z, {
-      retractZ,
-      peck: params.peck ?? 0,
-      dwell: params.dwell ?? 0,
-    });
+    // From where the drill meets metal: the hole's own top where it has one (a
+    // hole that opens in a pocket floor), the part's top where it does not
+    const depth = Math.max(0, Math.min(Number.isFinite(h.top) ? h.top : topZ, topZ) - z);
+    deepest = Math.max(deepest, depth);
+    if (flutes > 0 && depth > flutes + EPS) pastFlutes++;
+    // A depth of 0 is "one go", and a hole this deep in one go is a drill buried
+    // to its shoulder with its chips behind it: measured on a 105mm part, the
+    // 6mm drill preset went down all of it in a single G81. Beyond a few
+    // diameters the cycle pecks, one diameter a stroke, unless a dwell was asked
+    // for — a peck cycle and a dwell do not share a control's cycle word — or a
+    // depth was typed, which is taken as written.
+    let peck = peckAsked;
+    if (!(peck > 0) && !(dwell > 0) && depth > PLAIN_DEPTH_D * tool.diameter + EPS) {
+      peck = tool.diameter;
+      autoPecked++;
+    }
+    cl.drill(h.cx, h.cy, z, { retractZ, peck, dwell });
   }
   cl.info(`${plural(holes.length, 'hole')} at ⌀${(holes[0].r * 2).toFixed(2)}`
     + (found.length > holes.length
@@ -142,6 +172,17 @@ export function generateDrill({
   if (brokeThrough > 0) {
     cl.info(`${plural(brokeThrough, 'through hole')} taken ${point.toFixed(2)}mm past the `
       + `underside, so the ${tipAngleOf(tool)}° point clears it`);
+  }
+  if (autoPecked > 0) {
+    cl.info(`${plural(autoPecked, 'hole')} deeper than ${PLAIN_DEPTH_D}x the drill's diameter `
+      + `${verb(autoPecked, 'is', 'are')} pecked ${tool.diameter}mm at a time to clear the chips — `
+      + 'type a Peck depth to choose another');
+  }
+  if (pastFlutes > 0) {
+    cl.warn(`${plural(pastFlutes, 'hole')} ${verb(pastFlutes, 'is', 'are')} deeper than this `
+      + `drill's ${flutes}mm of flutes (deepest ${deepest.toFixed(1)}mm, `
+      + `${(deepest / tool.diameter).toFixed(1)}x its diameter) — past them the chips have no way out `
+      + 'and the shank rubs the wall. Use a longer drill, or drill from both sides.');
   }
   return cl.finish();
 }

@@ -249,15 +249,17 @@ test('no milling strategy goes home between passes when it need not', () => {
         // and never *through* the stock: below its top a travelling rapid is a
         // crash, whatever it saves.
         //
-        // Adaptive and pocket are exempt because they have a second, lower
-        // plane the others do not: inside a level's allowed region the material
-        // has already been taken down to the level above, so they cross at a
-        // gap above *that*. Pocket only reaches for it where the whole move
+        // Adaptive, pocket and clear2d are exempt because they have a second,
+        // lower plane the others do not: inside a level's allowed region the
+        // material has already been taken down to the level above, so they cross
+        // at a gap above *that*. Pocket only reaches for it where the whole move
         // stays inside what the level above emptied (`linkFor`), and it started
-        // reaching for it here when the ring spacing changed — the claim is
-        // stronger than a height and neither of them is taken on trust: both
+        // reaching for it here when the ring spacing changed. Clear2d does the
+        // same, and only where the straight link lies inside the region of the
+        // last level that cut (`flyAt` in strategies/clear2d.js) — the claim is
+        // stronger than a height and none of them is taken on trust: all three
         // are replayed against the material in engagement.test.js.
-        if (type !== 'adaptive' && type !== 'pocket' && m.op === OP.RAPID
+        if (type !== 'adaptive' && type !== 'pocket' && type !== 'clear2d' && m.op === OP.RAPID
           && Math.hypot(m.x - prev.x, m.y - prev.y) > 1e-6) {
           assert.ok(Math.min(m.z, prev.z) > 30,
             `${type} travels at z=${Math.min(m.z, prev.z).toFixed(2)} through 30mm of stock`);
