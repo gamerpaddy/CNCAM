@@ -13,6 +13,11 @@ import { numberInput, parseNumber, formatNumber } from './number-input.js';
 import { resetCatalogs } from '../doc/tool-library.js';
 import { plural } from '../engine/text.js';
 import { whenSettled, rebuildKeepingFocus } from './keep-focus.js';
+import { saveFile } from '../io/files.js';
+
+const PREFERENCES_FILE = {
+  description: 'CNCAM options', mime: { 'application/json': ['.json'] }, extensions: ['.json'],
+};
 
 /**
  * @param onChange called with (key, value) after every change, so the app can
@@ -76,14 +81,15 @@ export function openOptions({ onChange, onStatus, onAction } = {}) {
       // another machine in the shop, or back up a setup that took an evening.
       el('button', {
         title: 'Save these options to a file',
-        onclick: () => {
-          const blob = new Blob([exportSettings()], { type: 'application/json' });
-          const a = el('a', { href: URL.createObjectURL(blob), download: 'cncam-preferences.json' });
-          document.body.append(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-          onStatus?.('Options saved to cncam-preferences.json');
+        onclick: async () => {
+          // through the same save helper as every other file the app writes: a
+          // dialog where the browser has one, and a cancelled dialog is not "saved"
+          try {
+            const saved = await saveFile('cncam-preferences.json', exportSettings(), PREFERENCES_FILE);
+            onStatus?.(saved ? 'Options saved to cncam-preferences.json' : 'Options not saved');
+          } catch (err) {
+            onStatus?.(`Could not save the options: ${err.message}`, true);
+          }
         },
       }, ['Export…']),
       el('button', {

@@ -92,6 +92,9 @@ export function fieldRow(doc, item, field, beforeEdit, afterEdit, app) {
     const write = () => {
       beforeEdit?.();
       const target = resolvePath(item, field.path);
+      // a row left on screen for something that has since gone (a stock box the
+      // kind no longer has) has nothing to write to; ignoring it beats a crash
+      if (!target) return;
       doc.updateItem(target.owner, { [target.key]: next }, `edit ${field.label}`);
       afterEdit?.();
     };
@@ -113,6 +116,7 @@ export function fieldRow(doc, item, field, beforeEdit, afterEdit, app) {
     input.addEventListener('change', () => {
       if (custom(input.checked)) return;
       const target = resolvePath(item, field.path);
+      if (!target) return;
       doc.updateItem(target.owner, { [target.key]: input.checked }, `edit ${field.label}`);
     });
   } else {

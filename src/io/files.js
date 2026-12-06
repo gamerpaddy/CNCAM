@@ -1,11 +1,16 @@
 // File open/save. Uses the File System Access API where available (Chrome/Edge),
 // falls back to <input type=file> / download-blob elsewhere.
 
-const hasFS = 'showOpenFilePicker' in window;
+// Asked each time rather than once at load: a picker a browser adds or a test
+// stubs after this module has run is still a picker, and a constant read at
+// import time would send every Open and Save down the download path forever.
+const hasOpenPicker = () => typeof window.showOpenFilePicker === 'function';
+const hasSavePicker = () => typeof window.showSaveFilePicker === 'function';
+const hasDirectoryPicker = () => typeof window.showDirectoryPicker === 'function';
 
 /** Open one file, returns { name, buffer } or null if cancelled. */
 export async function openFile(accept) {
-  if (hasFS) {
+  if (hasOpenPicker()) {
     try {
       const [handle] = await window.showOpenFilePicker({
         types: [{ description: accept.description, accept: accept.mime }],
@@ -21,20 +26,26 @@ export async function openFile(accept) {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = accept.extensions.join(',');
+    // Attached while the dialog is open: a file input nothing references can be
+    // collected before the user has chosen (Safari does), and then neither
+    // change nor cancel ever fires — an Open that never answers.
+    input.style.display = 'none';
+    document.body.append(input);
+    const done = (fn, value) => { input.remove(); fn(value); };
     input.onchange = async () => {
       const file = input.files[0];
-      if (!file) return resolve(null);
+      if (!file) return done(resolve, null);
       // a file the browser cannot read (too big for memory, gone since it was
       // picked) rejects here, and a promise nobody settles is an Open that never
       // answers: no file, no message
       try {
-        resolve({ name: file.name, buffer: await file.arrayBuffer(), handle: null });
+        done(resolve, { name: file.name, buffer: await file.arrayBuffer(), handle: null });
       } catch (err) {
-        reject(err);
+        done(reject, err);
       }
       return undefined;
     };
-    input.oncancel = () => resolve(null);
+    input.oncancel = () => done(resolve, null);
     input.click();
   });
 }
@@ -49,7 +60,7 @@ export async function openFile(accept) {
 export async function saveFile(suggestedName, content, accept) {
   const blob = content instanceof Blob ? content : new Blob([content]);
   const name = safeFileName(suggestedName, 'untitled');
-  if (hasFS) {
+  if (hasSavePicker()) {
     try {
       const handle = await window.showSaveFilePicker({
         suggestedName: name,
@@ -66,11 +77,20 @@ export async function saveFile(suggestedName, content, accept) {
       return true;
     } catch (err) {
       if (err.name === 'AbortError') return false;
-      throw err;
+      // The picker only opens inside a click. A program that took a while to
+      // compute has used up the click by the time it is ready to save, and the
+      // browser answers with a security error rather than a dialog. The file is
+      // still wanted: let it land in Downloads instead of reporting a failure.
+      if (!needsGesture(err)) throw err;
     }
   }
   download(blob, name);
   return true;
+}
+
+/** The picker was refused for want of a recent click, not for anything wrong with the file. */
+function needsGesture(err) {
+  return err?.name === 'SecurityError' || err?.name === 'NotAllowedError';
 }
 
 /**
@@ -105,21 +125,29 @@ function download(blob, name) {
  */
 export async function saveFiles(files) {
   if (files.length === 0) return { written: 0, folder: null };
-  if ('showDirectoryPicker' in window) {
-    let dir;
+  if (hasDirectoryPicker()) {
+    let dir = null;
     try {
       dir = await window.showDirectoryPicker({ mode: 'readwrite' });
     } catch (err) {
       if (err.name === 'AbortError') return { written: 0, folder: null };
-      throw err;
+      if (!needsGesture(err)) throw err;
     }
-    for (const { name, content } of files) {
-      const handle = await dir.getFileHandle(name, { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(content instanceof Blob ? content : new Blob([content]));
-      await writable.close();
+    if (dir) {
+      for (const { name, content } of files) {
+        const handle = await dir.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        try {
+          await writable.write(content instanceof Blob ? content : new Blob([content]));
+          await writable.close();
+        } catch (err) {
+          // as saveFile does: a half-written file is not left under the name
+          await Promise.resolve(writable.abort?.()).catch(() => {});
+          throw err;
+        }
+      }
+      return { written: files.length, folder: dir.name };
     }
-    return { written: files.length, folder: dir.name };
   }
   for (const { name, content } of files) {
     download(content instanceof Blob ? content : new Blob([content]), name);

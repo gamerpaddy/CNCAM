@@ -3185,22 +3185,38 @@ input.color-input {
 .palette-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-keys { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; color: var(--fg-dim); }
 
-/* Workflow tools and readable status at laptop sizes. */
-.workflow-dialog { width: min(850px, 94vw); max-height: 90vh; overflow: auto; padding: 24px; background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border-strong); border-radius: 8px; }
-.workflow-dialog h2, .workflow-dialog p, .workflow-dialog section { margin-bottom: 14px; }
-.workflow-dialog button, .workflow-dialog input { margin: 6px; padding: 7px 12px; }
-.workflow-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.preset-row { display: flex; align-items: start; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); }
-.preset-row details { flex: 1; }
+/* Workflow dialogs: operation presets, the running order, proposed operations,
+   copies of the part and the setup sheet. They are the app's dialogs (.lib-dialog
+   brings the title, the shadow, the backdrop, the arrival and the actions row);
+   what is here is only what is particular to them. */
+.workflow-dialog { width: min(850px, 94vw); max-height: 90vh; overflow: auto; }
+.workflow-dialog p { margin: 0 0 12px; line-height: 1.45; }
+.workflow-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 11.5px; }
+.preset-dialog { width: min(640px, 94vw); }
+.preset-save { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.preset-save input { flex: 1 1 auto; min-width: 0; }
+.preset-save button { flex: 0 0 auto; white-space: nowrap; }
+.preset-message { min-height: 1.45em; margin: 0 0 8px; }
+.preset-row { display: flex; align-items: flex-start; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.preset-row details { flex: 1; min-width: 0; }
+.preset-row summary { cursor: pointer; padding: 3px 0; }
+.preset-row button { flex: 0 0 auto; }
 .feature-list { list-style: none; padding: 0; margin: 0 0 12px; }
-.feature-row { padding: 6px 0; border-bottom: 1px solid var(--border); }
-.feature-row label { display: flex; gap: 8px; align-items: center; }
-.order-plan ol { margin: 0 0 12px 20px; }
+.feature-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.feature-row label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.feature-row .prop-hint { margin: 2px 0 0 24px; }
+.order-plan ol { margin: 0 0 12px 22px; }
+.array-dialog { width: min(520px, 94vw); }
 .array-field { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 6px 0; }
-.array-field input[type=number] { width: 110px; }
+.array-field input[type=number], .array-field select { width: 110px; }
+.array-status { min-height: 2.9em; }
 .array-status.warn { color: var(--danger-text); }
-.setup-sheet table { width: 100%; border-collapse: collapse; }
-.setup-sheet th, .setup-sheet td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+.setup-sheet h1 { font-size: 17px; font-weight: 600; margin: 0 32px 6px 0; }
+.setup-sheet table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.setup-sheet th, .setup-sheet td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.setup-sheet th { color: var(--fg-dim); font-weight: 600; font-size: 11px; }
+.setup-sheet section { margin-bottom: 18px; }
+.setup-sheet .sheet-total { color: var(--fg-dim); }
 .save-state { white-space: nowrap; color: var(--fg-dim); margin: 0 10px; }
 .save-state[data-state="error"] { color: var(--danger-text); }
 :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
@@ -3208,7 +3224,9 @@ input.color-input {
 @media print {
  body > * { display: none !important; }
  body > .setup-sheet { display: block !important; position: static; width: 100%; max-height: none; overflow: visible; background: white; color: black; border: 0; }
- .setup-sheet button { display: none; }
+ .setup-sheet button, .setup-sheet .lib-actions, .setup-sheet .dialog-close { display: none !important; }
+ .setup-sheet { box-shadow: none !important; animation: none !important; zoom: 1 !important; }
+ .setup-sheet, .setup-sheet * { color: #000 !important; border-color: #999 !important; }
  .setup-sheet table { font-size: 10pt; }
  .setup-sheet tr { break-inside: avoid; }
  html, body { overflow: visible; height: auto; }
