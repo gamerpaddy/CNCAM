@@ -12,6 +12,8 @@ import { resolveSetup } from '../../engine/setup.js';
 import { computeBounds, mergeMeshes } from '../../geom/mesh.js';
 import { boreProfile } from '../../engine/lathe.js';
 import { placedPaths, boundsOfPaths } from '../../engine/drawing.js';
+import { chuckFixtureFor, fitChuckToStock } from '../../engine/fixtures.js';
+import { activeMachine } from '../../doc/machines.js';
 
 // Which models a setup machines is a question about the project, and lives
 // with it in doc/schema.js so the document can ask it too. Re-exported here,
@@ -56,8 +58,30 @@ export function makeSetupSpace(doc) {
     const setup = createSetup(uniqueSetupName(`Setup ${doc.project.setups.length + 1}`),
       doc.machine);
     sizeNewStock(setup);   // one rule for every new setup — see below
+    addMachineChuck(setup);
     doc.addSetup(setup);
     return setup;
+  }
+
+  /**
+   * The chuck of the machine this setup is made on, set on the bar — before
+   * anybody sees the setup, as the stock is.
+   *
+   * A lathe has its chuck the way it has its spindle, so a lathe setup that
+   * came up without one would turn straight into the jaws and say nothing until
+   * somebody remembered to add one by hand. Where the stock cannot be worked
+   * out yet (no part has been imported) there is nothing to set it on, and the
+   * setup is left as it is rather than given a chuck in the middle of nowhere;
+   * "Clamp → Chuck" makes the same chuck once there is.
+   */
+  function addMachineChuck(setup) {
+    const machine = activeMachine(doc.project, setup.mode ?? 'mill');
+    const fixture = chuckFixtureFor(machine);
+    if (!fixture) return;
+    const { stock } = resolveSetupSpace(setup);
+    if (!stock) return;
+    fitChuckToStock(fixture, stock, setupModelBounds(setup), machine);
+    setup.fixtures.push(fixture);
   }
 
   /**

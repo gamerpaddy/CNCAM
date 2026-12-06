@@ -1141,8 +1141,16 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         await press(byText('#tree .tree-add', 'Setup'));
         const setup = doc.setups()[0];
         check('a lathe setup is a lathe setup', setup?.mode === 'turn');
+        // the lathe's own chuck is on the setup from the start, set on the bar
+        const made = (setup.fixtures ?? []).filter((f) => f.kind === 'chuck');
+        check('a lathe setup comes with the machine chuck', made.length === 1 && made[0].fromMachine === true,
+          JSON.stringify(setup.fixtures?.map((f) => f.name)));
+        check('so there is no Chuck button to press while it is there', !byText('#tree .tree-add-op', 'Chuck'));
+        // …and with it deleted, the button puts the machine chuck back in one click
+        actions.deleteItem('fixture', made[0].id);
+        await settle();
         await press(byText('#tree .tree-add-op', 'Chuck'));
-        check('the lathe adds a chuck in one click', (setup.fixtures ?? []).some((f) => f.kind === 'chuck'));
+        check('the lathe adds its chuck back in one click', (setup.fixtures ?? []).some((f) => f.kind === 'chuck' && f.fromMachine));
         for (const type of ['turnFace', 'turnRough', 'turnFinish', 'turnPart']) actions.addOperationTo(setup, type);
         await press($('.tb-primary'));
         await waitFor(() => doc.toolpaths.size >= 4 && !$('.tb-primary').disabled, 20000);

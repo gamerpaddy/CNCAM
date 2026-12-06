@@ -288,17 +288,20 @@ function addRow(setup, app) {
       title: withKey('Add an operation to this setup — choose a machining strategy', 'addOperation'),
       onclick: () => app.actions?.addOperation(setup),
     }, [icon('plus', 13), 'Operation…']),
-    el('button', {
+    // A lathe setup is made with its machine's chuck on it, and a bar goes in
+    // one chuck: the button comes back when the chuck has been deleted, and
+    // puts the machine's back
+    ...(turning && (setup.fixtures ?? []).some((f) => f.kind === 'chuck') ? [] : [el('button', {
       type: 'button',
       class: 'tree-add-op',
       title: turning
-        ? 'How the bar is held, and how far along it the tool can reach'
+        ? 'The chuck this lathe is fitted with, set on the bar — turning passes stop at its jaws'
         : 'Clamps and jaws the tool must keep out of',
       // a lathe has one way to hold the bar, so it is one press; a mill chooses
       onclick: turning
         ? () => app.actions?.addFixture(setup, 'chuck')
         : (e) => openContextMenu(e, holdingMenu(setup, app, turning)),
-    }, [icon('plus', 13), turning ? 'Chuck' : 'Clamp…']),
+    }, [icon('plus', 13), turning ? 'Chuck' : 'Clamp…'])]),
     ...(turning ? [el('button', {
       type: 'button',
       class: 'tree-add-op',

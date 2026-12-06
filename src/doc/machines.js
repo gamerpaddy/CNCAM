@@ -18,6 +18,7 @@
 // machine, which is where it belonged all along.
 
 import { uid } from './schema.js';
+import { CHUCK_MODES } from '../engine/fixtures.js';
 
 export const MACHINE_KINDS = ['mill', 'turn'];
 
@@ -142,6 +143,10 @@ export const MACHINE_PRESETS = [
     toolChanger: 'auto',
     toolChangeSeconds: 4,
     coolant: true,
+    chuck: {
+      name: '3-jaw chuck', jaws: 3, chuckMode: 'outside',
+      bodyDiameter: 125, bodyLength: 60, jawWidth: 18, jawLength: 25,
+    },
     notes: 'A CNC lathe with a turret: X is programmed as a diameter, Z runs '
       + 'along the bar.',
   },
@@ -159,6 +164,10 @@ export const MACHINE_PRESETS = [
     toolChanger: 'manual',
     toolChangeSeconds: 30,
     coolant: false,
+    chuck: {
+      name: '80 mm 3-jaw chuck', jaws: 3, chuckMode: 'outside',
+      bodyDiameter: 80, bodyLength: 40, jawWidth: 12, jawLength: 15,
+    },
     notes: 'A converted toolroom lathe: one tool at a time, gently.',
   },
 ];
@@ -220,6 +229,12 @@ export function createMachine(preset = {}) {
     // machine has none; a machine that lists them can hold a tilted face under
     // the spindle without the operator re-fixturing. See engine/indexing.js.
     rotary: normalizeRotary(merged.rotary ?? base.rotary),
+    // The chuck that is bolted to this machine's spindle, or null for a machine
+    // that holds work some other way (a vice on a mill's table). A setup made on
+    // the machine starts with this chuck, fitted to its stock — see
+    // engine/fixtures.js chuckFixtureFor. Nothing else about the work holding
+    // lives here: a vice is a fixture of the job, a chuck is a fact of the lathe.
+    chuck: normalizeChuck(merged.chuck),
     // Who does the pivot arithmetic in a simultaneous 5-axis program: see
     // TCP_MODES. A fact about the control, so it lives on the machine.
     tcp: TCP_MODES[merged.tcp] ? merged.tcp : 'kins',
@@ -231,6 +246,34 @@ export function createMachine(preset = {}) {
       : (merged.feedMode ?? (merged.kind === 'turn' ? 'perRev' : 'perMinute')),
     notes: merged.notes ?? '',
   };
+}
+
+/**
+ * A machine's chuck, cleaned up: a name, the number of jaws, how it grips, the
+ * body it is drawn with and the most its jaws stand out. Anything that is not a
+ * record is "no chuck", and a number that is not one becomes the lathe default,
+ * so a hand-edited file cannot give the keep-out a body of NaN millimetres.
+ */
+export function normalizeChuck(chuck) {
+  if (!chuck || typeof chuck !== 'object' || Array.isArray(chuck)) return null;
+  const positive = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback);
+  const jaws = Number.isFinite(chuck.jaws) ? Math.min(8, Math.max(2, Math.round(chuck.jaws))) : 3;
+  return {
+    name: typeof chuck.name === 'string' && chuck.name.trim() ? chuck.name.trim().slice(0, 60) : 'Chuck',
+    jaws,
+    chuckMode: CHUCK_MODES.includes(chuck.chuckMode) ? chuck.chuckMode : 'outside',
+    bodyDiameter: positive(chuck.bodyDiameter, 125),
+    bodyLength: positive(chuck.bodyLength, 60),
+    jawWidth: positive(chuck.jawWidth, 18),
+    jawLength: positive(chuck.jawLength, 25),
+  };
+}
+
+/** The chuck a machine without one gets when somebody ticks "has a chuck". */
+export function defaultChuck(kind = 'turn') {
+  const preset = MACHINE_PRESETS.find((m) => m.kind === kind && m.chuck)
+    ?? MACHINE_PRESETS.find((m) => m.chuck);
+  return normalizeChuck(preset?.chuck);
 }
 
 function num(value, fallback) {

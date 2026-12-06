@@ -9,6 +9,7 @@ import {
 } from './schema.js';
 import { computeNormals } from '../geom/mesh.js';
 import { activeMachine } from './machines.js';
+import { machineChuckPatch } from '../engine/fixtures.js';
 import { postsFor, defaultPostFor } from '../post/index.js';
 
 /**
@@ -467,9 +468,58 @@ export class Document extends EventTarget {
   setMachineRecord(id) {
     const before = { ...(this.project.machineIds ?? {}) };
     const after = { ...before, [this.machine]: id };
-    this.apply('choose machine',
-      () => { this.project.machineIds = after; },
-      () => { this.project.machineIds = before; });
+    // one gesture: the choice, and the chucks of the setups that are made on it
+    // coming to be the new machine's chuck
+    this.group('choose machine', () => {
+      this.apply('choose machine',
+        () => { this.project.machineIds = after; },
+        () => { this.project.machineIds = before; });
+      this.syncMachineChucks();
+    });
+  }
+
+  /**
+   * Change a machine's chuck — its body, its jaws, how it grips — or give it one
+   * or take it away (null). The chucks already made from it follow, in the same
+   * undo step, when it is the machine the project runs on.
+   */
+  setMachineChuck(machine, chuck) {
+    this.group('machine chuck', () => {
+      this.updateItem(machine, { chuck }, 'machine chuck');
+      if (activeMachine(this.project, machine.kind)?.id === machine.id) {
+        this.syncMachineChucks(machine);
+      }
+    });
+  }
+
+  /**
+   * Bring the chucks that were made from a machine into line with that
+   * machine's chuck.
+   *
+   * Only those: a chuck somebody drew by hand, or imported as a model, is theirs
+   * and is never touched. Of the made-from-machine ones only what the *chuck*
+   * decides is rewritten (see engine/fixtures.js MACHINE_CHUCK_KEYS) — the
+   * diameter it closes on and where its face is are the job's — and its jaws
+   * are only ever shortened to the machine's, never lengthened, because how
+   * much of them a job uses is the job's call. A machine with no chuck leaves
+   * them as they are: nothing says what they should become.
+   */
+  syncMachineChucks(machine = this.machineRecord()) {
+    const spec = machine?.chuck;
+    if (!spec) return;
+    this.group('machine chuck', () => {
+      for (const setup of this.project.setups) {
+        if ((setup.mode ?? 'mill') !== machine.kind) continue;
+        for (const fixture of setup.fixtures ?? []) {
+          if (fixture.kind !== 'chuck' || !fixture.fromMachine) continue;
+          const patch = machineChuckPatch(spec);
+          if (spec.jawLength > 0 && fixture.jawLength > spec.jawLength) patch.jawLength = spec.jawLength;
+          const changed = Object.fromEntries(
+            Object.entries(patch).filter(([key, value]) => fixture[key] !== value));
+          if (Object.keys(changed).length > 0) this.updateItem(fixture, changed, 'machine chuck');
+        }
+      }
+    });
   }
 
   /**

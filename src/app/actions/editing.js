@@ -12,7 +12,8 @@ import { OP_LABELS } from '../../engine/toolpath.js';
 import {
   defaultParamsFor, retypeParams, retoolParams, depthRangeFor, depthMeaningDiffers,
 } from '../../engine/op-defaults.js';
-import { createFixture } from '../../engine/fixtures.js';
+import { createFixture, chuckFixtureFor, fitChuckToStock } from '../../engine/fixtures.js';
+import { activeMachine } from '../../doc/machines.js';
 import { DEFAULT_ENTRY_GAP } from '../../engine/heights.js';
 import { pickToolFor } from '../../engine/tool-match.js';
 import { drillOversize } from '../../engine/lathe.js';
@@ -26,13 +27,6 @@ import { showOrderPlan, showFeaturePlan, showArrayDialog } from '../workflow-too
 import { openStrategyPicker } from '../strategy-picker.js';
 import { removalOf, nounFor } from '../item-labels.js';
 import { roughingLeftover, suggestedEntryGap, isFinishingPass } from '../op-status.js';
-
-/**
- * How much bar a new chuck leaves between its jaws and the part: a parting
- * blade's slot, which is cut behind the part's last face, and a little air
- * either side of it. See sizeChuckToStock.
- */
-const PART_OFF_ROOM = 6;
 
 export function makeEditActions(ctx, space) {
   const { doc } = ctx;
@@ -555,10 +549,16 @@ export function makeEditActions(ctx, space) {
    * somewhere you can see rather than at the origin under the part.
    */
   function addFixture(setup, kind = 'box') {
-    const fixture = createFixture(kind);
+    // A chuck is the machine's: its body, its jaws and how it grips come from
+    // the record of the machine this setup is made on, and only what the job
+    // decides (the bar it closes on, where its face is) is fitted to the stock.
+    // A machine with no chuck on its record gets the plain one.
+    const machine = activeMachine(doc.project, setup.mode ?? 'mill');
+    const fromMachine = kind === 'chuck' ? chuckFixtureFor(machine) : null;
+    const fixture = fromMachine ?? createFixture(kind);
     const { stock } = resolveSetupSpace(setup);
     if (stock && kind === 'chuck') {
-      sizeChuckToStock(fixture, stock, setupModelBounds(setup));
+      fitChuckToStock(fixture, stock, setupModelBounds(setup), machine);
     } else if (stock) {
       const w = stock.max[0] - stock.min[0];
       const d = stock.max[1] - stock.min[1];
@@ -570,51 +570,14 @@ export function makeEditActions(ctx, space) {
       fixture.baseZ = stock.max[2] - Math.max(2, (stock.max[2] - stock.min[2]) * 0.25);
       fixture.height = Math.max(5, (stock.max[2] - stock.min[2]) * 0.5);
     }
-    fixture.name = uniqueFixtureName(setup,
-      { chuck: 'Chuck', cylinder: 'Clamp', box: 'Jaw' }[kind] ?? 'Jaw');
+    fixture.name = uniqueFixtureName(setup, fromMachine?.name
+      ?? { chuck: 'Chuck', cylinder: 'Clamp', box: 'Jaw' }[kind] ?? 'Jaw');
     doc.addFixture(setup, fixture);
     doc.select('fixture', fixture.id);
     ctx.ui.setStatus(kind === 'chuck'
-      ? `Added ${fixture.name}, gripping ⌀${fixture.clampDiameter} at Z${fixture.faceZ} — `
-        + 'turning passes stop at the jaws'
+      ? `Added ${fixture.name}${fromMachine ? ` of ${machine.name}` : ''}, gripping `
+        + `⌀${fixture.clampDiameter} at Z${fixture.faceZ} — turning passes stop at the jaws`
       : `Added ${fixture.name} — every operation in this setup keeps out of it`);
-  }
-
-  /**
-   * Put the chuck where the bar goes into it.
-   *
-   * A chuck at the origin with default jaws is a chuck in the middle of the
-   * part, which is not a starting point, it is a mistake to find. The bar goes
-   * in at the low-Z end — that is what "toward the chuck" means everywhere else
-   * in the app — and it grips at the bar's own diameter.
-   *
-   * How far it reaches up the bar is the number that matters, and the answer is
-   * "not as far as the part". Bar stock arrives with a chucking allowance behind
-   * the part for exactly this (see engine/stock.js), so gripping that allowance
-   * holds the work without burying any of it — but not all of it: the part is
-   * parted off from the bar behind it, and the blade cuts its slot there, in
-   * front of the jaws. Jaws brought right up to the part's last face left no
-   * room for it at all, and the part-off went into them.
-   *
-   * Where there is not that much allowance — a part the full length of its
-   * stock — the jaws take a diameter's worth and the operations say so, which
-   * is the honest answer rather than a chuck that pretends to hold nothing.
-   */
-  function sizeChuckToStock(fixture, stock, modelBounds) {
-    const diameter = stock.cylinder?.diameter
-      ?? Math.min(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1]);
-    fixture.center = [stock.cylinder?.center?.[0] ?? 0, stock.cylinder?.center?.[1] ?? 0];
-    fixture.clampDiameter = round3(diameter);
-    fixture.faceZ = round3(stock.min[2]);
-
-    const spare = modelBounds ? modelBounds.min[2] - stock.min[2] : 0;
-    const grip = spare - PART_OFF_ROOM;
-    fixture.jawLength = round3(grip >= 5 ? Math.min(grip, Math.max(10, diameter))
-      : spare > 1 ? Math.min(spare, Math.max(10, diameter))
-        : Math.max(5, Math.min(diameter, (stock.max[2] - stock.min[2]) * 0.25)));
-    fixture.jawWidth = round3(Math.max(8, diameter * 0.5));
-    fixture.bodyDiameter = round3(Math.max(80, diameter * 3));
-    fixture.bodyLength = round3(Math.max(40, diameter * 1.6));
   }
 
   function round3(v) { return Math.round(v * 1000) / 1000; }

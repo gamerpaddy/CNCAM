@@ -141,6 +141,23 @@ say so, rather than being generated as asked and found out at the machine.
 Gripping a bore instead of an outside diameter inverts that: the outside is
 clear and the bore is blocked.
 
+**The chuck is part of the machine.** A lathe has its chuck the way it has its
+spindle, so the machine record carries one (`machine.chuck`: name, jaws, how it
+grips, body diameter and length, jaw width, the most the jaws stand out; `null`
+for a machine that holds work some other way) and a setup made on that machine
+starts with a chuck fixture made from it, fitted to the bar. It is an ordinary
+fixture marked `fromMachine`, so every consumer of `setup.fixtures` (the
+turning limit, the viewport, the fingerprint that marks paths out of date, the
+simulation) reads it as it reads one drawn by hand. What the *chuck* decides
+(`MACHINE_CHUCK_KEYS`) follows the machine: editing it in the machine manager
+or choosing another lathe rewrites the made-from-machine chucks in one undo step
+(`Document.syncMachineChucks`), and never a chuck somebody drew or imported. What
+the *job* decides (the diameter it closes on, where along the bar its face sits,
+how much of the jaws is in use, which only ever shortens to the machine's) is the
+setup's own. A setup made before a part is imported has no stock to set the chuck
+on and is left without one; the tree's "Chuck" button makes it once there is,
+and comes back whenever a setup has none.
+
 Heights can be typed or **snapped**: the top of the part, the bottom of the
 billet, and the two in between are all numbers the app already knows, and
 finding them by hand meant reading them off a summary or generating twice to

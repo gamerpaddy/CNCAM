@@ -12,8 +12,9 @@
 import { el, dialogCloseButton } from './layout.js';
 import {
   MACHINE_PRESETS, createMachine, describeMachine, machinesFor, activeMachine,
-  ROTARY_KINDS, rotaryKindOf, rotaryPreset, TCP_MODES,
+  ROTARY_KINDS, rotaryKindOf, rotaryPreset, TCP_MODES, defaultChuck, normalizeChuck,
 } from '../doc/machines.js';
+import { CHUCK_MODES, CHUCK_MODE_LABELS } from '../engine/fixtures.js';
 import { fiveAxisEnabled } from './settings.js';
 import { POSTS, postsFor } from '../post/index.js';
 import { numberInput, parseNumber, formatNumber } from './number-input.js';
@@ -111,6 +112,7 @@ const FIELDS = [
       + 'the post negates them. Getting this wrong does not alarm — it cuts the mirror '
       + 'image of the part.',
   },
+  { key: 'chuck', type: 'chuck', label: 'Chuck' },
   {
     key: 'toolChanger', label: 'Tool change', type: 'select',
     options: ['auto', 'manual'],
@@ -242,6 +244,7 @@ export function openMachineManager(doc, { onDone } = {}) {
       if (field.kind && field.kind !== machine.kind) continue;
       // …and some only exist for the dialect this machine speaks
       if (field.when && !field.when(machine)) continue;
+      if (field.type === 'chuck') { rows.push(...chuckRows(machine)); continue; }
       rows.push(machineField(machine, field));
       const hint = field.hintFor?.(machine) ?? field.hint;
       if (hint) rows.push(el('div', { class: 'prop-hint' }, [hint]));
@@ -285,6 +288,79 @@ export function openMachineManager(doc, { onDone } = {}) {
     ]));
     return rows;
   }
+
+  /**
+   * The machine's chuck: a tick for whether it has one and, when it does, the
+   * handful of numbers that make it that chuck. Every setup made on the machine
+   * starts with it, sized to the bar, and the ones already made from it follow
+   * an edit here (see Document.syncMachineChucks).
+   */
+  const CHUCK_FIELDS = [
+    { key: 'name', label: 'Chuck name', type: 'text' },
+    { key: 'jaws', label: 'Jaws', type: 'number', min: 2, max: 8, integer: true },
+    { key: 'chuckMode', label: 'Grips', type: 'select', options: CHUCK_MODES, labels: CHUCK_MODE_LABELS },
+    { key: 'bodyDiameter', label: 'Chuck body ⌀ (mm)', type: 'number', min: 1 },
+    { key: 'bodyLength', label: 'Body length (mm)', type: 'number', min: 1 },
+    { key: 'jawWidth', label: 'Jaw width (mm)', type: 'number', min: 0.1 },
+    {
+      key: 'jawLength', label: 'Jaws stand out, at most (mm)', type: 'number', min: 0,
+      hint: 'How far the jaws reach out of the chuck face. A setup uses as much of '
+        + 'this as the bar has to spare behind the part, and no more.',
+    },
+  ];
+
+  function chuckRows(machine) {
+    const label = kindWord(machine) === 'lathe' ? 'Chuck' : 'Chuck (rotary table)';
+    const has = el('input', { type: 'checkbox' });
+    has.checked = !!machine.chuck;
+    has.addEventListener('change', () => {
+      doc.setMachineChuck(machine, has.checked ? defaultChuck(machine.kind) : null);
+      rebuild();
+    });
+    const rows = [
+      propRow(label, el('label', { class: 'machine-sign' }, [has, ' This machine has a chuck'])),
+      el('div', { class: 'prop-hint' }, [machine.chuck
+        ? 'Setups made on this machine start with this chuck, fitted to the bar, and the '
+          + 'ones already made from it follow what is changed here.'
+        : 'No chuck: setups start with nothing holding the bar. Work is held by a vice or '
+          + 'clamps you add to the setup.']),
+    ];
+    if (!machine.chuck) return rows;
+    for (const field of CHUCK_FIELDS) {
+      const value = machine.chuck[field.key];
+      let input;
+      if (field.type === 'select') {
+        input = el('select', {}, field.options.map((id) => el('option', { value: id }, [field.labels[id] ?? id])));
+        input.value = value;
+        input.addEventListener('change', () => {
+          doc.setMachineChuck(machine, normalizeChuck({ ...machine.chuck, [field.key]: input.value }));
+          rebuild();
+        });
+      } else if (field.type === 'text') {
+        input = el('input', { type: 'text', value: value ?? '' });
+        input.addEventListener('change', () => {
+          doc.setMachineChuck(machine, normalizeChuck({ ...machine.chuck, [field.key]: input.value }));
+          rebuild();
+        });
+      } else {
+        input = numberInput(field);
+        input.value = formatNumber(value);
+        input.addEventListener('change', () => {
+          const typed = parseNumber(input.value);
+          // an unreadable entry puts the old value back, as every number box does
+          if (!Number.isFinite(typed)) { input.value = formatNumber(value); return; }
+          const next = Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, typed));
+          doc.setMachineChuck(machine, normalizeChuck({ ...machine.chuck, [field.key]: next }));
+          rebuild();
+        });
+      }
+      rows.push(propRow(field.label, input));
+      if (field.hint) rows.push(el('div', { class: 'prop-hint' }, [field.hint]));
+    }
+    return rows;
+  }
+
+  function kindWord(machine) { return machine.kind === 'turn' ? 'lathe' : 'mill'; }
 
   function machineField(machine, field) {
     const label = field.labelFor?.(machine) ?? field.label;

@@ -113,6 +113,106 @@ export function createFixture(kind = 'box') {
   };
 }
 
+// --- the chuck a machine comes with ---------------------------------------
+//
+// A lathe has a chuck the way it has a spindle: it is bolted on, it is the same
+// one for every job, and which one it is says how big a bar can go in and how
+// far the jaws reach. Making one by hand for every setup (a body diameter, a
+// jaw width, a length to look up each time) was a chore that every lathe job
+// repeated, and a chuck of the wrong size is a keep-out that is wrong. So the
+// machine carries its chuck (doc/machines.js `chuck`), and a setup on it starts
+// with a chuck fixture made from that. What belongs to the *chuck* (its body,
+// its jaws, how it grips) follows the machine; what belongs to the *job* (the
+// diameter it closes on, where along the bar its face is, how much of the jaws
+// is in use) is the setup's own, and is fitted to the stock.
+
+/** The fields of a chuck fixture the machine's chuck decides. */
+export const MACHINE_CHUCK_KEYS = ['name', 'jaws', 'chuckMode', 'bodyDiameter', 'bodyLength', 'jawWidth'];
+
+/** What the machine's chuck says about a chuck fixture made from it. */
+export function machineChuckPatch(spec) {
+  const patch = {};
+  for (const key of MACHINE_CHUCK_KEYS) if (spec?.[key] !== undefined) patch[key] = spec[key];
+  return patch;
+}
+
+/**
+ * A chuck fixture made from a machine's chuck, or null when the machine has none.
+ * Marked `fromMachine` so that editing the machine's chuck brings it along (see
+ * Document.syncMachineChucks) while a chuck drawn by hand is left alone.
+ */
+export function chuckFixtureFor(machine) {
+  const spec = machine?.chuck;
+  if (!spec) return null;
+  return {
+    ...createFixture('chuck'),
+    ...machineChuckPatch(spec),
+    jawLength: spec.jawLength,
+    fromMachine: true,
+  };
+}
+
+/**
+ * How much bar a chuck leaves between its jaws and the part: a parting blade's
+ * slot, which is cut behind the part's last face, and a little air either side
+ * of it.
+ */
+export const PART_OFF_ROOM = 6;
+
+const round3 = (v) => Math.round(v * 1000) / 1000;
+
+/**
+ * Put the chuck where the bar goes into it.
+ *
+ * A chuck at the origin with default jaws is a chuck in the middle of the part,
+ * which is not a starting point, it is a mistake to find. The bar goes in at the
+ * low-Z end — that is what "toward the chuck" means everywhere else in the app —
+ * and it grips at the bar's own diameter.
+ *
+ * How far it reaches up the bar is the number that matters, and the answer is
+ * "not as far as the part". Bar stock arrives with a chucking allowance behind
+ * the part for exactly this (see engine/stock.js), so gripping that allowance
+ * holds the work without burying any of it — but not all of it: the part is
+ * parted off from the bar behind it, and the blade cuts its slot there, in front
+ * of the jaws. Jaws brought right up to the part's last face left no room for it
+ * at all, and the part-off went into them.
+ *
+ * Where there is not that much allowance — a part the full length of its stock —
+ * the jaws take a diameter's worth and the operations say so, which is the
+ * honest answer rather than a chuck that pretends to hold nothing.
+ *
+ * A chuck made from a machine keeps that machine's body and jaws, and its jaws
+ * never stand out further than the machine's do; one made by hand is sized from
+ * the bar, as it always was.
+ *
+ * @param stock the resolved billet { min, max, cylinder? }, in setup space
+ * @param modelBounds the part's { min, max } in setup space, or null
+ */
+export function fitChuckToStock(fixture, stock, modelBounds, machine = null) {
+  const diameter = stock.cylinder?.diameter
+    ?? Math.min(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1]);
+  fixture.center = [stock.cylinder?.center?.[0] ?? 0, stock.cylinder?.center?.[1] ?? 0];
+  fixture.clampDiameter = round3(diameter);
+  fixture.faceZ = round3(stock.min[2]);
+
+  const spare = modelBounds ? modelBounds.min[2] - stock.min[2] : 0;
+  const grip = spare - PART_OFF_ROOM;
+  fixture.jawLength = round3(grip >= 5 ? Math.min(grip, Math.max(10, diameter))
+    : spare > 1 ? Math.min(spare, Math.max(10, diameter))
+      : Math.max(5, Math.min(diameter, (stock.max[2] - stock.min[2]) * 0.25)));
+
+  const spec = fixture.fromMachine ? machine?.chuck : null;
+  if (spec) {
+    Object.assign(fixture, machineChuckPatch(spec));
+    if (spec.jawLength > 0) fixture.jawLength = Math.min(fixture.jawLength, spec.jawLength);
+  } else {
+    fixture.jawWidth = round3(Math.max(8, diameter * 0.5));
+    fixture.bodyDiameter = round3(Math.max(80, diameter * 3));
+    fixture.bodyLength = round3(Math.max(40, diameter * 1.6));
+  }
+  return fixture;
+}
+
 const placedCache = new WeakMap();   // source mesh -> { key, placed }
 
 /**
