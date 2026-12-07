@@ -2,6 +2,14 @@
 // Dialect posts (grbl.js, ...) build on this.
 
 export function num(value, decimals = 3) {
+  // A word with NaN, Infinity or an exponent in it is not G-code: `YNaN` is read
+  // by a control as a Y with no number (a block that parses as something else),
+  // and `Y1e+21` as a Y word followed by an E word. Nothing sensible can be
+  // written, so nothing is — see requireFiniteProgram in post/core.js for the
+  // check that says where the number came from.
+  if (!Number.isFinite(value) || Math.abs(value) >= 1e15) {
+    throw new RangeError(`${value} cannot be written as a G-code number`);
+  }
   // fixed decimals, then strip trailing zeros (GRBL/Fanuc-friendly)
   let s = value.toFixed(decimals);
   if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, '');
@@ -104,6 +112,24 @@ export function asciiComment(text) {
     .replace(/[^\x20-\x7e]/g, '?');
 }
 
+/**
+ * Comments LinuxCNC acts on rather than ignores.
+ *
+ * A comment that begins with one of these words is a command to its interpreter:
+ * `(MSG, …)` stops the program on a message, `(PRINT, …)` and `(DEBUG, …)` write
+ * to its console with parameters expanded, `(LOGOPEN, file)` and `(LOGAPPEND,
+ * file)` and `(PROBEOPEN file)` open files on the machine's disk, `(ABORT, …)`
+ * ends the run. The words are matched without regard to case and after any
+ * leading space; all but the last three need their comma. Every comment this
+ * post writes comes from somewhere a person typed — an operation's name, a
+ * tool's, the project's, a command block's label — so a name like "Debug, the
+ * bracket" at the start of a comment would otherwise write a line the control
+ * runs. A dash in front makes it a comment on every control, and costs nothing
+ * to read.
+ */
+const CONTROL_COMMENT = new RegExp('^\\s*(?:(?:msg|print|debug|log|logopen|logappend|axis|abort)\\s*,'
+  + '|(?:logclose|probeopen|probeclose)\\b)', 'i');
+
 export class LineWriter {
   constructor() { this.lines = []; }
 
@@ -113,7 +139,11 @@ export class LineWriter {
     if (text) this.lines.push(text);
   }
 
-  comment(text) { this.lines.push(`(${asciiComment(text).replace(/[()]/g, '')})`); }
+  comment(text) {
+    const body = asciiComment(text).replace(/[()]/g, '');
+    // `(MSG, …)` is a comment only to a control that does not run it
+    this.lines.push(`(${CONTROL_COMMENT.test(body) ? `- ${body.trimStart()}` : body})`);
+  }
   raw(text) { this.lines.push(text); }
   toString() { return this.lines.join('\n') + '\n'; }
 }

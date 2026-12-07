@@ -2,6 +2,8 @@
 
 Changes made in a separate working copy against commit 171997b (1,034 tests) and merged back; the suite is now 1,066 tests.
 
+> A record of that round: the test counts here and in the other round notes are as of 2026-11-10. The suite has since grown (1,254 tests on 2026-12-07; `npm test` prints the current figure).
+
 ## Run and compare
 
 To compare a build before this round with one after it, check out the commit before the merge in a second folder and run `python serve.py 8510` there and `python serve.py 8511` here. Different ports keep browser autosaves and tool libraries separate. Import the same project file into both.

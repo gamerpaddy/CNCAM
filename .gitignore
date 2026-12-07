@@ -19,9 +19,13 @@ yarn-error.log*
 __pycache__/
 *.py[cod]
 
-# Project-level Claude Code config (.claude/launch.json) is committed on
-# purpose — it is how the dev server gets started. Personal overrides are not.
-.claude/settings.local.json
+# Claude Code keeps per-machine state in .claude/: the preview server's
+# launch.json, personal settings, and session snapshots and token logs — which
+# it also writes into whichever subfolder it was started from (src/.claude,
+# src/post/.claude). None of it is source, and the session logs are the kind of
+# file `git add -A` picks up without anyone noticing. A pattern without a
+# leading slash matches at every depth.
+.claude/
 
 # --- Editors and OS --------------------------------------------------------
 .vscode/
@@ -31,6 +35,3 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# local preview config
-.claude/launch.json

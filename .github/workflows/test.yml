@@ -1,0 +1,23 @@
+# Runs the headless suite on every push and pull request.
+#
+# `node src/test/node-run.js` loads the engine, the post, the document model and
+# the widget tests that do not need a browser; it takes a few minutes and exits
+# non-zero on any failure. The browser sweep (src/test/app-sweep.js) drives the
+# real UI and is run by hand — see its header.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test

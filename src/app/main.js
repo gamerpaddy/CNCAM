@@ -6,6 +6,7 @@ import { plural } from '../engine/text.js';
 import { describeRepairs } from '../doc/repair.js';
 import {
   loadSaved, attachAutosave, clearSaved, sessionProjectId, setSessionProjectId,
+  keepUnreadableSession,
 } from '../doc/autosave.js';
 import { computeNormals, mergeMeshes } from '../geom/mesh.js';
 import { sliceMeshZ } from '../geom/slice.js';
@@ -742,8 +743,24 @@ function applySettings(key = null) {
  */
 let stopAutosave = null;
 let keptDelay = null;
+/**
+ * Whether this page may write the session file.
+ *
+ *   pending    the previous session has not been read yet — writing now could
+ *              replace it with an empty job before it came back
+ *   ready      go ahead
+ *   held       another tab of this app owns the session (see claimSession), and
+ *              two writers to one file is last-one-wins
+ *   protected  the session on disk could not be read and could not be set aside,
+ *              so the first save would be the end of it
+ */
+let sessionState = 'pending';
 function keepSession(on) {
   if (!on) ctx.ui?.setSaveState('off');
+  if (on && sessionState !== 'ready') {
+    if (sessionState !== 'pending') ctx.ui?.setSaveState('off');
+    return;
+  }
   const delay = Number(getSetting('autosaveDelay')) * 1000;
   // a changed delay is a new watcher: the old one has its wait closed over
   if (on && stopAutosave && delay !== keptDelay) {
@@ -783,12 +800,10 @@ function boot() {
   // and every file the toolbar can open can also be dropped on the window
   installDropImport(ctx);
 
-  // Only when the session is being kept. With the switch off, the file left
-  // behind by the last session that kept one was restored on every reload
-  // anyway — the same stale job, forever, since nothing was writing it.
-  if (getSetting('autosave')) {
-    restoreSaved();   // async: the store is a filesystem, and the boot does not wait on it
-  }
+  // The session is claimed, restored if it is being kept, and only then written
+  // to — see startSession. Async: the store is a filesystem, and the boot does
+  // not wait on it.
+  startSession();
 
   refresh('boot');
   // the simulation bar opening or closing changes what comes next
@@ -867,6 +882,65 @@ function showBuildBadge() {
 }
 
 /**
+ * Own the session, or find out that another tab does.
+ *
+ * Every tab of this app on one origin shares one autosave file, so two of them
+ * both writing it is one of them losing its work — silently, and the loser is
+ * whichever tab was open longest. A Web Lock held for the life of the page says
+ * who has it. A browser without Web Locks gets the old behaviour (everybody
+ * writes), because refusing to autosave on its account would be worse.
+ *
+ * Asked twice: a reload gives up the old page's lock as it unloads, which can be
+ * a moment after the new page starts running.
+ */
+async function claimSession() {
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.request) return true;
+  const attempt = () => new Promise((resolve) => {
+    locks.request('cncam-session', { ifAvailable: true }, (lock) => {
+      if (!lock) { resolve(false); return null; }
+      resolve(true);
+      return new Promise(() => {});   // held until the page goes away
+    }).catch(() => resolve(true));
+  });
+  if (await attempt()) return true;
+  await new Promise((r) => setTimeout(r, 1200));
+  return attempt();
+}
+
+/** Whether something has already been put in the job, so a late restore would replace it. */
+function projectHasWork() {
+  const { models, tools, setups, drawings } = ctx.doc.project;
+  return models.length > 0 || tools.length > 0 || setups.length > 0 || (drawings ?? []).length > 0;
+}
+
+/**
+ * Claim the session, bring it back, and only then start writing it.
+ *
+ * Writing first was the bug: autosave was already watching when the restore ran,
+ * so an edit made before it landed (or the first edit after a session that could
+ * not be read) replaced the file that was about to be, or could not be, restored.
+ */
+async function startSession() {
+  if (!(await claimSession())) {
+    sessionState = 'held';
+    ctx.ui.setSaveState('off');
+    ctx.ui.setStatus('Another CNCAM tab is keeping the session, so this one starts empty and does not '
+      + 'autosave — save a project or export to keep what you do here', true);
+    return;
+  }
+  // With the switch off, the file left behind by the last session that kept one
+  // was restored on every reload anyway — the same stale job, forever, since
+  // nothing was writing it.
+  if (getSetting('autosave')) await restoreSaved();
+  if (sessionState === 'pending') sessionState = 'ready';
+  keepSession(getSetting('autosave'));
+}
+
+/** Where a session that was set aside is to be found, for the status line. */
+const KEPT_WHERE = 'File → Projects in this browser → “Unreadable autosave”';
+
+/**
  * Bring back the previous session.
  *
  * The autosave is a file in the browser's own filesystem now, so it is read
@@ -881,7 +955,17 @@ async function restoreSaved() {
   const saved = await loadSaved();
   if (saved?.unreadable) {
     ctx.storeProjectId = null;
-    ctx.ui.setStatus(`The last session could not be read (${saved.unreadable}) — starting empty`, true);
+    // The file is still there, and the next edit writes it. File a copy first;
+    // if that cannot be done, nothing is written at all.
+    const safe = saved.kept || await keepUnreadableSession(saved.unreadable);
+    if (safe) {
+      ctx.ui.setStatus(`The last session could not be read (${saved.unreadable}) — starting empty. `
+        + `A copy is kept in ${KEPT_WHERE}`, true);
+    } else {
+      sessionState = 'protected';
+      ctx.ui.setStatus(`The last session could not be read (${saved.unreadable}) and could not be set aside, `
+        + 'so autosave is off for this page until you reload — save a project or export to keep your work', true);
+    }
     return;
   }
   if (!saved) {
@@ -889,10 +973,23 @@ async function restoreSaved() {
     ctx.storeProjectId = null;
     return;
   }
+  // The job was started before the last one came back (a file dropped in the
+  // first second). Restoring would replace it, and not restoring would let the
+  // first autosave replace the session: so it is filed, and the new job stands.
+  if (projectHasWork()) {
+    ctx.storeProjectId = null;
+    const safe = await keepUnreadableSession('the last session, set aside because a new job was started first');
+    if (!safe) sessionState = 'protected';
+    ctx.ui.setStatus(safe
+      ? `You had already started a job, so the last session was not restored — it is kept in ${KEPT_WHERE}`
+      : 'You had already started a job and the last session could not be set aside, so autosave is off for '
+        + 'this page until you reload', true);
+    return;
+  }
   // The saved session is restored on every boot, so one that loads and then
   // breaks the page is not a one-off failure: it is the same failure on every
   // reload, with no way to reach the menu that would clear it. Whatever goes
-  // wrong from here is caught, the session is thrown away and the app starts
+  // wrong from here is caught, the session is set aside and the app starts
   // empty — and says so, because the alternative is a job that vanished.
   //
   // `restore` does not throw when the page cannot draw what it restored: it
@@ -926,8 +1023,17 @@ async function restoreSaved() {
     console.error(err);
     ctx.storeProjectId = null;
     try { ctx.doc.clear(); } catch (again) { console.error(again); }
-    clearSaved();
-    ctx.ui.setStatus(`The last session could not be restored (${err.message}) — it was discarded`, true);
+    // Filed before it is cleared: a session that failed to restore is a job, and
+    // the same bug that broke it may be fixed by tomorrow's build.
+    const safe = await keepUnreadableSession(`could not be restored: ${err.message}`);
+    if (safe) {
+      clearSaved();
+      ctx.ui.setStatus(`The last session could not be restored (${err.message}) — it was set aside in ${KEPT_WHERE}`, true);
+    } else {
+      sessionState = 'protected';
+      ctx.ui.setStatus(`The last session could not be restored (${err.message}) and could not be set aside, `
+        + 'so autosave is off for this page until you reload', true);
+    }
   } finally {
     window.removeEventListener('error', watch);
   }

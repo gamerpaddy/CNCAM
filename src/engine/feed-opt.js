@@ -231,8 +231,10 @@ export function optimiseFeeds(cl, moveLoad, {
     programmed: F0,
     levels: new Set(cuts).size,
     changes: runs.length,
-    slowest: Math.min(...cuts),
-    fastest: Math.max(...cuts),
+    // loops, not Math.min(...cuts): a long finishing path changes feed hundreds of
+    // thousands of times, and spreading that many arguments throws a RangeError
+    slowest: cuts.reduce((a, b) => (b < a ? b : a), Infinity),
+    fastest: cuts.reduce((a, b) => (b > a ? b : a), -Infinity),
     nominalWidth: ae0,
     nominalDepth: ap0,
   };

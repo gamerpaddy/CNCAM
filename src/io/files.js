@@ -53,9 +53,12 @@ export async function openFile(accept) {
 /**
  * Save text/blob to disk.
  *
- * @returns true when it was written (or handed to the browser's downloads),
- *   false when the user cancelled the dialog — so a caller never reports
- *   "saved" for a file nobody saved, which is what every caller used to do.
+ * @returns true when it was written where the user chose, 'downloads' when it
+ *   was handed to the browser's download folder instead (no picker, or the
+ *   picker was refused for want of a recent click — so the user did not choose
+ *   a place and should be told where it went), false when the user cancelled
+ *   the dialog — so a caller never reports "saved" for a file nobody saved,
+ *   which is what every caller used to do.
  */
 export async function saveFile(suggestedName, content, accept) {
   const blob = content instanceof Blob ? content : new Blob([content]);
@@ -85,7 +88,7 @@ export async function saveFile(suggestedName, content, accept) {
     }
   }
   download(blob, name);
-  return true;
+  return 'downloads';
 }
 
 /** The picker was refused for want of a recent click, not for anything wrong with the file. */
@@ -162,13 +165,27 @@ export async function saveFiles(files) {
  * depth") and colons — both of which are path syntax, not characters. Without
  * this, "Face ⌀12" writes fine and "rough 1/2" silently creates a folder or
  * throws, depending on the platform.
+ *
+ * Windows adds three of its own: a device name (CON, PRN, AUX, NUL, COM1–9,
+ * LPT1–9) is not a file whatever extension follows it, so an operation called
+ * "Aux" cannot be exported as `Aux.ngc`; a name may not end in a dot or a space;
+ * and a full path of more than 260 characters fails, so the name is capped well
+ * under what a folder of any depth leaves room for.
  */
+const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const MAX_FILE_NAME = 100;
+
 export function safeFileName(name, fallback = 'operation') {
-  const cleaned = String(name ?? '')
+  let cleaned = String(name ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
     .replace(/[\\/:*?"<>|]/g, '-')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^\.+/, '');
+    .replace(/^\.+/, '')
+    .slice(0, MAX_FILE_NAME)
+    .replace(/[. ]+$/, '');
+  // the device name is what comes before the first dot: `con.txt` is CON too
+  if (DEVICE_NAME.test(cleaned.split('.')[0].trim())) cleaned = `_${cleaned}`;
   return cleaned || fallback;
 }
 

@@ -39,7 +39,40 @@ import { fiveAxisWriter } from './five.js';
  */
 const DEPTH_NOISE = 0.005;
 
+/**
+ * Refuse a toolpath with a number in it that is not one.
+ *
+ * Strategies check their settings, but nothing checks what they produce, and
+ * the CL arrays are float32: a NaN from one bad division is stored without
+ * complaint, and a post that formats it writes `YNaN` — or `YInfinity`, which a
+ * read-back parses as a Y word with no number and so reports as no difference.
+ * Found here, the error names the operation and the move; found in `num`, it
+ * could only say that something somewhere was wrong.
+ */
+function requireFiniteProgram(ops) {
+  for (const op of ops) {
+    const cl = op.cl;
+    const d = cl.moves;
+    const n = cl.count * MOVE_STRIDE;
+    for (let i = 0; i < n; i++) {
+      if (!(Math.abs(d[i]) < 1e15)) {      // false for NaN and ±Infinity too
+        throw new Error(`${op.name}: move ${Math.floor(i / MOVE_STRIDE) + 1} has a value that is `
+          + `not a usable number (${d[i]}) — the toolpath is wrong, so no file was written from it`);
+      }
+    }
+    for (const e of cl.events) {
+      for (const [key, value] of Object.entries(e)) {
+        if (typeof value === 'number' && !Number.isFinite(value)) {
+          throw new Error(`${op.name}: the ${e.type} setting ${key} is not a number (${value}) — `
+            + 'the toolpath is wrong, so no file was written from it');
+        }
+      }
+    }
+  }
+}
+
 export function buildProgram(dialect, ops, options = {}) {
+  requireFiniteProgram(ops);
   const w = new LineWriter();
   const modal = new Modal();
   const lineMap = new Map(); // 0-based G-code line index -> { op: i, move: n }

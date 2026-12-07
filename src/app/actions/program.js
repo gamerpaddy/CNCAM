@@ -13,13 +13,18 @@ import {
 } from '../../engine/backplot.js';
 
 /**
- * And how big a program is too big to re-read while somebody is waiting.
+ * How big a program may be and still be re-read for the preview panel, and for
+ * a file that is being exported.
  *
- * Two megabytes is about forty thousand blocks, which is a long 3D finishing
- * job. Past that the check is skipped rather than allowed to hold up a preview
- * — a courtesy on top of the panel, never something the panel may hang on.
+ * The read-back costs about a seventh of a second a megabyte, in a worker. It
+ * used to stop at two megabytes — forty thousand blocks, which is a mid-sized
+ * 3D finishing job — and a check that is silently missing from exactly the
+ * programs with the most moves in them is the wrong way round. The preview
+ * still has a ceiling, because somebody is waiting on it; an export has a far
+ * higher one, because somebody is about to take the file to a machine.
  */
-const MAX_CHECKED_PROGRAM = 2_000_000;
+const MAX_CHECKED_PROGRAM = 32_000_000;
+const MAX_CHECKED_EXPORT = 256_000_000;
 import { transformMesh } from '../../engine/setup.js';
 import { copyPlacements } from '../../engine/instances.js';
 import { turningProfile, barFromStock } from '../../engine/lathe.js';
@@ -31,12 +36,12 @@ import { fiveFor } from '../../engine/five/post-data.js';
 import { fiveChecks } from '../../engine/five/checks.js';
 import { trunnionOf, pivotOf } from '../../engine/five/kinematics.js';
 import {
-  buildGcode, postsFor, defaultPostFor, PackedLineMap,
+  postsFor, defaultPostFor, PackedLineMap,
 } from '../../post/index.js';
 import { renderGcodePanel } from '../gcode-panel.js';
 import {
   opStatus, formatTime, opFingerprint, toolNumberClashes, toolChangesIn, opBlockedReason,
-  stalePicks, opCollisionRisk,
+  stalePicks, opCollisionRisk, toolClashesInUse,
 } from '../op-status.js';
 import { resolveRegions } from '../regions-ui.js';
 import {
@@ -53,6 +58,40 @@ import { optimiseFeeds as optimiseToolpathFeeds } from '../../engine/feed-opt.js
 import { cutWidths } from '../../engine/cut-check.js';
 import { getSetting, SIM_CELLS } from '../settings.js';
 import { saveFile, saveFiles, safeFileName, ACCEPT } from '../../io/files.js';
+
+/** What a cutter that is too short for its cut says, in the setup panel and before an export. */
+function collisionText(op, risk) {
+  return `${op.name}: the ${risk.kind} will hit the part — the cut is ${risk.depth.toFixed(1)}mm deep and `
+    + `the tool reaches ${risk.maxDepth.toFixed(1)}mm. Limit the depth or fit a longer cutter`;
+}
+
+/**
+ * What reading the file back found, as findings — the mismatch first.
+ *
+ * `postCheck` is checkPost's answer, or null when nothing was checked. Said in
+ * one place because two screens say it: the setup panel after Generate, and the
+ * question an export asks before it writes the file.
+ */
+function readbackFindings(post) {
+  const out = [];
+  if (post && post.over > 0) {
+    out.push({
+      text: `the posted file does not match the path it came from — `
+        + `${post.ops[post.op]?.name ?? 'an operation'} is out by `
+        + `${post.worst.toFixed(3)}mm when the file is read back. That is a bug `
+        + `in the post, not in the toolpath; do not run this`,
+    });
+  }
+  if (post && post.axisOver > 0) {
+    out.push({
+      text: `the posted file leans the tool differently from the toolpath — `
+        + `${post.ops[post.axisOp]?.name ?? 'an operation'} is out by `
+        + `${post.axisWorst.toFixed(1)}° when the file is read back. That is a bug in `
+        + 'the post or in the rotary axis directions set for this machine; do not run this',
+    });
+  }
+  return out;
+}
 
 export function makeProgramActions(ctx, space) {
   const { doc } = ctx;
@@ -293,6 +332,13 @@ export function makeProgramActions(ctx, space) {
             doc.failures.delete(op.id);
           }, (err) => {
             if (doc.project !== projectAtStart || doc.findItem('op', op.id) !== op) return;
+            // Stop is not a failure of the operation. What it had stays, and the
+            // fingerprint it was made under stays too, so it still reads as out
+            // of date and is regenerated before any export or simulation.
+            if (err?.cancelled) {
+              failed.push({ op, message: err.message });
+              return;
+            }
             console.error(err);
             doc.toolpaths.delete(op.id);
             doc.fingerprints.delete(op.id);
@@ -433,8 +479,7 @@ export function makeProgramActions(ctx, space) {
         if (risk) {
           limits.unshift({
             level: 'error',
-            text: `${op.name}: the ${risk.kind} will hit the part — the cut is ${risk.depth.toFixed(1)}mm deep and `
-              + `the tool reaches ${risk.maxDepth.toFixed(1)}mm. Limit the depth or fit a longer cutter`,
+            text: collisionText(op, risk),
           });
         }
       }
@@ -451,23 +496,7 @@ export function makeProgramActions(ctx, space) {
       // And the file against the path it was printed from. The post is the one
       // stage nothing else checks; `refreshGcodePreview` reads its own output
       // back and this is where the answer is worth saying out loud.
-      const post = ctx.lastProgram?.postCheck;
-      if (post && post.axisOver > 0) {
-        limits.unshift({
-          text: `the posted file leans the tool differently from the toolpath — `
-            + `${post.ops[post.axisOp]?.name ?? 'an operation'} is out by `
-            + `${post.axisWorst.toFixed(1)}° when the file is read back. That is a bug in `
-            + 'the post or in the rotary axis directions set for this machine; do not run this',
-        });
-      }
-      if (post && post.over > 0) {
-        limits.unshift({
-          text: `the posted file does not match the path it came from — `
-            + `${post.ops[post.op]?.name ?? 'an operation'} is out by `
-            + `${post.worst.toFixed(3)}mm when the file is read back. That is a bug `
-            + `in the post, not in the toolpath; do not run this`,
-        });
-      }
+      limits.unshift(...readbackFindings(ctx.lastProgram?.postCheck));
 
       // machineWarnings writes lowercase clauses meant to hang off a dash, so a
       // full stop in front of one reads as a sentence that forgot its capital.
@@ -1078,15 +1107,20 @@ export function makeProgramActions(ctx, space) {
    * comes out of the vice there. See post/core.js.
    */
   function postableOps() {
-    const ops = [];
     const machine = doc.machineRecord();
+    return postableEntries().map(({ setup, op, cl }) => programEntry(setup, op, cl, machine));
+  }
+
+  /** The same operations as the document's own items, for what has to look at the cutter or the settings. */
+  function postableEntries() {
+    const entries = [];
     for (const setup of doc.setups()) {
       for (const op of setup.operations) {
         const cl = doc.toolpaths.get(op.id);
-        if (op.enabled && cl) ops.push(programEntry(setup, op, cl, machine));
+        if (op.enabled && cl) entries.push({ setup, op, cl });
       }
     }
-    return ops;
+    return entries;
   }
 
   /**
@@ -1285,8 +1319,15 @@ export function makeProgramActions(ctx, space) {
    */
   function stopJobs() {
     const stopped = ctx.pool.cancelAll();
-    if (stopped) ctx.ui.setStatus(`Stopped — ${plural(stopped, 'job')} abandoned. Nothing was `
-      + 'changed in the project; change the settings that made it slow and generate again', true);
+    if (stopped) {
+      // The workers were terminated and each costs a compile of the engine to
+      // replace — start that now, in the background, rather than inside the
+      // next Generate, where it is the longest wait of the job.
+      ctx.pool.warm();
+      ctx.ui.setStatus(`Stopped — ${plural(stopped, 'job')} abandoned. The project is unchanged and an `
+        + 'operation that was being generated keeps the toolpath it had, marked out of date; '
+        + 'change the settings that made it slow and generate again', true);
+    }
   }
 
   /**
@@ -1311,21 +1352,123 @@ export function makeProgramActions(ctx, space) {
     await generate();
   }
 
+  /**
+   * Post the operations of one file in the worker, and read the file back.
+   *
+   * Exports used to post on the page, which froze it for as long as the post
+   * took (six seconds for a million-move program), and never read the result
+   * back: the check ran on the *preview*, a separate build that nothing tied to
+   * the file being written. So the check that exists to catch a flipped G2/G3
+   * before it reaches a machine did not look at the file that goes to one. Here
+   * the text that is saved is the text that was checked.
+   *
+   * Refuses a file the post cannot write correctly — see `sharedToolNumbers` —
+   * and lets the post's own refusals (a 5-axis move out of reach) through as
+   * errors, which every export reports as "Export blocked".
+   *
+   * @param entries [{ setup, op, cl }]
+   * @returns { text, postCheck, checkStatus }
+   */
+  async function postFile(entries) {
+    refuseSharedToolNumbers(entries);
+    const machine = doc.machineRecord();
+    const settings = postSettings();
+    return ctx.pool.run('post', {
+      postId: doc.postId(),
+      ops: entries.map(({ setup, op, cl }) => programEntry(setup, op, cl, machine)),
+      settings,
+      check: { maxLength: MAX_CHECKED_EXPORT, fitTolerance: settings.arcTolerance },
+    });
+  }
+
+  /**
+   * Two different cutters on one T number cannot be written.
+   *
+   * The post states a tool change per operation and drops the ones for the
+   * number already in the spindle, so the second cutter's operation runs with
+   * the first cutter in it. The tool panel warns; this is the last place it can
+   * be stopped, because the file itself says nothing. It is not a question to
+   * answer yes to — there is no yes that makes the file right.
+   */
+  function refuseSharedToolNumbers(entries) {
+    const clashes = toolClashesInUse(doc.project, new Set(entries.map(({ op }) => op.toolId)));
+    if (clashes.length === 0) return;
+    throw new Error(clashes.map(([number, tools]) => `T${number} is ${tools.length} different cutters `
+      + `(${tools.map((t) => t.name).join(', ')})`).join('; ')
+      + ' — the file cannot tell them apart, so the second would cut with the first. '
+      + 'Give each cutter its own number');
+  }
+
+  /**
+   * What the app knows is wrong with the files about to be written.
+   *
+   * The same findings the setup panel shows — a path into the vice, a cutter too
+   * short for its cut, a file that does not match the paths it came from — plus
+   * the two that only exist at this moment: operations that are not in the file
+   * at all, and a file that could not be read back. Each is something the app
+   * itself says not to run. Export used to write regardless.
+   *
+   * @param files [{ entries, post }]
+   * @returns [string]
+   */
+  function exportFindings(files) {
+    const out = [];
+    for (const { entries, post } of files) {
+      out.push(...readbackFindings(post.postCheck).map((f) => f.text));
+      if (/could not run|Skipped/.test(post.checkStatus ?? '')) {
+        out.push(`the file was not read back against the toolpaths (${post.checkStatus})`);
+      }
+      for (const { op, cl } of entries) {
+        if (cl.fixtureCrash) out.push(`${op.name}: ${crashText(cl.fixtureCrash)}`);
+        const risk = opCollisionRisk(doc, op);
+        if (risk) out.push(collisionText(op, risk));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Ask before writing files the app has something to say about.
+   *
+   * @returns whether to go on
+   */
+  function confirmExport(findings, what) {
+    if (findings.length === 0) return true;
+    const unique = [...new Set(findings)];
+    return confirm(`${what} ${unique.length === 1 ? 'has a problem' : 'has problems'} the app found:\n\n`
+      + `${unique.map((f) => `\u2022 ${f}`).join('\n')}\n\nWrite it anyway?`);
+  }
+
+  /** ", read back and matched" — what the check said, for the end of the status line. */
+  function readBackNote(posts) {
+    return posts.length > 0 && posts.every((p) => p.checkStatus === 'Read-back check: passed')
+      ? ', read back and matched' : '';
+  }
+
+  /** Where a file went, when it was not where the user chose. */
+  const whereNote = (saved) => (saved === 'downloads' ? ' (to your downloads folder)' : '');
+
   async function exportGcode() {
     try {
     await freshenForExport();
-    const ops = postableOps();
-    if (ops.length === 0) return ctx.ui.setStatus('Generate toolpaths before exporting', true);
+    const entries = postableEntries();
+    if (entries.length === 0) return ctx.ui.setStatus('Generate toolpaths before exporting', true);
+    ctx.ui.setStatus('Posting and reading the file back…');
     // Posted here, for the file, rather than taken from the panel: the panel's
     // copy is built in the background and may be a moment behind the program.
-    const { text } = buildGcode(doc.postId(), ops, postSettings());
+    const post = await postFile(entries);
     refreshGcodePreview();
-    if (!(await saveFile(`${doc.project.name}.ngc`, text, ACCEPT.gcode))) {
+    const left = leftOut();
+    const findings = exportFindings([{ entries, post }]);
+    if (left.count > 0) findings.push(`not in the file: ${left.list.join(', ')}`);
+    if (!confirmExport(findings, `${doc.project.name}.ngc`)) {
       return ctx.ui.setStatus('Export cancelled — nothing was written');
     }
-    const left = leftOut();
-    return ctx.ui.setStatus(`Exported ${plural(ops.length, 'operation')} — ${doc.postId()} post`
-      + left.text, left.count > 0);
+    const saved = await saveFile(`${doc.project.name}.ngc`, post.text, ACCEPT.gcode);
+    if (!saved) return ctx.ui.setStatus('Export cancelled — nothing was written');
+    return ctx.ui.setStatus(`Exported ${plural(entries.length, 'operation')} — ${doc.postId()} post`
+      + `${readBackNote([post])}${whereNote(saved)}${left.text}`,
+    left.count > 0 || findings.length > 0);
     } catch (err) {
       ctx.ui.setStatus(`Export blocked: ${err.message}`, true);
     }
@@ -1348,10 +1491,11 @@ export function makeProgramActions(ctx, space) {
           ?? (op.params?.drawingId ? 'the drawing it follows is gone' : 'it could not be generated');
         return `${op.name} (${why})`;
       });
-    if (missing.length === 0) return { count: 0, text: '' };
+    if (missing.length === 0) return { count: 0, text: '', list: [] };
     return {
       count: missing.length,
       text: ` — NOT in the file: ${missing.join(', ')}`,
+      list: missing,
     };
   }
 
@@ -1405,11 +1549,23 @@ export function makeProgramActions(ctx, space) {
   async function exportOperationsSeparately() {
     try {
     await freshenForExport();
-    const ops = postableOps();
-    if (ops.length === 0) return ctx.ui.setStatus('Generate toolpaths before exporting', true);
+    const entries = postableEntries();
+    if (entries.length === 0) return ctx.ui.setStatus('Generate toolpaths before exporting', true);
+
+    ctx.ui.setStatus(`Posting ${plural(entries.length, 'file')} and reading them back…`);
+    // each file is its own program, so each is posted and read back on its own
+    const posted = await Promise.all(entries.map(async (entry) => ({
+      entries: [entry], post: await postFile([entry]),
+    })));
+    const left = leftOut();
+    const findings = exportFindings(posted);
+    if (left.count > 0) findings.push(`not in the files: ${left.list.join(', ')}`);
+    if (!confirmExport(findings, `These ${entries.length} files`)) {
+      return ctx.ui.setStatus('Export cancelled — nothing was written');
+    }
 
     const used = new Map();
-    const files = ops.map((op, i) => {
+    const files = posted.map(({ entries: [{ op }], post }, i) => {
       const base = safeFileName(op.name, `op${i + 1}`);
       // Two operations may share a name — the tree allows it — and two files
       // may not. Numbering every file also keeps them in machining order in a
@@ -1419,17 +1575,17 @@ export function makeProgramActions(ctx, space) {
       const suffix = n > 1 ? `-${n}` : '';
       return {
         name: `${String(i + 1).padStart(2, '0')} ${base}${suffix}.ngc`,
-        content: buildGcode(doc.postId(), [op], postSettings()).text,
+        content: post.text,
       };
     });
 
     const { written, folder } = await saveFiles(files);
     if (written === 0) return ctx.ui.setStatus('Export cancelled');
-    const left = leftOut();
     return ctx.ui.setStatus((folder
       ? `Exported ${plural(written, 'operation')} into ${folder} — ${doc.postId()} post`
       : `Exported ${plural(written, 'operation')} to your downloads — ${doc.postId()} post`)
-      + left.text, left.count > 0);
+      + readBackNote(posted.map(({ post }) => post)) + left.text,
+    left.count > 0 || findings.length > 0);
     } catch (err) {
       ctx.ui.setStatus(`Export blocked: ${err.message}`, true);
     }
@@ -1447,11 +1603,16 @@ export function makeProgramActions(ctx, space) {
         ? `${op.name} cannot be exported: ${why}`
         : `${op.name} did not generate, so there is nothing to export`, true);
     }
-    const { text } = buildGcode(doc.postId(), [programEntry(setup, op, cl)], postSettings());
-    if (!(await saveFile(`${safeFileName(op.name)}.ngc`, text, ACCEPT.gcode))) {
+    const entries = [{ setup, op, cl }];
+    const post = await postFile(entries);
+    const findings = exportFindings([{ entries, post }]);
+    if (!confirmExport(findings, `${op.name}.ngc`)) {
       return ctx.ui.setStatus('Export cancelled — nothing was written');
     }
-    return ctx.ui.setStatus(`Exported ${op.name} — ${doc.postId()} post`);
+    const saved = await saveFile(`${safeFileName(op.name)}.ngc`, post.text, ACCEPT.gcode);
+    if (!saved) return ctx.ui.setStatus('Export cancelled — nothing was written');
+    return ctx.ui.setStatus(`Exported ${op.name} — ${doc.postId()} post${readBackNote([post])}${whereNote(saved)}`,
+      findings.length > 0);
     } catch (err) {
       ctx.ui.setStatus(`Export blocked: ${err.message}`, true);
     }

@@ -271,10 +271,11 @@ export function makeFileActions(ctx, program, space = null) {
   function round3(v) { return Math.round(v * 1000) / 1000; }
 
   async function saveProject() {
-    if (!(await saveFile(`${doc.project.name}.cncam`, doc.toJSON(), ACCEPT.project))) {
-      return ctx.ui.setStatus('Save cancelled — nothing was written');
-    }
-    return ctx.ui.setStatus('Project saved');
+    const saved = await saveFile(`${doc.project.name}.cncam`, doc.toJSON(), ACCEPT.project);
+    if (!saved) return ctx.ui.setStatus('Save cancelled — nothing was written');
+    // no save dialog was shown, so the file is wherever downloads go: say so
+    return ctx.ui.setStatus(saved === 'downloads'
+      ? 'Project saved to your downloads folder' : 'Project saved');
   }
 
   /**
@@ -558,7 +559,8 @@ export function makeFileActions(ctx, program, space = null) {
       // drawer that says where those cutters came from
       serializeLibrary(doc.project.tools, doc.project.name), ACCEPT.toolLibrary);
     if (!saved) return ctx.ui.setStatus('Export cancelled — nothing was written');
-    ctx.ui.setStatus(`Exported ${plural(doc.project.tools.length, 'tool')}`);
+    ctx.ui.setStatus(`Exported ${plural(doc.project.tools.length, 'tool')}`
+      + `${saved === 'downloads' ? ' to your downloads folder' : ''}`);
   }
 
   /**

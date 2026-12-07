@@ -2,6 +2,11 @@
 
 Tick only after implementation and verification of the complete item.
 
+> Status as of 2026-12-07: none of the fifteen parent items is complete, which is
+> why 5-axis milling is a beta behind Options → Experimental (see the README). The
+> sub-items ticked below are verified; the unticked ones are open work, not
+> oversights. Test counts quoted in this file are from 2026-11-10 and are out of date.
+
 - [ ] 1. Block unreachable production output and provide actionable findings.
 - [ ] 2. Enforce configurable non-TCP interpolation tolerance, including quarter-point checks and bounded failure.
 - [ ] 3. Verify complete retract, unwind, and return motion.

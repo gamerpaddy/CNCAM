@@ -21,12 +21,15 @@ import {
 } from './schema.js';
 import { encodeMesh, decodeMesh, meshCost } from './mesh-codec.js';
 import {
-  storeAvailable, saveSession, loadSession, clearSession,
+  storeAvailable, saveSession, loadSession, clearSession, saveVersion, readLatest,
 } from './project-store.js';
 
 const PROJECT_KEY = 'cncam.project';
 const MESH_KEY = 'cncam.meshes';
 const STORE_ID_KEY = 'cncam.sessionProject';
+const KEPT_KEY = 'cncam.project.kept';          // a newer build's session, where no file store exists
+/** The drawer an autosave that could not be read is filed under, in the project store. */
+export const RECOVERY_ID = 'unreadable-autosave';
 const SAVE_DELAY = 400;
 const MESH_BUDGET = 3_000_000;   // characters of base64; keeps us inside quota
 
@@ -61,8 +64,8 @@ export async function loadSaved() {
     } catch (err) {
       console.warn('unreadable autosave', err);
       // A session written by a newer build is not damaged, only ahead of this
-      // one: left where it is, so going back to that build brings it back.
-      // Keep the unreadable session available for recovery.
+      // one, and the file is still there — but the next edit would write over it.
+      // The caller files a copy (keepUnreadableSession) before autosave starts.
       return { unreadable: err.message };
     }
   }
@@ -81,10 +84,26 @@ function loadLegacy() {
   } catch (err) {
     console.warn('unreadable autosave', err);
     if (!/this build reads up to/.test(err.message)) {
+      // A wreck is not offered again on the next boot, but it is not thrown away
+      // either: what was in it may be recoverable by hand, and it costs a file.
+      setAside(json, err.message);
       try { clearSaved(); } catch { /* nothing to clear it from */ }
+    } else {
+      // Ahead of this build, not damaged. The next autosave writes this very key,
+      // so a copy goes beside it first, for the build that can read it.
+      try { localStorage.setItem(KEPT_KEY, json); } catch { /* no room: it stays where it is */ }
     }
-    return { unreadable: err.message };
+    return { unreadable: err.message, kept: true };
   }
+}
+
+/** Best effort, and never allowed to fail the boot. */
+function setAside(json, reason) {
+  if (!storeAvailable()) {
+    try { localStorage.setItem(KEPT_KEY, json); } catch { /* nowhere to put it */ }
+    return;
+  }
+  fileCopy(json, reason).catch(() => {});
 }
 
 function loadLegacyMeshes() {
@@ -100,6 +119,45 @@ function loadLegacyMeshes() {
     console.warn('could not restore saved meshes', err);
   }
   return meshes;
+}
+
+/**
+ * File a copy of the session that is about to be overwritten.
+ *
+ * The autosave is one file, and the next edit after a boot writes it. A session
+ * this build cannot read (written by a newer one, or damaged) is therefore not
+ * "left where it is": it survives only until the first keystroke, unless a copy
+ * is made first. The copy goes in the project drawer as a version of one fixed
+ * project, so it can be downloaded as a .cncam file and the history is bounded
+ * like any other (project-store MAX_VERSIONS).
+ *
+ * @returns whether the session is safe: filed (or already filed), or there was
+ *   nothing to file. False means the caller must not let autosave write over it.
+ */
+export async function keepUnreadableSession(reason = '') {
+  if (!storeAvailable()) return false;
+  try {
+    const json = await loadSession();
+    if (!json) return true;
+    await fileCopy(json, reason);
+    return true;
+  } catch (err) {
+    console.warn('could not set the unreadable session aside', err);
+    return false;
+  }
+}
+
+async function fileCopy(json, reason) {
+  let latest = null;
+  try { latest = await readLatest(RECOVERY_ID); } catch { /* none filed yet */ }
+  // a reload that changed nothing must not file the same session twice
+  if (latest === json) return;
+  await saveVersion({
+    id: RECOVERY_ID,
+    name: 'Unreadable autosave',
+    json,
+    note: String(reason || 'could not be read').slice(0, 200),
+  });
 }
 
 /**

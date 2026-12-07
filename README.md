@@ -301,6 +301,10 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
   **File → Projects in this browser** — where every save is a new version, nothing is overwritten, and
   any version can be opened or downloaded as a .cncam file. The session autosaves
   there too, geometry included, so a reload does not cost you an afternoon of setup.
+  Only one tab keeps the session: a second tab starts empty and says it is not
+  autosaving, because two tabs writing one file is one of them losing its work.
+  A session this build cannot read (written by a newer one, or damaged) is filed
+  in the drawer as **Unreadable autosave** before anything is written over it.
 * Tools can carry a photograph of the actual cutter, taken with the webcam or
   dropped in from a file. Two 6mm 3-flute end mills are one drawing and two very
   different tools; the picture is what tells them apart. It is kept with the tool,
@@ -336,6 +340,17 @@ either narrower than its name or not built:
   plane on LinuxCNC).
 * No probing, no tool length measurement cycles, no canned cycle library beyond
   what the strategies emit themselves.
+* **Millimetres only.** Every program is written in `G21`; there is no inch
+  output. The checker (*Export → Check a G-code file*) reads inch programs, but
+  nothing here writes one, so a control that wants `G20` needs the file
+  converted.
+* **Export asks, and sometimes refuses.** The file that is written is posted in
+  a worker and read back against the toolpaths it came from. If that finds a
+  difference, or the app already knows a path runs into the vice, a cutter is
+  too short for its cut, or an operation is not in the file, Export says so and
+  asks before it writes. Two different cutters on one T number are refused
+  outright — the file cannot say which is which. None of this makes the program
+  safe; it only stops the app handing over a file it already knows is wrong.
 * No cloud, no account, no telemetry. Nothing leaves your browser.
 
 **And no sender — not now and not later.** This program writes a file. It does

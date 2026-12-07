@@ -5,7 +5,9 @@
 > of that round; `node src/test/five-pattern-benchmark.js` reproduces the timings.
 
 Working checklist from the 2026-11-10 round; open items are not yet verified.
-Parent items remain open until every acceptance criterion is met.
+Parent items remain open until every acceptance criterion is met. As of 2026-12-07
+all eleven parent items are still open (this is the 5-axis beta's backlog), and the
+test counts quoted in these notes are from that round.
 
 - [ ] 1. Final tilted cutter respects depth, regions, protected geometry and complete cutting envelope.
   - [x] Recheck final tilted tip depth and region probe; retain rejected samples as path breaks.

@@ -619,6 +619,38 @@ export function toolNumberClashes(project) {
   return new Map([...byNumber].filter(([, tools]) => tools.length > 1));
 }
 
+/** What makes two tool records the same cutter: everything but who it is and how it is run. */
+const NOT_THE_CUTTER = new Set([
+  'id', 'name', 'number', 'image', 'coating', 'notes', 'favourite', 'favorite',
+  'feedCut', 'feedPlunge', 'spindleRpm',
+]);
+
+/**
+ * The tool numbers that name more than one *different* cutter among the tools a
+ * program actually uses — the case the post cannot express.
+ *
+ * `toolNumberClashes` is the project-wide warning and counts every pair, which
+ * is right for a tool panel and wrong for a gate: an unused spare on the same
+ * number, or a duplicate of the same cutter, does not make a program wrong. Two
+ * different cutters that both run in one file do — the second change is
+ * dropped as a restatement and the operation cuts with the first cutter.
+ *
+ * @param usedToolIds the tools of the operations that go into one file
+ * @returns [[number, [tool, …]], …]
+ */
+export function toolClashesInUse(project, usedToolIds) {
+  const shape = (tool) => JSON.stringify(
+    Object.entries(tool).filter(([k]) => !NOT_THE_CUTTER.has(k)));
+  const byNumber = new Map();
+  for (const tool of project.tools ?? []) {
+    if (!usedToolIds.has(tool.id)) continue;
+    const sharing = byNumber.get(tool.number);
+    if (sharing) sharing.push(tool);
+    else byNumber.set(tool.number, [tool]);
+  }
+  return [...byNumber].filter(([, tools]) => new Set(tools.map(shape)).size > 1);
+}
+
 /**
  * How many tool changes a run of operations makes — counted the way the post
  * writes them, because the count is only ever used to say how long the file

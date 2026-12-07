@@ -36,6 +36,11 @@ export class WorkerPool {
     const worker = new Worker(new URL('./job-worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => this.onMessage(worker, e.data);
     worker.onerror = (e) => this.onWorkerError(worker, e);
+    // A result the page cannot deserialize raises this and not `error`, and the
+    // job it belonged to would wait for an answer that has already come.
+    worker.onmessageerror = () => this.onWorkerError(worker, {
+      message: 'a result came back that the page could not read',
+    });
     this.all.push(worker);
     return worker;
   }
@@ -116,28 +121,23 @@ export class WorkerPool {
     }
   }
 
-  /** Cooperative cancel: worker checks between slices. */
-  cancel(id) {
-    const entry = this.active.get(id);
-    entry?.worker.postMessage({ cancel: id });
-  }
-
   /**
    * Abandon everything that is running or waiting, and start again clean.
    *
-   * The only way out of a job that does not come back. `cancel` is cooperative
-   * — the worker has to be between slices to hear it — and a strategy stuck in
-   * a loop never is, so the worker is terminated outright and the next job
-   * spawns a fresh one. Every caller waiting on a job gets a rejection rather
-   * than silence, which is what lets Generate and Simulate finish their own
-   * bookkeeping: the spinner stops and the operation says why it has no path.
+   * The only way out of a job that does not come back. A strategy is one long
+   * synchronous call and never gets to hear a message sent to it, so the worker
+   * is terminated outright and the next job spawns a fresh one. Every caller
+   * waiting on a job gets a rejection rather than silence, which is what lets
+   * Generate and Simulate finish their own bookkeeping: the spinner stops and
+   * the operation says why it has no path. The rejection is marked
+   * `cancelled`, so a caller can tell a Stop from a job that failed.
    */
   cancelAll(reason = 'stopped by you') {
     const waiting = [...this.active.values(), ...this.queue];
     this.active.clear();
     this.queue.length = 0;
     this.terminate();
-    for (const task of waiting) task.reject(new Error(reason));
+    for (const task of waiting) task.reject(Object.assign(new Error(reason), { cancelled: true }));
     return waiting.length;
   }
 

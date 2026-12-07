@@ -325,8 +325,11 @@ test('and the lathe pulls the cross-slide out before it stops', () => {
   cl.toolChange(2);
   cl.spindle(900, 'cw');
   cl.event('feeds', { cut: 200, plunge: 100 });
-  cl.rapid(20, 5);
-  cl.cut(0, 5);
+  // (x, y, z) like every strategy writes them — x the radius, z along the bar.
+  // This used to say rapid(20, 5), which is a Z of undefined: a NaN in the move
+  // that the post printed as `ZNaN` and the test never looked at.
+  cl.rapid(20, 0, 5);
+  cl.cut(0, 0, 5);
   const lines = buildGcode('lathe', [{ name: 'part off', cl: cl.finish() }])
     .text.trimEnd().split('\n');
   const retract = lines.findLastIndex((l) => /^G0 X/.test(l));

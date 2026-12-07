@@ -28,7 +28,7 @@ Rule: a dependency must run 100% client-side, be vendorable as static files, and
 
 Written in-house (deliberately): STL/OBJ/DXF parsing beyond what loaders give, BVH + drop-cutter, SDF fields, all toolpath strategies, linking, tri-dexel simulation, kinematics, post engine, UI (vanilla DOM), project persistence, worker pool. This is the actual product; the dependencies are commodity substrate.
 
-**Distribution:** open `index.html` from any static host. PWA manifest + service worker → installable, fully offline. `file://` is not a target (WASM/worker restrictions); "no server" means *no backend*, and a static folder satisfies that.
+**Distribution:** open `index.html` from any static host. PWA manifest + service worker → installable, fully offline. `file://` is not a target (WASM/worker restrictions); "no server" means *no backend*, and a static folder satisfies that. *(Diverged: there is a service worker (`sw.js`) but it exists to keep deployed code fresh, not to make the app installable — there is no web app manifest and no icons. Offline use is a fallback to the last copy the worker saw.)*
 
 ---
 
@@ -72,7 +72,7 @@ test.html  in-browser unit suite (also runs under `node --test` for CI)
 - **Z-slicer:** mesh × plane → stitched closed loops; feeds roughing, waterline, silhouettes, and lathe spin profiles.
 - **2D engine:** Clipper2 for offsets/booleans; in-house **SDF grid fields** (erosion, engagement queries, stock-safe-region tests — numerically bulletproof complement to exact offsets); polyline simplification; **biarc fitting** for compact, smooth G-code arcs.
 - **Feature helpers:** hole detection (cylindrical faces from STEP; circular slice-loops for meshes), outer silhouette, **spin profile** (max radius per Z, OD + ID chains) for lathe.
-- Units: mm internal; inch at UI/post boundaries only.
+- Units: mm internal; inch at UI/post boundaries only. *(Diverged: mm everywhere. The UI is millimetres and the posts write `G21` only; the G-code reader understands `G20`, nothing writes it.)*
 
 ### 3.2 Tool library
 
@@ -107,14 +107,14 @@ Pass ordering to minimize air time; stay-down links inside stock-safe regions (S
 - **Tri-dexel stock** (three orthogonal dexel fields in typed arrays); analytic subtraction of swept tool per CL segment; snapshot ring for scrubbing playback; surface extraction to a three.js mesh, progressively updated. Lathe uses a 2D half-profile stock until live tooling.
 - **Verification:** final field vs target → **gouge** (under-target) and **excess** (rest material) heat maps, each hit back-referenced to op + G-code line.
 - **Collision:** tool/shank/holder vs in-process stock and fixtures (capsule-vs-dexel + capsule-vs-BVH); for 5-axis, **full machine simulation** — kinematic chain with per-axis meshes animated in three.js, broadphase sphere trees + triangle narrowphase, rotary-limit and singularity-proximity warnings.
-- Policy: 5-axis output requires a clean sim run before posting; 3-axis strongly nudged.
+- Policy: 5-axis output requires a clean sim run before posting; 3-axis strongly nudged. *(What was built: posting a 5-axis move the machine cannot reach throws and no file is written; for every machine, Export reads the written file back against the toolpaths and asks before writing a file the app already knows is wrong. A clean simulation run is not required for either.)*
 
 ### 3.7 Machines, kinematics, posts
 
 - **Machine definition = JSON:** axes (type, travel, max feed), kinematic chain (table-table A/C, head-head, head-table…), TWP/TCP capability (G43.4/TRAORI/M128), dialect, arc support, canned cycles, rotary winding, block rate; optional component meshes for sim.
 - **Kinematics library** (shared by posts + simulator): FK/IK for standard 5-axis configs, solution selection (shortest path, limit avoidance), **linearization** (re-sample so rotary interpolation error ≤ tolerance without TCP), **inverse-time feed (G93)** computation, singularity handling (C-flip storms near vertical → re-solve/slow/warn).
-- **Post engine:** posts are **plain JS the user edits in-app** (sandboxed execution over the CL event stream) with a formatting toolkit — word building, modality tracking, number formats (Fanuc decimal traps), sequence numbers, program skeletons. User-hackable posts are a feature, not a compromise.
-- **Initial posts:** GRBL, LinuxCNC, Fanuc mill (+TWP/TCP), Haas mill/UMC, Fanuc/Haas lathe. Few and exemplary; the JS layer covers the long tail.
+- **Post engine:** posts are **plain JS the user edits in-app** (sandboxed execution over the CL event stream) with a formatting toolkit — word building, modality tracking, number formats (Fanuc decimal traps), sequence numbers, program skeletons. User-hackable posts are a feature, not a compromise. *(Diverged: posts are not user-editable. They are modules in `src/post/` on the shared engine in `core.js`; the machine record carries start, end and tool-change G-code blocks, which is how a shop adapts one.)*
+- **Initial posts:** GRBL, LinuxCNC, Fanuc mill (+TWP/TCP), Haas mill/UMC, Fanuc/Haas lathe. Few and exemplary; the JS layer covers the long tail. *(Diverged: LinuxCNC, GRBL and one lathe post. No Fanuc or Haas dialects.)*
 - Extras: printable HTML setup sheets, tool lists, time estimates, per-op or combined NC files.
 
 ### 3.8 UI

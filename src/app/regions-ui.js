@@ -148,7 +148,10 @@ function trianglesByModel(doc, op, mode) {
     const tris = faces[ref.faceId];
     if (!tris) continue;
     if (!byModel.has(ref.modelId)) byModel.set(ref.modelId, { mesh, triangles: [] });
-    byModel.get(ref.modelId).triangles.push(...tris);
+    // not push(...tris): one flat face of a big mesh is more triangles than a
+    // call can take as arguments
+    const into = byModel.get(ref.modelId).triangles;
+    for (let i = 0; i < tris.length; i++) into.push(tris[i]);
   }
   return byModel;
 }

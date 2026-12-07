@@ -733,7 +733,10 @@ export function checkPost({
       3 * Math.max(fitTolerance, op.cl?.resolution ?? 0) + ROUNDING)
       + Math.min(result.extra, result.length * PLAUSIBLE_DRIFT)
       + PRINTED_STEP * Math.sqrt(result.steps);
-    return { name: op.name, allowed, over: result.worst - allowed, axisOver, ...result };
+    // a path that could not be measured is not a path that matched: NaN compares
+    // false with everything, and a worst of NaN used to read as "nothing to say"
+    const over = Number.isFinite(result.worst) ? result.worst - allowed : Infinity;
+    return { name: op.name, allowed, over, axisOver, ...result };
   });
   let over = -Infinity;
   let at = -1;

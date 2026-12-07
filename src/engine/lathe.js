@@ -395,7 +395,7 @@ export function offsetProfile(points, noseRadius, tolerance = 0.005, body = null
   }
   kept.push(p[p.length - 1]);
   p.length = 0;
-  p.push(...kept);
+  for (let k = 0; k < kept.length; k++) p.push(kept[k]);
 
   const rho = noseRadius;
   const n = p.length;

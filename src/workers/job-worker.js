@@ -1,7 +1,10 @@
 // Module-worker entry point for compute jobs. Register handlers in `jobs`.
-// A handler gets (args, ctx) where ctx.progress(0..1) reports and
-// ctx.cancelled() should be polled between slices of work.
+// A handler gets (args, ctx) where ctx.progress(0..1) reports.
 // Return { result, transfer } to move buffers instead of copying them.
+//
+// There is no cooperative cancel: a handler is one synchronous call and never
+// reads a message while it runs. Stop terminates the worker instead — see
+// WorkerPool.cancelAll.
 
 import { generateToolpath } from '../engine/toolpath.js';
 import { simulateProgram, simulateTurning } from '../engine/simulate.js';
@@ -104,18 +107,10 @@ function simTransfer(sim) {
   return buffers;
 }
 
-const cancelled = new Set();
-
 self.onmessage = async (e) => {
-  const msg = e.data;
-  if (msg.cancel !== undefined) {
-    cancelled.add(msg.cancel);
-    return;
-  }
-  const { id, job, args } = msg;
+  const { id, job, args } = e.data;
   const ctx = {
     progress: (p) => self.postMessage({ id, progress: p }),
-    cancelled: () => cancelled.has(id),
   };
   try {
     const handler = jobs[job];
@@ -124,7 +119,5 @@ self.onmessage = async (e) => {
     self.postMessage({ id, ok: true, result }, transfer);
   } catch (err) {
     self.postMessage({ id, ok: false, error: String(err && err.message || err) });
-  } finally {
-    cancelled.delete(id);
   }
 };

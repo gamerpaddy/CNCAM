@@ -219,7 +219,9 @@ function joinPaths(paths, gap) {
       if (used[after.index]) break;
       used[after.index] = true;
       at = { index: after.index, reversed: after.tail };
-      points.push(...oriented(at.index, at.reversed).slice(2));
+      // not push(...): a chain of a long polyline is more points than a call takes
+      const next = oriented(at.index, at.reversed);
+      for (let k = 2; k < next.length; k++) points.push(next[k]);
     }
     if (closed) {
       const n = points.length;
