@@ -479,3 +479,105 @@ export function makeShaft({
     bigR, smallR, zMin: 0, zStep, zMax: length, groove,
   };
 }
+
+/**
+ * A w × d × h box from z = 0 with every edge rounded to `r` — the shape that
+ * came back from face recovery as one face, the whole object.
+ *
+ * `steps` is how many triangles turn a quarter of a fillet (so each turns
+ * 90 / steps degrees); the flat faces and the fillets share their grid lines, so
+ * the faces are exactly what a CAD export of the same part would give: 6 flats,
+ * 12 fillets, 8 spherical corners.
+ */
+export function makeRoundedBox(w, d, h, r, steps = 4) {
+  const half = [w / 2, d / 2, h / 2];
+  const perHalf = Math.max(1, Math.round(steps / 2));
+  const stations = half.map((a) => {
+    const out = [];
+    for (let k = perHalf; k >= 0; k--) out.push(-(a - r) - r * Math.tan((k * Math.PI) / 4 / perHalf));
+    for (let k = 0; k <= perHalf; k++) out.push((a - r) + r * Math.tan((k * Math.PI) / 4 / perHalf));
+    return out;
+  });
+  // a point on the cube's surface onto the rounded box
+  const round = (p) => {
+    const inner = p.map((v, i) => Math.max(-(half[i] - r), Math.min(half[i] - r, v)));
+    const dir = p.map((v, i) => v - inner[i]);
+    const len = Math.hypot(...dir);
+    return inner.map((v, i) => v + (r * dir[i]) / len);
+  };
+  const soup = [];
+  for (let axis = 0; axis < 3; axis++) {
+    const u = (axis + 1) % 3;
+    const v = (axis + 2) % 3;
+    for (const sign of [-1, 1]) {
+      for (let i = 0; i + 1 < stations[u].length; i++) {
+        for (let j = 0; j + 1 < stations[v].length; j++) {
+          const at = (a, b) => {
+            const p = [0, 0, 0];
+            p[axis] = sign * half[axis];
+            p[u] = stations[u][a];
+            p[v] = stations[v][b];
+            const q = round(p);
+            return [q[0], q[1], q[2] + half[2]];
+          };
+          const q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+          // wound so the normal points out of the box on both sides
+          const c = sign < 0 ? [q[0], q[3], q[2], q[1]] : q;
+          soup.push(...c[0], ...c[1], ...c[2], ...c[0], ...c[2], ...c[3]);
+        }
+      }
+    }
+  }
+  return meshFromSoup(new Float32Array(soup));
+}
+
+/** The corners of a w × d rectangle rounded to r, counter-clockwise, `seg` steps a corner. */
+function roundedRectangle(w, d, r, seg) {
+  const pts = [];
+  const corners = [[w / 2 - r, d / 2 - r, 0], [-w / 2 + r, d / 2 - r, 90],
+    [-w / 2 + r, -d / 2 + r, 180], [w / 2 - r, -d / 2 + r, 270]];
+  for (const [x, y, from] of corners) {
+    for (let i = 0; i <= seg; i++) {
+      const a = ((from + (90 * i) / seg) * Math.PI) / 180;
+      pts.push([x + r * Math.cos(a), y + r * Math.sin(a)]);
+    }
+  }
+  return pts;
+}
+
+/**
+ * A block with rounded corners and a rounded pocket in its top: eleven kinds of
+ * face a click can land on — the rim, the pocket floor, the bottom, and for each
+ * of the block and the pocket four flat walls and four rounded corners.
+ */
+export function makeRoundedPocketBlock({
+  w = 80, d = 50, height = 16, r = 8, pocketW = 50, pocketD = 24, pocketR = 5, depth = 8, seg = 6,
+} = {}) {
+  const outer = roundedRectangle(w, d, r, seg);
+  const inner = roundedRectangle(pocketW, pocketD, pocketR, seg);
+  const floorZ = height - depth;
+  const soup = [];
+  // a triangle wound so its normal points the way `want` does
+  const tri = (a, b, c, want) => {
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    if (n[0] * want[0] + n[1] * want[1] + n[2] * want[2] < 0) soup.push(...a, ...c, ...b);
+    else soup.push(...a, ...b, ...c);
+  };
+  for (let i = 0; i < outer.length; i++) {
+    const j = (i + 1) % outer.length;
+    const [p, q, pi, qi] = [outer[i], outer[j], inner[i], inner[j]];
+    const out = [q[1] - p[1], -(q[0] - p[0]), 0];
+    const pocketIn = [-(qi[1] - pi[1]), qi[0] - pi[0], 0];
+    tri([p[0], p[1], 0], [q[0], q[1], 0], [q[0], q[1], height], out);
+    tri([p[0], p[1], 0], [q[0], q[1], height], [p[0], p[1], height], out);
+    tri([p[0], p[1], height], [q[0], q[1], height], [qi[0], qi[1], height], [0, 0, 1]);
+    tri([p[0], p[1], height], [qi[0], qi[1], height], [pi[0], pi[1], height], [0, 0, 1]);
+    tri([pi[0], pi[1], height], [qi[0], qi[1], height], [qi[0], qi[1], floorZ], pocketIn);
+    tri([pi[0], pi[1], height], [qi[0], qi[1], floorZ], [pi[0], pi[1], floorZ], pocketIn);
+    tri([0, 0, floorZ], [pi[0], pi[1], floorZ], [qi[0], qi[1], floorZ], [0, 0, 1]);
+    tri([0, 0, 0], [p[0], p[1], 0], [q[0], q[1], 0], [0, 0, -1]);
+  }
+  return meshFromSoup(new Float32Array(soup));
+}

@@ -10,13 +10,37 @@ import { projectTriangleBand } from './silhouette.js';
 import { unionLoops, bufferOpenPaths } from './clipper.js';
 
 const DEFAULT_BREAK_ANGLE = 25; // degrees of normal change that ends a face
-/** Triangles whose normals differ by less than this are one flat patch. */
-const FLAT_ANGLE = 0.5;
 /**
- * A flat patch this many times the area of the one beside it is a floor or a
- * wall meeting a fillet, however gently — see the flood below.
+ * Triangles within this many degrees of a patch's own normal are one flat patch.
+ *
+ * Measured against the patch's *first* triangle and not against each triangle's
+ * neighbour. A neighbour-to-neighbour test passes any fillet turning less than
+ * the tolerance a step, however far the steps add up to: a corner tessellated at
+ * a fifth of a degree a step was "flat" all the way round, and so was the wall it
+ * ran into.
+ *
+ * And it is tight, because a patch is only a useful measure of a flat if it is
+ * one. A window a degree wide on a finely tessellated curve is several strips
+ * across at one place and one strip at the next, and two such windows side by
+ * side are very unlike in width without being anything but the same curve. Real
+ * flats agree to a few thousandths of a degree.
  */
-const FLAT_TO_CURVE = 8;
+const PATCH_ANGLE = 0.15;
+/**
+ * Two flat patches this many times as wide as each other, across the line they
+ * meet at, may be a floor and the fillet beside it rather than two strips of one
+ * curve — see the flood in buildFaces, and `patchesUnlike` for the other half of
+ * the question.
+ *
+ * The strips of one tessellated curve are within a few per cent of each other's
+ * width, and a floor or a wall is five or ten times the strip of the fillet beside
+ * it. The old rule compared *areas* at eight, which is two and a half again as a
+ * width, and a wall and a fillet in the ratio of 7.6 to 1 slipped under it: the
+ * wall and all four of its corners came back as one face.
+ */
+const WIDTH_RATIO = 2.5;
+/** How many triangles of a patch are looked at to say how far it reaches. */
+const WIDTH_SAMPLE = 400;
 
 /**
  * Group a mesh's triangles into faces.
@@ -64,11 +88,24 @@ export function buildFaces(mesh, { breakAngleDeg = DEFAULT_BREAK_ANGLE } = {}) {
   // corners came back as one face, which nothing could pick a part of. What
   // separates a floor from the rim beside it is not the angle at any one edge —
   // that is the same few degrees as between two strips of the rim — but that the
-  // floor is one flat patch hundreds of times the size of anything it touches.
-  // So a flood does not cross from a flat patch into one very much smaller, or
-  // back. Strips of one curved surface are all about the same size, and a
-  // cylinder or a cone stays whole.
+  // floor is one flat patch several times as wide as anything it touches. So a
+  // flood does not cross from a flat patch into one very much narrower, or back,
+  // where narrower is measured across the line they meet at. Strips of one
+  // curved surface are all about the same width, and a cylinder or a cone stays
+  // whole.
   const patch = flatPatches(mesh, adjacency, normals, triCount);
+  const verdicts = new Map(); // "p_q" -> whether the two are too unlike to be one surface
+  const unlike = (t, n) => {
+    const p = patch.of[t];
+    const q = patch.of[n];
+    const key = p < q ? `${p}_${q}` : `${q}_${p}`;
+    let answer = verdicts.get(key);
+    if (answer === undefined) {
+      answer = patchesUnlike(mesh, patch, normals, t, n, (breakAngleDeg * Math.PI) / 180);
+      verdicts.set(key, answer);
+    }
+    return answer;
+  };
 
   for (let seed = 0; seed < triCount; seed++) {
     if (faceOfTriangle[seed] !== -1) continue;
@@ -86,11 +123,7 @@ export function buildFaces(mesh, { breakAngleDeg = DEFAULT_BREAK_ANGLE } = {}) {
           + normals[t * 3 + 1] * normals[n * 3 + 1]
           + normals[t * 3 + 2] * normals[n * 3 + 2];
         if (dot < cosBreak) continue;
-        if (patch.of[t] !== patch.of[n]) {
-          const a = patch.area[patch.of[t]];
-          const b = patch.area[patch.of[n]];
-          if (Math.max(a, b) > FLAT_TO_CURVE * Math.min(a, b)) continue;
-        }
+        if (patch.of[t] !== patch.of[n] && unlike(t, n)) continue;
         faceOfTriangle[n] = id;
         stack.push(n);
       }
@@ -306,41 +339,120 @@ function chainSegments(segments) {
 }
 
 /**
- * Connected runs of triangles that lie in one plane (to FLAT_ANGLE), and the area
- * of each. `of[t]` is the patch of triangle t.
+ * Connected runs of triangles that lie in one plane (to PATCH_ANGLE of the first
+ * one), as `of[t]` — the patch of triangle t — and `tris[p]`, the triangles of
+ * patch p.
+ *
+ * The bigger triangles start the patches. A patch is grown from its seed's
+ * normal, and a sliver's normal is the least reliable one in the mesh — a
+ * triangle a few hundredths of a millimetre across has an angle good to a
+ * fraction of a degree at best — so a patch seeded from one can come out a hair
+ * off the plane the rest of its face lies in and cut that face in two. Those
+ * triangles seed last. Not a sort: a mesh can have millions of them, and "bigger
+ * than the average" is all it takes to put a sliver after the faces it sits in.
  */
 function flatPatches(mesh, adjacency, normals, triCount) {
   const { positions, indices } = mesh;
-  const cosFlat = Math.cos((FLAT_ANGLE * Math.PI) / 180);
+  const cosFlat = Math.cos((PATCH_ANGLE * Math.PI) / 180);
   const of = new Int32Array(triCount).fill(-1);
-  const area = [];
-  const triArea = (t) => {
+  const tris = [];
+  const areas = new Float64Array(triCount);
+  for (let t = 0; t < triCount; t++) {
     const a = indices[t * 3] * 3, b = indices[t * 3 + 1] * 3, c = indices[t * 3 + 2] * 3;
     const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
     const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
-    return Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
-  };
-  for (let seed = 0; seed < triCount; seed++) {
-    if (of[seed] !== -1) continue;
-    const id = area.length;
-    let total = 0;
-    const stack = [seed];
-    of[seed] = id;
+    areas[t] = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
+  }
+  let mean = 0;
+  for (let t = 0; t < triCount; t++) mean += areas[t];
+  mean /= Math.max(1, triCount);
+  for (let seed = 0; seed < triCount * 2; seed++) {
+    // the first pass takes the triangles at least as big as the average, the
+    // second whatever is left
+    const t0 = seed % triCount;
+    if (of[t0] !== -1 || (areas[t0] >= mean) !== (seed < triCount)) continue;
+    const id = tris.length;
+    const rx = normals[t0 * 3], ry = normals[t0 * 3 + 1], rz = normals[t0 * 3 + 2];
+    const members = [];
+    const stack = [t0];
+    of[t0] = id;
     while (stack.length) {
       const t = stack.pop();
-      total += triArea(t);
+      members.push(t);
       for (const n of adjacency[t]) {
         if (of[n] !== -1) continue;
-        const dot = normals[t * 3] * normals[n * 3] + normals[t * 3 + 1] * normals[n * 3 + 1]
-          + normals[t * 3 + 2] * normals[n * 3 + 2];
+        const dot = normals[n * 3] * rx + normals[n * 3 + 1] * ry + normals[n * 3 + 2] * rz;
         if (dot < cosFlat) continue;
         of[n] = id;
         stack.push(n);
       }
     }
-    area.push(total);
+    tris.push(members);
   }
-  return { of, area };
+  return { of, tris };
+}
+
+/**
+ * Whether the flat patches of triangles `t` and `n`, which share an edge, are
+ * two surfaces and not one.
+ *
+ * A patch's width here is how far it reaches from the line the two meet at: the
+ * farthest of its vertices from that line. A strip of a tessellated curve is as
+ * wide as the strip next to it, and a floor is not as wide as the fillet round
+ * it — which tells them apart where the turn cannot, because the turn between
+ * them is the same few degrees either way.
+ *
+ * Width alone is too much to ask, though. A surface that curves gently and
+ * unevenly — a swept jaw, a lofted face — is tessellated in strips four and five
+ * times as wide as one another, and splitting it at every one of them leaves a
+ * face nobody can pick. What makes the floor a floor is that it is wide *for the
+ * curve beside it*: that curve turns by θ across a strip of width w, so it has
+ * radius about w/θ, and a patch of width W would turn through W·θ/w if it were
+ * another piece of that curve. When that is more than a face is allowed to turn
+ * between neighbours (the break angle), the flat cannot be a strip of it. A floor
+ * beside a fillet of a few degrees a step is thirty times as wide and well past
+ * that; a jaw whose strips turn a degree and a half is not, at five times.
+ */
+function patchesUnlike(mesh, patch, normals, t, n, breakRad) {
+  const { positions, indices } = mesh;
+  // the same plane, to the tolerance a patch is: two halves of one flat that the
+  // patches' windows happened to cut apart, not two surfaces
+  const dot = normals[t * 3] * normals[n * 3] + normals[t * 3 + 1] * normals[n * 3 + 1]
+    + normals[t * 3 + 2] * normals[n * 3 + 2];
+  if (dot >= Math.cos((PATCH_ANGLE * Math.PI) / 180)) return false;
+  const turn = Math.acos(Math.max(-1, Math.min(1, dot)));
+  const own = [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]];
+  const other = new Set([indices[n * 3], indices[n * 3 + 1], indices[n * 3 + 2]]);
+  const shared = own.filter((v) => other.has(v));
+  if (shared.length < 2) return false;
+  const ax = positions[shared[0] * 3], ay = positions[shared[0] * 3 + 1], az = positions[shared[0] * 3 + 2];
+  let dx = positions[shared[1] * 3] - ax;
+  let dy = positions[shared[1] * 3 + 1] - ay;
+  let dz = positions[shared[1] * 3 + 2] - az;
+  const len = Math.hypot(dx, dy, dz);
+  if (!(len > 0)) return false;
+  dx /= len; dy /= len; dz /= len;
+
+  const reach = (members) => {
+    const stride = Math.max(1, Math.ceil(members.length / WIDTH_SAMPLE));
+    let far = 0;
+    for (let i = 0; i < members.length; i += stride) {
+      for (let k = 0; k < 3; k++) {
+        const v = indices[members[i] * 3 + k] * 3;
+        const wx = positions[v] - ax, wy = positions[v + 1] - ay, wz = positions[v + 2] - az;
+        const along = wx * dx + wy * dy + wz * dz;
+        const d = Math.hypot(wx - along * dx, wy - along * dy, wz - along * dz);
+        if (d > far) far = d;
+      }
+    }
+    return far;
+  };
+  const a = reach(patch.tris[patch.of[t]]);
+  const b = reach(patch.tris[patch.of[n]]);
+  const lo = Math.min(a, b);
+  if (!(lo > 0)) return true;
+  const ratio = Math.max(a, b) / lo;
+  return ratio > WIDTH_RATIO && ratio * turn > breakRad;
 }
 
 function triangleNormals(mesh) {

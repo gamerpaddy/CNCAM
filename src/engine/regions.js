@@ -192,8 +192,39 @@ function includeVanished(regions, include) {
  */
 function adjustedInclude(loops, grow, tolerance, keepPick) {
   if (Math.abs(grow) < 1e-9) return loops;
+  let byKey = adjusted.get(loops);
+  if (!byKey) { byKey = new Map(); adjusted.set(loops, byKey); }
+  const key = `${grow}|${tolerance}|${keepPick}`;
+  if (!byKey.has(key)) byKey.set(key, movedInclude(loops, grow, tolerance, keepPick));
+  return byKey.get(key);
+}
+
+/** `adjustedInclude`, remembered per list: a strategy asks at every level it cuts. */
+const adjusted = new WeakMap();
+
+/**
+ * The picks, each kept or each eroded away *on its own*.
+ *
+ * The rule above — "where the erosion empties the pick, the pick stands" — was
+ * applied to the list as a whole, so it held for one face and not for two. Pick
+ * a floor and a ten-millimetre shoulder with a ⌀12 cutter: the floor erodes to
+ * something, the shoulder to nothing, the list as a whole is not empty, and the
+ * shoulder is silently dropped. The pass machines the floor and says nothing of
+ * the other face that was asked for. A piece that erodes away stands as it was,
+ * exactly as it would have if it had been the only one.
+ */
+function movedInclude(loops, grow, tolerance, keepPick) {
   const moved = offsetLoops(loops, grow, tolerance);
-  return moved.length || !keepPick ? moved : loops;
+  if (!keepPick) return moved;
+  if (moved.length === 0) return loops;
+  if (grow > 0 || loops.length < 2) return moved;
+  const pieces = unionWithHoles(loops);
+  if (pieces.length < 2) return moved;
+  const stood = [];
+  for (const { outer, holes } of pieces) {
+    if (offsetLoops([outer, ...holes], grow, tolerance).length === 0) stood.push(outer, ...holes);
+  }
+  return stood.length ? [...moved, ...stood] : moved;
 }
 
 /**
@@ -580,18 +611,28 @@ function loopKey(loop) {
  * round it.
  *
  * `radius` is how far the operation takes material off from that centre — the
- * drill's own radius, the bore's finished radius — so the same tool adjustment
- * the path-clipping functions make applies unchanged: `avoid` grows by it,
- * `include` shrinks by it, `cleared` erodes by it.
+ * drill's own radius, the bore's finished radius — so `avoid` grows by it and
+ * `cleared` erodes by it, as for a path.
  *
- * An `include` list that shrinks away to nothing forbids everywhere rather than
- * permitting everywhere: the question is asked of the list the user picked, not
- * of what survived the offset, so a picked face smaller than the cutter refuses
- * the hole instead of quietly re-permitting the whole part.
+ * `include` does *not* shrink by it. A path is confined to a picked face by
+ * keeping the whole cutter inside it; a hole is somewhere the cutter already
+ * is, and the only question is whether the hole is what was picked. Eroding by
+ * the radius answered a different one — whether a face is wider than the tool —
+ * and it was wrong in the case that matters: picking a hole by its own wall,
+ * which is how nearly everybody does it, gave a band a few millimetres wide, so
+ * a ⌀20 hole eroded by its own ten-millimetre radius left nothing and "no bores"
+ * came back for the one that was picked, while a ⌀10 next to it worked. The list
+ * arrives already read as areas (see app/regions-ui.js, which fills a picked
+ * ring), so a hole is in it when its centre is.
+ *
+ * An `include` list that is not empty forbids everywhere it does not reach,
+ * however little of it survives: the question is asked of the list the user
+ * picked, so a pick that has no area at all refuses the hole instead of quietly
+ * re-permitting the whole part.
  */
 export function regionAllowsPoint(regions, x, y, { radius = 0, tolerance = 0.01, z } = {}) {
   if (!regionsActive(regions)) return true;
-  const { avoid, include, cleared } = toolAdjusted(regions, radius, tolerance, -radius, false, z);
+  const { avoid, include, cleared } = toolAdjusted(regions, radius, tolerance, 0, false, z);
   if (hasAny(regions.include) && !pointInLoops(include, x, y)) return false;
   if (avoid.length && pointInLoops(avoid, x, y)) return false;
   if (cleared.length && pointInLoops(cleared, x, y)) return false;

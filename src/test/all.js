@@ -84,4 +84,5 @@ import './vcarve.test.js';
 import './instances.test.js';
 import './placement.test.js';
 import './faces-rounded.test.js';
+import './selection.test.js';
 import './export-safety.test.js';

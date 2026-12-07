@@ -13,8 +13,8 @@ import {
 import { fixtureKeepouts, resolveFixtures } from '../engine/fixtures.js';
 import { clearedStack, deductedBefore } from '../engine/rest.js';
 import { depthLevelsFor } from '../engine/stock.js';
-import { regionReachFor } from '../engine/op-reach.js';
-import { offsetLoops } from '../geom/clipper.js';
+import { regionReachFor, POINT_OPS } from '../engine/op-reach.js';
+import { offsetLoops, unionWithHoles, unionLoops } from '../geom/clipper.js';
 
 export const PICK_MODES = ['include', 'avoid'];
 
@@ -100,6 +100,55 @@ function sameRef(a, b) {
 }
 
 /**
+ * What a face is, well enough to know it again: its triangle count and its area.
+ *
+ * A pick is stored as a face *number*, and the numbers are the order the face
+ * recovery happened to find the faces in. Change the recovery (it has been
+ * improved more than once), edit the part, or import its next revision, and
+ * number 17 is a different face — or none. The pick used to follow the number in
+ * silence, so "machine only this face" became "machine only some other face", or,
+ * with no face 17 left, no restriction at all. The signature is what says the
+ * number still means what it did.
+ */
+export function faceSignature(mesh, tris) {
+  const { positions, indices } = mesh;
+  let area = 0;
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    const a = indices[t * 3] * 3, b = indices[t * 3 + 1] * 3, c = indices[t * 3 + 2] * 3;
+    const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
+    const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
+    area += Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
+  }
+  return `${tris.length}:${area.toFixed(1)}`;
+}
+
+const staleCache = new WeakMap(); // ref -> { mesh, stale }
+
+/**
+ * Whether a pick points at something that is no longer there: a face or edge
+ * number the model has not got, or a face that is not the one that was picked.
+ * A model that has gone altogether is a different problem, reported on its own
+ * (op-status.js).
+ */
+export function pickIsStale(doc, ref) {
+  const mesh = doc.meshes.get(ref.modelId);
+  if (!mesh) return false;
+  const cached = staleCache.get(ref);
+  if (cached && cached.mesh === mesh) return cached.stale;
+  let stale = false;
+  if (ref.edgeId != null) {
+    stale = !edgesFor(ref.modelId, mesh).edges[ref.edgeId];
+  } else if (ref.faceId != null) {
+    const tris = facesFor(ref.modelId, mesh).faces[ref.faceId];
+    // a pick made before faces carried a signature has only the number to go by
+    stale = !tris || (ref.sig != null && ref.sig !== faceSignature(mesh, tris));
+  }
+  staleCache.set(ref, { mesh, stale });
+  return stale;
+}
+
+/**
  * Toggle whatever the click landed on in the op's region list.
  * A pick can only be in one list, so adding to one drops it from the other.
  *
@@ -122,7 +171,7 @@ export function togglePicked(doc, op, mode, hit, kind = 'face') {
     const { faceOfTriangle } = facesFor(hit.modelId, mesh);
     const faceId = faceOfTriangle[hit.triangleIndex];
     if (faceId === undefined || faceId < 0) return null;
-    ref = { modelId: hit.modelId, faceId };
+    ref = { modelId: hit.modelId, faceId, sig: faceSignature(mesh, facesFor(hit.modelId, mesh).faces[faceId]) };
   }
 
   const other = mode === 'include' ? 'avoid' : 'include';
@@ -293,6 +342,34 @@ function wallBandFor(mode, includeGrow, params) {
   return Math.max(includeGrow * -2 + allowance + WALL_TANGENCY, EDGE_BAND);
 }
 
+/**
+ * A region with no area, standing for a pick that has none.
+ *
+ * "Machine only here" with nothing resolved from "here" is no restriction at
+ * all as far as the engine can tell, because an empty include list is how a
+ * program with no picks looks — so a face that came to no footprint (every
+ * triangle of it edge-on or degenerate) machined the whole part, which is the
+ * one thing a pick may not do. A list with this in it is not empty, and nothing
+ * can be inside it, so the pass cuts nothing and says the picks have no
+ * footprint: see engine/regions.js regionRefusal.
+ */
+const NOTHING = [0, 0, 0, 0, 0, 0];
+
+/**
+ * What a picked region encloses, for an operation that works at points.
+ *
+ * A drill, a bore or a thread mill is not confined to a face by running over it;
+ * it is asked whether a hole's centre is in it, and a hole is picked by its wall,
+ * which is a ring, or by the face it is drilled in, which has the hole cut out of
+ * it. Neither has the hole's centre in its area. The area enclosed does: the disc
+ * inside a ring, the face with its holes filled. See engine/regions.js
+ * regionAllowsPoint.
+ */
+function enclosedBy(loops) {
+  const outers = unionWithHoles(loops).map((piece) => piece.outer);
+  return outers.length > 1 ? unionLoops(outers) : outers;
+}
+
 export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = null, mesh = null,
   stock = null) {
   // `edgePaths` is the picked edges as they are — polylines in space, in
@@ -307,6 +384,7 @@ export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = nu
   // sized against — see engine/op-reach.js.
   const { cutRadius, includeGrow } = regionReachFor(op, tool);
   const tolerance = op.params?.tolerance ?? 0.01;
+  const atPoints = POINT_OPS.has(op.type);
 
   const cleared = clearedByEarlier(doc, op, setup, mesh, tool, stock);
   if (cleared.length) { out.cleared.push(...cleared); any = true; }
@@ -359,7 +437,10 @@ export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = nu
           const { faces } = facesFor(modelId, mesh);
           const loops = faceFootprint(placed, faces, faceIds,
             { wallBand: wallBandFor(mode, includeGrow, op.params) });
-          if (loops.length) { out[mode].push(...loops); any = true; }
+          const kept = atPoints ? enclosedBy(loops) : loops;
+          if (kept.length) { out[mode].push(...kept); any = true; } else if (mode === 'include') {
+            out.include.push(NOTHING); any = true;
+          }
         }
         if (edgeIds.length) {
           // The edges are indexed against the model's own mesh, and the band is
@@ -368,7 +449,10 @@ export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = nu
           // before the setup moved it.
           const { edges } = edgesFor(modelId, mesh);
           const loops = edgeFootprint(placed, edges, edgeIds, EDGE_BAND);
-          if (loops.length) { out[mode].push(...loops); any = true; }
+          const kept = atPoints ? enclosedBy(loops) : loops;
+          if (kept.length) { out[mode].push(...kept); any = true; } else if (mode === 'include') {
+            out.include.push(NOTHING); any = true;
+          }
           // Only the ones picked to *machine*. An edge picked to avoid is a
           // keep-out, and a keep-out is exactly the flat band above.
           if (mode === 'include') {

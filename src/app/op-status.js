@@ -17,6 +17,7 @@ import { isLatheTool } from '../engine/insert.js';
 import { noSideToCutWith } from '../engine/tool-match.js';
 import { chuckLimit, fixtureTop, resolveFixtures } from '../engine/fixtures.js';
 import { setupModelIds } from './actions/setup-space.js';
+import { pickIsStale } from './regions-ui.js';
 import { effectiveCutting } from '../engine/cutting.js';
 import { isFiveAxisOp } from '../engine/five/ops.js';
 import { fiveAxisEnabled } from './settings.js';
@@ -741,7 +742,7 @@ export function opBlockedReason(doc, op) {
     return 'the drawing it follows is no longer in the project — choose another, '
       + 'or the part\'s own outline';
   }
-  const { gone, elsewhere } = pickProblems(doc, op);
+  const { gone, elsewhere, missing } = pickProblems(doc, op);
   const picks = (n) => (n === 1 ? 'a face or edge it was picked on is'
     : `${n} faces or edges it was picked on are`);
   if (gone) {
@@ -750,6 +751,10 @@ export function opBlockedReason(doc, op) {
   if (elsewhere) {
     return `${picks(elsewhere)} on a model this setup does not machine — tick it under `
       + 'Part in the setup, re-pick, or clear the picks';
+  }
+  if (missing) {
+    return `${picks(missing)} no longer the face or edge it was — the model has changed since, `
+      + 'or the faces were found differently; re-pick, or clear the picks';
   }
   return null;
 }
@@ -772,8 +777,8 @@ export function opBlockedReason(doc, op) {
  * — the other plate, cut inside the first one's face — and said nothing.
  */
 export function stalePicks(doc, op) {
-  const { gone, elsewhere } = pickProblems(doc, op);
-  return gone + elsewhere;
+  const { gone, elsewhere, missing } = pickProblems(doc, op);
+  return gone + elsewhere + missing;
 }
 
 function pickProblems(doc, op) {
@@ -781,13 +786,15 @@ function pickProblems(doc, op) {
   const machined = setup ? new Set(setupModelIds(setup, doc.project)) : null;
   let gone = 0;
   let elsewhere = 0;
+  let missing = 0;
   for (const mode of ['include', 'avoid']) {
     for (const ref of op.regions?.[mode] ?? []) {
       if (!doc.meshes.has(ref.modelId)) gone++;
       else if (machined && !machined.has(ref.modelId)) elsewhere++;
+      else if (pickIsStale(doc, ref)) missing++;
     }
   }
-  return { gone, elsewhere };
+  return { gone, elsewhere, missing };
 }
 
 export function formatTime(seconds) {

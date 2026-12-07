@@ -22,6 +22,18 @@
 import { chamferRegionReach } from './strategies/chamfer.js';
 
 /**
+ * The operations that work at a point: they have a list of hole centres, not a
+ * path, and what a picked region means to them is whether a hole is in it.
+ *
+ * A hole is picked by its wall, its floor, its rim or the face it is drilled in,
+ * and none of those is a place the tool *runs over*: the wall is a circle with
+ * nothing inside it, and the floor of a hole is the hole. So a region is read as
+ * the area it encloses — a ring is the disc inside it — and a hole is in it when
+ * its centre is. See engine/regions.js regionAllowsPoint.
+ */
+export const POINT_OPS = new Set(['spot', 'drill', 'tap', 'threadMill', 'bore']);
+
+/**
  * @param op the operation — its `type` and `params`
  * @param tool the tool assigned to it
  * @returns { cutRadius, includeGrow }
@@ -33,6 +45,10 @@ import { chamferRegionReach } from './strategies/chamfer.js';
  */
 export function regionReachFor(op, tool) {
   const radius = Math.max(0, (tool?.diameter ?? 0) / 2);
+  // A hole's centre is either in the region or it is not; the region is not
+  // eroded by anything (see POINT_OPS), so a picked wall is no wider than the
+  // hair that marks it.
+  if (POINT_OPS.has(op?.type)) return { cutRadius: radius, includeGrow: 0 };
   if (op?.type === 'chamfer') {
     const { cutRadius, includeGrow } = chamferRegionReach(tool, op.params ?? {});
     return { cutRadius, includeGrow };

@@ -51,8 +51,10 @@ test('the footprint of a wall of many slivers is the band round its line, howeve
   const mesh = roundedPlate(100, 60, 12, 6, 400);
   const { faces } = buildFaces(mesh);
   const bySize = faces.map((f, i) => [f.length, i]).sort((a, b) => b[0] - a[0]);
-  // at 400 segments a corner turns under half a degree a step: the sides and the corners are one smooth wall
-  const walls = [bySize[0][1]];
+  // the top and the bottom are the two biggest; everything else is wall: four flat sides and, at
+  // 400 segments a corner and well under half a degree a step, four corners of 800 slivers each
+  const walls = bySize.slice(2).map(([, id]) => id);
+  assert.eq(walls.length, 8, 'four sides and four corners');
   const loops = faceFootprint(mesh, faces, walls, { wallBand: 1 });
   // the band is a ring: its outer loop and its hole wind opposite ways, so the signed areas subtract
   const area = Math.abs(loops.reduce((sum, l) => sum + loopArea(l), 0));
