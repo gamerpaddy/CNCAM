@@ -285,7 +285,8 @@ export const STRATEGY_DEFAULTS = {
     depth: 'bar-far',
   },
   waterline: {
-    stepdown: 0.25,         // absolute: this is the cusp on a vertical wall
+    stepdown: 1,            // the most between two laps; the cusp decides the rest
+    cuspHeight: 0.01,       // what the steps down a slope may leave standing
     tolerance: 0.01,
     stockToLeave: 0,
     direction: 'climb',

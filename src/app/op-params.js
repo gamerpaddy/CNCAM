@@ -368,8 +368,9 @@ export const OP_PARAM_GROUPS = [
           bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
             + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
             + 'turns come down further for the same chip',
-          waterline: 'The Z spacing between contours — the cusp control on steep walls. '
-            + 'Shallow areas are what a parallel pass is for.',
+          waterline: 'The most Z between two contours. With a cusp height set, a wall is '
+            + 'stepped down by this and a slope as finely as its cusp asks; without one every '
+            + 'level is this far apart. Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '
             + 'to Bottom Z, shared out in equal passes no deeper than this.',
           turnFace: 'How much each facing pass takes off the end of the bar.',
@@ -747,6 +748,13 @@ export const OP_PARAM_GROUPS = [
         ops: ['scallop'],
         hint: 'The height of the ridge left between two passes. The spacing follows from it and '
           + 'the cutter, and is measured along the surface, so it is the same on a wall as on a floor.',
+      },
+      {
+        key: 'cuspHeight', label: 'Cusp height (mm)', min: 0, max: 2, step: 0.005,
+        ops: ['waterline'],
+        hint: 'The height of the ridge the steps may leave on a slope. Levels are put in where a '
+          + 'slope needs them and cut only there, so the walls beside it are not cut again. '
+          + '0 spaces every level by the stepdown.',
       },
       {
         key: 'pencilRefDiameter', label: 'Cutter that left it (⌀ mm)', min: 0, max: 200, step: 0.5,
