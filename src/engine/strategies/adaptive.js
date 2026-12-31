@@ -294,6 +294,9 @@ export function generateAdaptive({
       z, floor, below, slab, slice,
     } = steps[index];
     if (floor) zEntry = zFloor;
+    // Slices go down, and nothing is known of the floor of one from the floor of
+    // the one over it: where the tool has stood is a cut above solid stock.
+    if (slice && handoff) { handoff.lift(); handoff = null; }
     // a slice begins where the one over it ended
     if (slice) zEntry = slab.top === params.topZ && slice.top === slab.top ? base : slice.top;
     const { shadow } = ground.get(z);
@@ -662,8 +665,8 @@ class LevelCutter {
     // That is about the load, so where the level is shallow enough for a buried
     // cutter to be lighter work than the bite the pass was set to, it is no wall.
     const lightEnough = (WALL_LOAD * this.load) / Math.max(1e-3, this.zEntry - this.z);
-    this.wallWidth = Math.max(this.wallWidth, Math.min(2 * this.map.radius, lightEnough));
-    this.buriedWidth = Math.max(1.5 * this.map.radius, Math.min(2 * this.map.radius, lightEnough));
+    this.wallWidth = Math.max(this.wallWidth, lightEnough);
+    this.buriedWidth = Math.max(1.5 * this.map.radius, lightEnough);
     // What a ring whose neighbour is still standing reads: it would take two
     // bites at once — see chooseSpan.
     this.twoBites = 1.5 * this.bite + 0.5 * this.map.grid.cellSize;
@@ -721,7 +724,7 @@ class LevelCutter {
    * would tell the map a span was clear while the pass that follows still has to
    * cut it.
    */
-  emit = (x, y, z, feed = FEED.CUT) => {
+  emit = (x, y, z, feed = FEED.CUT, slow = 1) => {
     const atDepth = z <= this.z + 1e-9;
     // Only ordinary cutting is held to the bite limit; plunges and leads are the
     // entry, which the ramp angle governs.
@@ -747,7 +750,7 @@ class LevelCutter {
       // to keep: 0.4xD on a level half a millimetre deep is not a heavy cut
       this.report.peak = Math.max(this.report.peak, widest / this.bite);
     }
-    this.feedFor(feed, widest);
+    this.feedFor(feed, widest, slow);
     this.cl.cut(x, y, z, feed);
     if (atDepth) {
       this.map.sweep(this.px, this.py, x, y);
@@ -770,9 +773,14 @@ class LevelCutter {
    * inside of a corner, the end of a pocket — is not in a narrow one, and is not
    * hurried. See chipThinning.
    */
-  feedFor(feedClass, width) {
-    if (!(this.thinning > 1)) return;
-    const cut = feedClass === FEED.CUT && width <= this.twoBites + this.map.grid.cellSize ? Math.round(this.feeds.feedCut * this.thinning) : this.feeds.feedCut;
+  feedFor(feedClass, width, slow) {
+    if (!(this.thinning > 1) && slow === 1 && this.report.feed === undefined) return;
+    // The share is of the feed this level is cut at, so that what comes off per
+    // minute is what comes off anywhere else on it; and a cut that wide has no
+    // thin chip to be hurried for, so it never runs over the feed of the table.
+    const raised = feedClass === FEED.CUT ? this.thinning : 1;
+    const thin = feedClass === FEED.CUT && slow === 1 && width <= this.twoBites + this.map.grid.cellSize;
+    const cut = Math.round(this.feeds.feedCut * (thin ? raised : Math.min(1, raised * slow)));
     if (cut === this.report.feed) return;
     this.report.feed = cut;
     this.cl.event('feeds', { cut, plunge: this.feeds.feedPlunge });
@@ -1535,6 +1543,122 @@ class LevelCutter {
     return best.map(([, px, py]) => [px, py]);
   }
 
+  /**
+   * From where the tool stands on the floor onto a span and along it, at no more
+   * than the load the pass was set to.
+   *
+   * The peel spaces its rings to one bite, and holds it along most of them. Not
+   * everywhere: the step onto a ring is a slot as long as the bite, a ring that
+   * ends at a wall drives into the wedge behind it, and one that turns tightly
+   * takes more than its spacing. Each is a millimetre or three, and in a slab two
+   * diameters deep that is enough to break the tool: full width and 12mm deep,
+   * from a ⌀6 set to 0.9 by 12.
+   *
+   * There is no going round such a place, but there is a way down it. Behind it
+   * the floor is open, so the tool rises there, takes the stretch in a few level
+   * passes, and is down on the floor again at the end of the last. What is over
+   * the load by less than that is fed slower by as much as it is over.
+   */
+  follow(span, feed) {
+    const onto = pathLength([[this.px, this.py], span[0]]) > 1e-9;
+    const path = onto ? [[this.px, this.py], ...span] : span;
+    const feedAt = (move) => (onto && move === 0 ? FEED.LEAD : feed);
+    const heavy = this.loadAlong(path, onto);
+    if (!heavy) {
+      for (let i = 1; i < path.length; i++) this.emit(path[i][0], path[i][1], this.z, feedAt(i - 1));
+      return;
+    }
+    const { pts, move, over, stretches } = heavy;
+    const depth = this.zEntry - this.z;
+    // pieces a to b, those of one move and one feed written as one
+    const run = (a, b, z, laps) => {
+      for (let i = a; i < b; i++) {
+        const slow = slowdown(over[i] / laps);
+        while (i + 1 < b && move[i + 1] === move[i] && slowdown(over[i + 1] / laps) === slow) i++;
+        this.emit(pts[i + 1][0], pts[i + 1][1], z, feedAt(move[i]), slow);
+      }
+    };
+    let at = 0;
+    for (const { a, b, laps } of stretches) {
+      run(at, a, this.z, 1);
+      for (let lap = laps - 1; lap >= 0; lap--) {
+        const z = this.z + (lap * depth) / laps;
+        // over ground it has just come from, empty to the floor
+        this.rapidTo(pts[a][0], pts[a][1], z);
+        run(a, b, z, laps);
+        if (lap > 0) for (let i = b - 1; i >= a; i--) this.emit(pts[i][0], pts[i][1], z, FEED.LEAD);
+      }
+      at = b;
+    }
+    run(at, pts.length - 1, this.z, 1);
+  }
+
+  /**
+   * How many times the load of the pass each piece of a path takes, and which
+   * stretches of it are too much to take in one go.
+   *
+   * @returns { pts, move, over, stretches } — the path in short pieces, the move
+   *   of the path each is part of, its share of the load, and { a, b, laps } from
+   *   one point to another; or null where nothing on the path is over
+   */
+  loadAlong(path, onto) {
+    const depth = this.zEntry - this.z;
+    const wide = 2 * this.map.radius;
+    // Not where the whole cutter buried is no deeper than half its width: that is
+    // how a Z-level pass cuts all day.
+    if (!(depth > this.map.radius) || !(depth * wide > LOAD_SLACK * this.load)) return null;
+    const pts = [path[0]];
+    const move = [];
+    for (let i = 1; i < path.length; i++) {
+      const [ax, ay] = path[i - 1];
+      const [bx, by] = path[i];
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / LOAD_PIECE));
+      for (let s = 1; s <= n; s++) {
+        pts.push(s === n ? path[i] : [ax + ((bx - ax) * s) / n, ay + ((by - ay) * s) / n]);
+        move.push(i - 1);
+      }
+    }
+    const area = this.map.trial(pts, this.stockHere);
+    const n = area.length;
+    // distance and area up to each point, for reading over a window: a piece is a
+    // handful of cells, and one of them either way is a fifth of a narrow bite
+    const far = new Float64Array(n + 1);
+    const cut = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) {
+      far[i + 1] = far[i] + Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+      cut[i + 1] = cut[i] + area[i];
+    }
+    const over = new Float64Array(n);
+    let any = false;
+    for (let i = 0, lo = 0, hi = 0; i < n; i++) {
+      const mid = (far[i] + far[i + 1]) / 2;
+      while (hi < n && far[hi] < mid + LOAD_WINDOW / 2) hi++;
+      while (lo < i && far[lo + 1] <= mid - LOAD_WINDOW / 2) lo++;
+      const width = Math.min(wide, (cut[hi] - cut[lo]) / Math.max(1e-6, far[hi] - far[lo]));
+      over[i] = (width * depth) / this.load;
+      if (over[i] > LOAD_SLACK) any = true; else over[i] = 1;
+    }
+    if (!any) return null;
+    // A slot deeper than half the cutter is wide, wherever it is; and in ordinary
+    // cutting anything well over the load.
+    const slot = (SLOT * wide * depth) / this.load;
+    const tooMuch = (i) => over[i] > (onto && move[i] === 0 ? slot : Math.min(slot, LAYERED));
+    const stretches = [];
+    for (let i = 0; i < n; i++) {
+      if (!tooMuch(i)) continue;
+      let end = i;
+      let peak = over[i];
+      for (let k = i + 1; k < n && far[k] - far[end + 1] < LOAD_WINDOW; k++) {
+        if (tooMuch(k)) { end = k; peak = Math.max(peak, over[k]); }
+      }
+      const laps = Math.max(2, Math.ceil(peak / LAYERED),
+        peak > slot ? Math.ceil(depth / this.map.radius - 1e-9) : 0);
+      stretches.push({ a: i, b: end + 1, laps });
+      i = end;
+    }
+    return { pts, move, over, stretches };
+  }
+
   cutSpan(span, entry = false) {
     const [sx, sy] = span[0];
     const feed = entry ? FEED.LEAD : FEED.CUT;
@@ -1547,8 +1671,7 @@ class LevelCutter {
       this.rapidTo(this.px, this.py, up);
       for (const [x, y] of way) this.rapidTo(x, y, up);
       this.emit(this.px, this.py, this.z, FEED.PLUNGE);
-      this.emit(sx, sy, this.z, FEED.LEAD);
-      for (let i = 1; i < span.length; i++) this.emit(span[i][0], span[i][1], this.z, feed);
+      this.follow(span, feed);
       this.cursor = span[span.length - 1];
       return;
     }
@@ -1556,8 +1679,7 @@ class LevelCutter {
       this.report.links++;
       // up from the level under this one, through what it has just emptied
       if (this.pz < this.z - 1e-9) this.rapidTo(this.px, this.py, this.z);
-      this.emit(sx, sy, this.z, FEED.LEAD);
-      for (let i = 1; i < span.length; i++) this.emit(span[i][0], span[i][1], this.z, feed);
+      this.follow(span, feed);
       this.cursor = span[span.length - 1];
       return;
     }
@@ -1620,8 +1742,7 @@ class LevelCutter {
       if (open.certain && (drop == null || drop > hair + 1e-9)) this.rapidTo(dx, dy, hair);
       this.px = dx; this.py = dy;
       this.emit(dx, dy, this.z, FEED.PLUNGE);
-      this.emit(sx, sy, this.z, FEED.LEAD);
-      for (let i = 1; i < span.length; i++) this.emit(span[i][0], span[i][1], this.z, feed);
+      this.follow(span, feed);
       this.cursor = span[span.length - 1];
       return;
     }
@@ -1934,6 +2055,27 @@ const LOW_HOP = 0.5;
 
 /** How far off the side of the billet the cutter comes down beside it, in mm. */
 const BESIDE = 0.2;
+
+/** How far over the load a cut may read before anything is done about it: what the raster is good to. */
+const LOAD_SLACK = 1.2;
+
+/** How many times the load is taken in layers rather than slowed down for. */
+const LAYERED = 1.6;
+
+/** How much of the cutter's width makes a slot. */
+const SLOT = 0.75;
+
+/** The slowest a heavy cut is fed, as a share of the tool's own feed. */
+const SLOWEST = 0.3;
+
+/** The share of the feed left to a cut `over` times the load, in tenths. */
+function slowdown(over) {
+  return over > LOAD_SLACK ? Math.max(SLOWEST, Math.floor(10 / over + 0.25) / 10) : 1;
+}
+
+/** The pieces a path's load is worked out in, and the length it is read over, in mm. */
+const LOAD_PIECE = 0.4;
+const LOAD_WINDOW = 1.2;
 
 /** What one corner of a way round costs, in seconds: slowing for it and getting back to speed. */
 const CORNER_SECONDS = 0.1;

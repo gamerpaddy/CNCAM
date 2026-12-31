@@ -443,6 +443,58 @@ export class ClearingMap {
     return cells * this.cellArea;
   }
 
+  /**
+   * What a cut along `pts` would take, a piece at a time, without taking it.
+   *
+   * Worked out by cutting it and putting it back. A reading of the front of the
+   * cutter (`widthAt`) says how wide the stock ahead is and not how much of it
+   * goes: round the inside of a bend the rim travels further than the centre,
+   * and a ring that meets a wall at a slant runs into the wedge between them.
+   *
+   * @param real cells to count, where the map holds more stock than there is —
+   *   its own is drawn a cell large, which along the edge of the billet is a
+   *   third of a bite of air
+   * @returns mm² for each move from one point to the next; what the cutter
+   *   stands in at the first point is not counted
+   */
+  trial(pts, real = null) {
+    const { min, cellSize, width, height } = this.grid;
+    const r2 = this.radius * this.radius;
+    const taken = [];
+    const out = new Float64Array(Math.max(0, pts.length - 1));
+    for (let p = 0; p < pts.length; p++) {
+      const [x0, y0] = pts[Math.max(0, p - 1)];
+      const [x1, y1] = pts[p];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const lenSq = dx * dx + dy * dy;
+      const i0 = Math.max(0, Math.ceil((Math.min(x0, x1) - this.radius - min[0]) / cellSize));
+      const i1 = Math.min(width - 1, Math.floor((Math.max(x0, x1) + this.radius - min[0]) / cellSize));
+      const j0 = Math.max(0, Math.ceil((Math.min(y0, y1) - this.radius - min[1]) / cellSize));
+      const j1 = Math.min(height - 1, Math.floor((Math.max(y0, y1) + this.radius - min[1]) / cellSize));
+      let cells = 0;
+      for (let j = j0; j <= j1; j++) {
+        const py = min[1] + j * cellSize;
+        for (let i = i0; i <= i1; i++) {
+          const k = j * width + i;
+          if (this.uncut[k] === 0) continue;
+          const px = min[0] + i * cellSize;
+          let t = lenSq > 0 ? ((px - x0) * dx + (py - y0) * dy) / lenSq : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const ex = px - (x0 + dx * t);
+          const ey = py - (y0 + dy * t);
+          if (ex * ex + ey * ey > r2) continue;
+          this.uncut[k] = 0;
+          taken.push(k);
+          if (!real || real[k]) cells++;
+        }
+      }
+      if (p > 0) out[p - 1] = cells * this.cellArea;
+    }
+    for (const k of taken) this.uncut[k] = 1;
+    return out;
+  }
+
   /** @returns how many cells this segment took out. */
   sweepSegment(x0, y0, x1, y1) {
     const { min, cellSize, width, height } = this.grid;

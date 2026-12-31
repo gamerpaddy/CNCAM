@@ -388,6 +388,13 @@ quicker than climbing out. Such a rapid is only made over cells that were swept
 *whole* (`ClearingMap.clearAt`): a cusp thinner than a cell is not in the raster
 of cell centres, and a rapid went through one 11mm tall.
 
+What a pass would take is worked out before it is cut, by cutting it in the raster
+and putting it back (`ClearingMap.trial`). The step onto a ring, the wedge a ring
+ends in at a wall and a tight bend are over the load for a millimetre or three,
+and in a deep slab that was full width at 12mm deep. Such a stretch is taken in a
+few level passes from the open floor behind it, and what is over by less is fed
+slower by as much (`LevelCutter.follow`).
+
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
 picked off faces of the *model*, which cannot express the commonest keep-out

@@ -14,7 +14,9 @@ import { defaultParamsFor } from '../engine/op-defaults.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { chipThinningFactor } from '../doc/materials.js';
-import { makeBox, makePocketBlock, makeStepped } from './fixtures.js';
+import {
+  makeBox, makeIslandPocket, makePocketBlock, makeStepped,
+} from './fixtures.js';
 
 const TOOL = {
   number: 1, type: 'flat', diameter: 6, fluteLength: 24, flutes: 3, spindleRpm: 9000, feedCut: 800, feedPlunge: 300,
@@ -158,7 +160,7 @@ test('a thin chip is fed for, where the bite is narrow and nowhere else', () => 
     type: 'adaptive', name: 'a', tool: TOOL, mesh: makeBox(20, 20, 10), stock, params: { ...params, ...extra },
   });
   const feeds = (cl) => cl.events.filter((e) => e.type === 'feeds').map((e) => e.cut);
-  assert.eq(new Set(feeds(run({}))).size, 1, 'a program that does not ask runs at one feed');
+  assert.eq(Math.max(...feeds(run({}))), 800, 'a program that does not ask never runs over the feed of the table');
   const fed = run({ chipThinning: true });
   const fast = Math.round(800 * chipThinningFactor(0.15));
   assert.eq(Math.max(...feeds(fed)), fast, 'the feed that keeps the chip as thick as the table says');
@@ -169,11 +171,40 @@ test('a thin chip is fed for, where the bite is narrow and nowhere else', () => 
   const events = fed.events.filter((e) => e.type === 'feeds');
   eachMove(fed, (op, x, y, z, i, j, k, feed, n) => {
     while (at < events.length && events[at].index <= n) cut = events[at++].cut;
-    if (op === OP.LINE && feed !== FEED.CUT) assert.eq(cut, 800, `move ${n} is an entry or a link, at the feed of the table`);
+    if (op === OP.LINE && feed !== FEED.CUT) assert.ok(cut <= 800, `move ${n} is an entry or a link, and runs at ${cut}`);
   });
-  assert.eq(new Set(feeds(run({ chipThinning: true, feedCut: 600 }))).size, 1, 'a feed stated for the operation is left alone');
+  assert.eq(Math.max(...feeds(run({ chipThinning: true, feedCut: 600 }))), 600, 'a feed stated for the operation is not raised');
   const same = (a, b) => a.count === b.count && a.moves.every((v, i) => v === b.moves[i]);
   assert.ok(same(run({}), fed), 'and nothing but the feed changes');
+});
+
+test('a deep slab holds no slot: what a ring runs into is taken in layers, and slowed for', () => {
+  // The ground round a boss, in a pocket: rings that end at walls, 11mm deep. Read off the
+  // finished program: the longest run of ordinary cutting wider than 0.8 of the
+  // cutter and deeper than half of it, and the load — area times feed — against
+  // what the operation set.
+  const { mesh } = makeIslandPocket({ height: 15, depth: 11 });
+  const stock = { kind: 'box', min: [-8, -8, 0], max: [78, 68, 15] };
+  const cl = generateToolpath({
+    type: 'adaptive', name: 'a', tool: TOOL, mesh, stock,
+    params: defaultParamsFor('adaptive', { stock, tool: TOOL, modelBounds: { min: [0, 0, 0], max: [70, 60, 15] } }),
+  });
+  const { moveLoad } = simulateRemoval({
+    stock, ops: [{ cl, tool: TOOL }], maxCells: 400_000, record: 8, moveLoad: true,
+  });
+  const events = cl.events.filter((e) => e.type === 'feeds');
+  assert.ok(events.some((e) => e.cut < 800), 'something is slowed for');
+  const { width, depth, kind } = moveLoad[0];
+  let run = 0;
+  let worst = 0;
+  for (let n = 1; n < cl.count; n++) {
+    const d = cl.moves;
+    const length = Math.hypot(d[n * 8 + 1] - d[n * 8 - 7], d[n * 8 + 2] - d[n * 8 - 6]);
+    const deep = kind[n] === 0 && d[n * 8 + 7] === FEED.CUT && width[n] > 4.8 && depth[n] > 3;
+    run = deep ? run + length : 0;
+    worst = Math.max(worst, run);
+  }
+  assert.ok(worst <= 0.5, `${worst.toFixed(2)}mm of slot`);
 });
 
 test('a gap hardly wider than the cutter is taken in thin slices', () => {
