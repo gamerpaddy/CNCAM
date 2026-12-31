@@ -235,6 +235,67 @@ test('an enclosed pocket is still ramped into and never plunged', () => {
   assert.ok((steepest * 180) / Math.PI < 10, `at ${((steepest * 180) / Math.PI).toFixed(1)}°`);
 });
 
+/** How much of a program is cut at each height, in mm. */
+function lengthByLevel(cl) {
+  const by = new Map();
+  let prev = null;
+  for (const m of moves(cl)) {
+    if (prev && m.feed === FEED.CUT && Math.abs(m.z - prev.z) < 1e-6) {
+      const key = m.z.toFixed(1);
+      by.set(key, (by.get(key) ?? 0) + Math.hypot(m.x - prev.x, m.y - prev.y));
+    }
+    prev = m;
+  }
+  return by;
+}
+
+test('with the load evened out a thin rim goes in deep passes and a skim in wide ones', () => {
+  const mesh = makeBox(60, 40, 15);
+  const stock = { kind: 'box', min: [-1, -1, 0], max: [61, 41, 16] };
+  const program = (evenLoad, more = {}) => generateToolpath({
+    type: 'clear2d', name: 'c', tool: FLAT, mesh, stock: more.stock ?? stock, regions: more.regions,
+    params: { ...PARAMS, topZ: 16, bottomZ: 0, clearanceHeight: 30, evenLoad },
+  });
+  const plain = lengthByLevel(program(undefined));
+  const even = lengthByLevel(program(true));
+  assert.eq(plain.size, 7, 'the skim, and a level every stepdown down the rim');
+  assert.eq(even.size, 3, `the skim and two passes round the rim (${[...even.keys()]})`);
+  assert.ok(even.get('15.3') < 0.8 * plain.get('15.3'),
+    `the skim is ringed wider (${even.get('15.3').toFixed(0)}mm for ${plain.get('15.3').toFixed(0)}mm)`);
+
+  // the same surface, and no more of it cut at once than the operation is set to
+  const a = simulate(program(undefined), stock);
+  const b = simulate(program(true), stock);
+  let worst = 0;
+  a.final.forEach((z, i) => { worst = Math.max(worst, Math.abs(z - b.final[i])); });
+  assert.ok(worst < 1e-3, `nothing is left that was not (${worst.toFixed(4)}mm)`);
+  assert.eq(b.findings.length, 0);
+  assert.ok(cutsOf(b, 3, 30).deepest <= 12 + 0.02, 'two diameters is as deep as a rim is taken');
+
+  // a rim too wide for it is cut in levels as before
+  const wide = { ...stock, min: [-4, -4, 0], max: [64, 44, 16] };
+  const levels = [...lengthByLevel(program(true, { stock: wide })).keys()].length;
+  assert.ok(levels >= 6, `4mm of rim is not a thin one (${levels} levels)`);
+});
+
+test('a rim with an inside corner in it keeps to the stepdown', () => {
+  // One side of the part jogs in by 0.8mm half way along: a rim 0.7mm wide and
+  // then 1.5, thin enough for two levels at once, but for the corner at the jog,
+  // where the cutter runs into the wider part of it square on.
+  const jogged = (jog) => {
+    const back = makeBox(60 - jog, 20.5, 15);
+    const p = back.positions.slice();
+    for (let i = 0; i < p.length; i += 3) p[i + 1] += 19.5;
+    const mesh = mergeMeshes([makeBox(60, 20, 15), meshFromSoup(soupOf({ ...back, positions: p }))]);
+    return lengthByLevel(generateToolpath({
+      type: 'clear2d', name: 'c', tool: FLAT, mesh, stock: { kind: 'box', min: [-1, -1, 0], max: [61, 41, 16] },
+      params: { ...PARAMS, topZ: 16, bottomZ: 0, clearanceHeight: 30, evenLoad: true },
+    })).size;
+  };
+  assert.eq(jogged(0), 3, 'without the jog, the skim and two passes');
+  assert.eq(jogged(0.8), 7, 'with it, a level every stepdown');
+});
+
 // --- the bore ---------------------------------------------------------------
 
 test('a bore comes down faster once it has a hole to work beside', () => {
