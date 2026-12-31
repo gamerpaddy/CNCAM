@@ -22,7 +22,7 @@
 // instead of overlapping by whatever was left over.
 
 import {
-  offsetNormalized, cleanLoops, loopArea, unionWithHoles,
+  offsetNormalized, cleanLoops, diffLoops, loopArea, unionWithHoles,
 } from '../geom/clipper.js';
 import { pointInLoops, distanceToLoops } from '../geom/inside.js';
 import { rampSlopeFor } from './linking.js';
@@ -124,6 +124,38 @@ export function concentricRings(loops, step, tolerance, radius = 0) {
   }
   return rings;
 }
+
+/**
+ * What rings further apart than the cutter's radius leave between them.
+ *
+ * Two rings a spacing apart meet as long as the spacing is under the diameter,
+ * and still the region has places neither reaches: where it is too narrow for a
+ * further ring, the last one goes round the middle of it with more than a radius
+ * to spare on either side, and a spine of stock stands down that middle — where
+ * the part comes close to the edge of the billet, in the corner the two make.
+ * Found rather than reasoned about: what each ring's cutter does not reach
+ * inside it, less what the ring after it does. The outline of that is itself a
+ * line a cutter centre may walk, and a cutter walking it clears it.
+ *
+ * @param rings from concentricRings, `spacing` apart
+ * @returns [k] => loops to be cut between ring k and ring k + 1, mostly none
+ */
+export function spinesOf(rings, radius, tolerance) {
+  return rings.map((ring, k) => {
+    let core = offsetNormalized(ring, -(radius - 2 * tolerance), tolerance);
+    if (core.length === 0) return [];
+    const next = rings[k + 1];
+    if (next?.length) core = diffLoops(core, offsetNormalized(next, radius - tolerance, tolerance));
+    // the hair along a shared edge is not a spine
+    const thick = core.length ? offsetNormalized(core, -MIN_SPINE / 2, tolerance) : [];
+    return thick.length
+      ? cleanLoops(offsetNormalized(thick, MIN_SPINE / 2, tolerance), tolerance).filter((loop) => loopArea(loop) > 0)
+      : [];
+  });
+}
+
+/** The narrowest spine worth a pass, in mm. */
+const MIN_SPINE = 0.04;
 
 /**
  * The ring on the medial axis, as the one pass it is.

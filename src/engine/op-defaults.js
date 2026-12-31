@@ -69,6 +69,7 @@ export const STRATEGY_DEFAULTS = {
     stepover: 0.5,
     stockToLeave: 0.3,      // roughing leaves something for the finish pass
     rampAngle: 3,
+    evenLoad: true,         // thin cuts taken deeper or wider, for the same chip
     depth: 'stock',
   },
   adaptive: {
