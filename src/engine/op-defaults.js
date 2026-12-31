@@ -74,9 +74,14 @@ export const STRATEGY_DEFAULTS = {
     // the trade the strategy exists to make: a narrow radial bite, taken deep
     stepdownD: 2,
     engagement: 0.15,
-    // …and then back up the slopes a quarter of a diameter at a time, so a deep
-    // pass does not leave a staircase for the finishing cutter — see
-    // strategies/adaptive.js stepUpPasses
+    // …widened, up to this, where a level is too shallow to need it narrow — see
+    // strategies/adaptive-plan.js biteAt
+    widestBite: 0.45,
+    // …and fed faster where the bite is narrow enough to thin the chip
+    chipThinning: true,
+    // back up the slopes a quarter of a diameter at a time, so a deep level does
+    // not leave a staircase for the finishing cutter — see strategies/adaptive.js
+    // stepUpLevels
     stepUp: 0.25,
     stockToLeave: 0.3,
     rampAngle: 2,

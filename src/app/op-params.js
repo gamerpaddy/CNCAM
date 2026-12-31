@@ -416,6 +416,18 @@ export const OP_PARAM_GROUPS = [
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
       },
       {
+        key: 'widestBite', label: 'Widest bite, shallow cuts (×D)', step: 0.05, min: 0, max: 0.6, ops: ['adaptive'],
+        hint: 'Where a level is shallower than the stepdown the bite is widened to keep the same '
+          + 'load on the cutter — depth times width — up to this. 0 holds the radial bite at every depth.',
+      },
+      {
+        key: 'chipThinning', label: 'Feed up for thin chips', type: 'checkbox', ops: ['adaptive'],
+        hint: 'A bite under half the cutter\'s width makes a chip thinner than the feed per tooth. '
+          + 'This raises the feed until it is as thick as the table means it to be: 1.4 times at a '
+          + '0.15×D bite, 1.5 at most. Entries keep the table feed. An operation with a feed of '
+          + 'its own is left at it.',
+      },
+      {
         key: 'stepUp', label: 'Intermediate levels (×D)', step: 0.05, min: 0, max: 2, ops: ['adaptive'],
         hint: 'After the deep passes, go back between them at this spacing and take the steps '
           + 'they leave on sloped faces. 0 leaves the steps for a later operation.',

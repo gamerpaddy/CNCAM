@@ -308,6 +308,30 @@ rather than a fraction of the tool. Changing the strategy afterwards brings the
 new strategy's stepping with it and leaves the heights, tool and feeds alone.
 Operations can be duplicated and reordered (order is machining order).
 
+**Adaptive clearing.** The trade is a narrow bite taken deep, so the pass is
+arranged to be deep wherever it can be (`strategies/adaptive-plan.js`). The
+billet is taken in slabs of up to one stepdown, and a slab is cut *from its floor
+up*: the deep ground first, straight from the top, then the shelves and slopes
+over it, each level cutting only the ground the ones under it could not reach.
+Working from the top down, a level for every flat face was a pass over the whole
+billet at a narrow bite and a millimetre deep, over ground the next level cut
+again — 9.4m of a 23m program on the step plate. Which levels are floors is
+chosen by what the path then comes to. Where a level is shallower than the
+stepdown its bite is widened to keep depth times bite, the area of the chip,
+where the operation set it, up to `widestBite`; and where a bite is narrow enough
+to thin the chip the feed is raised until it is as thick as the table says
+(`chipThinning`), on ordinary cuts only.
+
+A level is peeled by a front that starts from open ground and moves a bite at a
+time (`strategies/adaptive-wave.js`). Each ring is grown from the last one after
+that was cut off at the walls, so it goes round a corner and never appears on the
+far side of a wall, which offsets of the billet's outline did. Between passes the
+tool stays down: a short step is fed, and a longer one is a rapid half a
+millimetre over the floor, round whatever stands in the way, as long as that is
+quicker than climbing out. Such a rapid is only made over cells that were swept
+*whole* (`ClearingMap.clearAt`): a cusp thinner than a cell is not in the raster
+of cell centres, and a rapid went through one 11mm tall.
+
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
 picked off faces of the *model*, which cannot express the commonest keep-out

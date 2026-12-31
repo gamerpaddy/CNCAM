@@ -27,6 +27,7 @@ import './tool-geometry.test.js';
 import './turning.test.js';
 import './lathe-tooling.test.js';
 import './adaptive.test.js';
+import './adaptive-plan.test.js';
 import './engagement.test.js';
 import './rest.test.js';
 import './finished-ground.test.js';
