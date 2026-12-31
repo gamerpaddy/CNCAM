@@ -380,6 +380,14 @@ export const OP_PARAM_GROUPS = [
         })[op.type] ?? null,
       },
       {
+        key: 'evenLoad', label: 'Even out the load', type: 'checkbox',
+        ops: ['clear2d'],
+        hint: 'Stepdown and stepover are set for a full cut. Where there is less to take — a '
+          + 'skim off the top, the thin rim of billet round the outside — go deeper or wider '
+          + 'for the same chip: a rim to two diameters deep, a skim to three quarters of the '
+          + 'cutter wide.',
+      },
+      {
         key: 'deepLaps', label: 'Deep laps after roughing', type: 'checkbox',
         ops: ['contour2d'],
         when: (op) => (op.params.side ?? 'outside') === 'outside'

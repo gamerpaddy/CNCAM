@@ -214,6 +214,16 @@ asked of the ground (the billet's outside, what the level below cleared, what
 earlier passes and earlier operations cut), and the tool centre is held out of the
 part and the clamps for every such move.
 
+With *Even out the load* on (`evenLoad`, which a new operation has and a saved one
+without it does not), the stepdown and stepover are read as the chip they make
+rather than as two limits. A shallow level is ringed wider, up to three quarters of
+the cutter, with whatever rings that far apart leave between them found and cut
+(`rings.js` `spinesOf`); and the rim that is all that stands of the billet below a
+part's last step, one bite wide with air beside it and no inside corner in it, is
+taken several levels at a time, to two diameters or the length of the flutes
+(`clear-plan.js` `thinRims`). A sloping wall is not a rim: its levels are what
+follow the slope.
+
 **A slot and a pocket stay in the hole they are making.** A slot round a loop goes
 down it continuously, a stepdown a turn at the most and no steeper than the ramp
 angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one

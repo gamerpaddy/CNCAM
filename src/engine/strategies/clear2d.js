@@ -9,7 +9,7 @@
 
 import { CLBuilder, lastXY, lastZ } from '../cl.js';
 import { plural, pluralEs } from '../text.js';
-import { concentricRings } from '../rings.js';
+import { concentricRings, spinesOf } from '../rings.js';
 import { SteepRamps } from '../linking.js';
 import { mergeTolerance } from '../simplify.js';
 import {
@@ -24,7 +24,9 @@ import {
   loopBorderedBy, pointInLoops, distanceToLoops,
 } from '../../geom/inside.js';
 import { cutLoopPass, finishLaps } from './contour.js';
-import { planLevels, orderPieces, touching } from './clear-plan.js';
+import {
+  planLevels, orderPieces, thinRims, touching,
+} from './clear-plan.js';
 import { PieceChain, roomAround, frameRound } from './clear-chain.js';
 import { roomOutside } from '../leads.js';
 import { applyCutting } from '../cutting.js';
@@ -32,7 +34,8 @@ import { crossingPlane, goHome, entryGapOf } from '../heights.js';
 import { Ground } from '../ground.js';
 import { fluteLengthOf, radiusAt } from '../tool-geometry.js';
 
-const MAX_PASSES = 500;
+/** The widest bite a shallow level is taken at, in cutter diameters. */
+const WIDEST_BITE = 0.75;
 
 export function generateClear({
   mesh, tool, params, stock, regions, fixtures,
@@ -191,6 +194,17 @@ export function generateClear({
     const [first] = levels;
     zEntry = standingTop(regions, first.region, first.keepout, r, first.z, zEntry);
   }
+  // How far apart the passes of a piece `depth` deep may be. A skim off the top of
+  // the billet, 0.7mm where the operation is set to 3, was ringed as closely as a
+  // full level and carried a quarter of its chip. So the bite widens as the depth
+  // shrinks and the chip stays the one asked for, up to three quarters of the
+  // cutter: past that a pass is as good as a slot, whatever it weighs. What rings
+  // that far apart leave between them is spinesOf's business — see `step` above.
+  const chip = step * Math.max(0, params.stepdown ?? 0);
+  const tip = Math.min(r, radiusAt(tool, 0));
+  const widest = Math.max(step, Math.min(WIDEST_BITE * tool.diameter, 1.9 * tip));
+  const biteAt = (depth) => (params.evenLoad && depth > 1e-6
+    ? Math.max(step, Math.min(widest, chip / depth)) : step);
   const { stages, nested } = planLevels(levels, {
     top: zEntry, stepdown: Math.max(params.stepdown ?? 0, 0), radius: r, tolerance, step,
   });
@@ -227,7 +241,14 @@ export function generateClear({
   };
   let lastCut = null;             // the last whole level that cut anything
   let running = null;
-  for (const piece of orderPieces(stages, nested, pieceOf)) {
+  const pieces = orderPieces(stages, nested, pieceOf);
+  const skipped = params.evenLoad && nested ? thinRims(pieces, {
+    top: zEntry, radius: r, step, tolerance, stock,
+    chip,
+    deepest: Math.min(2 * tool.diameter, fluteLengthOf(tool)),
+  }) : new Set();
+  for (const piece of pieces) {
+    if (skipped.has(piece)) continue;
     const { level, loops, edge } = piece;
     const { z, keepout } = level;
     // The height the metal really stands at over this piece: the level above
@@ -243,9 +264,11 @@ export function generateClear({
       over = lastCut;
     }
     const zAbove = over ? over.z : zEntry;
+    const bite = biteAt(zAbove - z);
     // Spaced to divide the band rather than stepped off its edges — see
     // engine/rings.js for what the remainder costs when they are not.
-    const rings = concentricRings(loops, step, tolerance, r);
+    const rings = concentricRings(loops, bite, tolerance, r);
+    const spines = bite > r + 1e-9 ? spinesOf(rings, r, tolerance) : null;
     // A rest pass's region is bounded by what earlier passes cleared as well as
     // by the part and the billet, and the outermost ring along *that* edge is
     // tangent to the stock — a lap that cuts nothing, like the one along the
@@ -268,7 +291,7 @@ export function generateClear({
     // to an edge, the piece has no holes at all, so every ring came back "all
     // air" and the march had nothing to turn round at.
     const ordered = orderRings(rings, loops.some((loop) => touchesStockEdge(loop, edge)),
-      { air: edge, part: keepout }, step);
+      { air: edge, part: keepout }, step, spines);
     const trimmed = clearedEdge.length === 0 ? ordered : ordered.flatMap((pass) => {
       if (pass.k !== 0) return [pass];
       return offEdgeRuns(pass.loop, pass.closed, clearedEdge)
@@ -279,8 +302,8 @@ export function generateClear({
       z,
       top: zStart,
       radius: r,
-      floor: Math.min(r, radiusAt(tool, 0)),
-      step,
+      floor: tip,
+      step: bite,
       tolerance,
       params,
       direction,
@@ -439,11 +462,14 @@ export function generateClear({
  * @param airOutside whether the piece's outer boundary is the stock edge
  * @param sides { air, part } — the boundaries the piece was eroded from
  * @param step the stepover, as the resolution the sides are told apart at
+ * @param spines [k] => loops to cut between ring k and k + 1, or null — see
+ *   engine/rings.js spinesOf
  */
-function orderRings(rings, airOutside, sides, step) {
+function orderRings(rings, airOutside, sides, step, spines = null) {
   const out = [];
   if (!airOutside) {
     for (let k = rings.length - 1; k >= 0; k--) {
+      for (const loop of spines?.[k] ?? []) out.push({ loop, k: k + 0.5, closed: true });
       for (const loop of rings[k]) out.push({ loop, k, closed: true });
     }
     return out;
@@ -461,6 +487,11 @@ function orderRings(rings, airOutside, sides, step) {
       }
     }
   }
+  // A spine stands between two rings and goes when both have been: on the way
+  // back out, just before the ring round it.
+  spines?.forEach((loops, k) => {
+    for (const loop of loops) part.push({ loop, k: k + 0.5, closed: true });
+  });
   // in from the stock edge, starting one ring in.
   //
   // Ring 0 on the air side *is* the stock edge — the region's outer boundary is
