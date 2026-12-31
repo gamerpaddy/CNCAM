@@ -642,6 +642,18 @@ export const SETTINGS = [
 
   // --- editing ---
   {
+    key: 'liveUpdate',
+    label: 'Keep the toolpaths up to date while editing',
+    group: 'Editing',
+    type: 'checkbox',
+    default: true,
+    hint: 'A change is followed by the path it makes, a moment later and in the '
+      + 'background: only the operations it touches are computed, and one still '
+      + 'being computed for a value that has been changed again is given up. An '
+      + 'operation that takes more than ten seconds waits for Generate instead. '
+      + 'Off leaves every path as it is, marked out of date, until Generate is pressed.',
+  },
+  {
     key: 'importAtOrigin',
     label: 'Place an imported model at the origin',
     group: 'Editing',

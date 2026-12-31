@@ -4,7 +4,7 @@
 // works on meshes. Clearing and opening both throw the current document away,
 // so both ask first when there is something to lose.
 
-import { createModel, createDrawing, uid } from '../../doc/schema.js';
+import { createModel, createDrawing, UNTITLED, uid } from '../../doc/schema.js';
 import { plural } from '../../engine/text.js';
 import { describeRepairs } from '../../doc/repair.js';
 import { openFile, saveFile, ACCEPT } from '../../io/files.js';
@@ -20,7 +20,7 @@ import { clearSaved } from '../../doc/autosave.js';
 import { invalidateFaces } from '../regions-ui.js';
 import { openToolPicker } from '../tool-picker.js';
 import {
-  toolFromPreset, serializeLibrary, deserializeLibrary, saveUserTool,
+  toolFromPreset, fitToMachine, serializeLibrary, deserializeLibrary, saveUserTool,
 } from '../../doc/tool-library.js';
 import { openToolWizard } from '../tool-wizard.js';
 import { openProjectBrowser } from '../project-browser.js';
@@ -73,17 +73,66 @@ export function makeFileActions(ctx, program, space = null) {
       const moved = getSetting('importAtOrigin')
         ? placeImport(parts.map((p) => p.mesh), [...doc.meshes.values()])
         : null;
-      for (const { name, mesh } of parts) {
-        const model = createModel(name, file.name);
-        doc.addModel(model, mesh);
-      }
+      const models = parts.map(({ name, mesh }) => ({ model: createModel(name, file.name), mesh }));
+      // one gesture, one undo: the part, and the setup it starts with
+      let setup = null;
+      doc.group(`import ${file.name}`, () => {
+        nameAfter(file);
+        for (const { model, mesh } of models) doc.addModel(model, mesh);
+        setup = startSetup();
+      });
+      const cleared = clearStrandedJob(stranded, models.map(({ model }) => model.id));
       ctx.viewport.frameAll();
-      ctx.ui.setStatus(`Imported ${file.name}${moved ? ` - placed at ${moved}` : ''}${clearStrandedJob(stranded)}`);
+      ctx.ui.setStatus(`Imported ${file.name}${moved ? ` - placed at ${moved}` : ''}${cleared
+        || (setup ? ` — ${setup.name} has a billet round it and a zero: check both in the panel` : '')}`);
     } catch (err) {
       console.error(err);
       ctx.ui.setStatus(`Import failed: ${err.message}`, true);
     }
     return undefined;
+  }
+
+  /**
+   * One of the parts that come with the app, for a look round without a file.
+   *
+   * The same import as any other file, so what is learned on it is true of the
+   * next one. A shaft goes to the lathe, which is where somebody would take it.
+   */
+  async function openSample({ file, machine = 'mill' }) {
+    try {
+      const url = new URL(`../../../samples/${file}`, import.meta.url);
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      const buffer = await response.arrayBuffer();
+      if (doc.machine !== machine) ctx.actions.setMachine(machine);
+      return await openModel({ name: file, buffer });
+    } catch (err) {
+      return ctx.ui.setStatus(`The sample could not be fetched: ${err.message}`, true);
+    }
+  }
+
+  /** A project nobody has named is called after the first part put in it. */
+  function nameAfter(file) {
+    if (doc.project.name !== UNTITLED || doc.project.models.length > 0) return;
+    doc.updateItem(doc.project, { name: file.name.replace(/\.[^.]+$/, '') }, 'name the project');
+  }
+
+  /**
+   * The setup an imported part starts with, when this machine has none.
+   *
+   * The two things a program depends on before it has an operation in it are what
+   * the part is cut out of and where zero is, and neither could be seen until a
+   * setup had been made by hand — so the first operation was added over a billet
+   * nobody had looked at. Made here they are on screen from the first moment, and
+   * the panel that changes them is the one that is open.
+   *
+   * @param modelIds the parts it machines, when that is not all of them
+   */
+  function startSetup(modelIds = []) {
+    if (doc.setups().length > 0) return null;
+    const setup = space.newSetup({ modelIds });
+    doc.select('setup', setup.id);
+    return setup;
   }
 
   /**
@@ -101,9 +150,10 @@ export function makeFileActions(ctx, program, space = null) {
    * Asked, not done: an assembly is a real thing, and Cancel leaves the project
    * exactly as it was.
    *
+   * @param imported the ids of the parts that just arrived
    * @returns the tail of the import's status line — '' when nothing was cleared
    */
-  function clearStrandedJob(stranded) {
+  function clearStrandedJob(stranded, imported) {
     if (!stranded) return '';
     const ok = confirm(
       `This project already holds ${jobSize(stranded)}, built on the model that was in it.\n\n`
@@ -113,19 +163,24 @@ export function makeFileActions(ctx, program, space = null) {
     if (!ok) return '';
 
     if (ctx.simulation) program.closeSimulation();
-    const cleared = doc.clearSetups();
-    // whatever the tree had selected may have been one of the rows that went
-    if (['setup', 'op', 'fixture'].includes(doc.selection?.kind)) doc.select(null, null);
+    let cleared = null;
+    let setup = null;
+    // The old models are still here, and a setup that names no part machines
+    // *every* model in the project — so the new one names the part it is for, or
+    // its stock would be sized across the one that has just been replaced as well.
+    // See actions/setup-space.js setupModelIds. Taking the old geometry out is not
+    // done: that is a bigger answer than was asked for.
+    doc.group('start the job again', () => {
+      cleared = doc.clearSetups();
+      // whatever the tree had selected may have been one of the rows that went
+      if (['setup', 'op', 'fixture'].includes(doc.selection?.kind)) doc.select(null, null);
+      setup = startSetup(imported);
+    });
     program.refreshGcodePreview(false);
-
-    // The old models are still here, and a setup with an empty `modelIds`
-    // machines *every* model in the project — so the next setup sizes its stock
-    // across the part that has just been replaced as well as the new one. That
-    // is said rather than done: deleting somebody's geometry is a bigger answer
-    // than was asked for. See actions/setup-space.js setupModelIds.
     return ` — cleared ${jobSize(cleared)}, Ctrl+Z brings them back.`
-      + ` The ${plural(stranded.models, 'model')} it was built on are still in the project`
-      + ' — delete them, or the next setup sizes its stock over those too';
+      + ` ${setup ? `${setup.name} is for the new part alone. ` : ''}`
+      + `The ${plural(stranded.models, 'model')} the old job was built on `
+      + `${stranded.models === 1 ? 'is' : 'are'} still in the project`;
   }
 
   /**
@@ -391,10 +446,23 @@ export function makeFileActions(ctx, program, space = null) {
       onAdd: (presets) => {
         // One gesture, one undo: five cutters ticked and added together took
         // five presses of Ctrl+Z to take back, one cutter at a time.
+        const slowed = [];
+        const machine = doc.machineRecord();
         doc.group(`add ${plural(presets.length, 'tool')}`, () => {
-          for (const preset of presets) doc.addTool(toolFromPreset(preset, nextToolNumber()));
+          for (const preset of presets) {
+            const tool = toolFromPreset(preset, nextToolNumber());
+            // a catalogue quotes what the cutter can do, and the program is run
+            // by a spindle: past its top speed only the feed would be obeyed
+            const fits = fitToMachine(tool, machine);
+            if (fits) {
+              slowed.push(`T${tool.number} from ${tool.spindleRpm} to ${fits.spindleRpm} rpm`);
+              Object.assign(tool, fits);
+            }
+            doc.addTool(tool);
+          }
         });
-        ctx.ui.setStatus(`Added ${plural(presets.length, 'tool')} from the library`);
+        ctx.ui.setStatus(`Added ${plural(presets.length, 'tool')} from the library`
+          + (slowed.length ? ` — slowed to suit ${machine.name}: ${slowed.join(', ')}` : ''));
       },
       onNew: newTool,
       onImport: importTools,
@@ -421,6 +489,7 @@ export function makeFileActions(ctx, program, space = null) {
     openToolWizard({
       machine: doc.machine,
       material: doc.activeSetup()?.material,
+      limits: doc.machineRecord(),
       number: nextToolNumber(),
       onCreate: (tool) => {
         doc.addTool(tool);
@@ -445,6 +514,7 @@ export function makeFileActions(ctx, program, space = null) {
     openToolWizard({
       machine: doc.machine,
       material: doc.activeSetup()?.material,
+      limits: doc.machineRecord(),
       number: tool.number,
       tool,
       onCreate: (next) => {
@@ -574,6 +644,7 @@ export function makeFileActions(ctx, program, space = null) {
 
   return {
     openModel,
+    openSample,
     addFixtureModel,
     importDrawing,
     saveProject,

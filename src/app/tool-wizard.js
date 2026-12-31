@@ -229,12 +229,15 @@ const SPEED_KEYS = new Set(SPEED_FIELDS.map((f) => f.key));
  * @param tool an existing tool to edit rather than a blank one to build
  * @param material the id of what the stock is made of, when the caller knows —
  *   the speeds it suggests are for that (doc/materials.js)
+ * @param limits the machine record the cutter is for, when the caller knows it:
+ *   a suggestion stays inside what its spindle and axes will do
  * @param onCreate (tool) => void
  * @param onSaveToLibrary optional (tool, catalogId) => void, for the "keep
  *   this" tick and the drawer it is kept in
  */
 export function openToolWizard({
-  machine = 'mill', number = 1, tool: editing = null, material = null, onCreate, onSaveToLibrary,
+  machine = 'mill', number = 1, tool: editing = null, material = null, limits = null,
+  onCreate, onSaveToLibrary,
 }) {
   // The working record. Held as a flat draft rather than a tool so the shank
   // and holder — which the user thinks of as two numbers — stay two numbers.
@@ -411,6 +414,7 @@ export function openToolWizard({
     const suggested = suggestCutting({
       type: draft.type, diameter: draft.diameter, flutes: draft.flutes,
       tipAngle: draft.tipAngle, pitch: draft.pitch, material: material ?? undefined,
+      machine: limits ?? undefined,
     });
     draft.flutes = suggested.flutes;
     if (!draft.speedsEdited) {

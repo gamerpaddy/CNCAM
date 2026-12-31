@@ -1,3 +1,4 @@
+import { simulateRemoval } from '../engine/simulate.js';
 import { test, assert } from './runner.js';
 import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { depthPasses, depthLevelsFor, withFlatLevels } from '../engine/stock.js';
@@ -241,20 +242,29 @@ test('contour never travels sideways below clearance height', () => {
 });
 
 test('face covers the stock and cuts at bottomZ only', () => {
+  const stock = { kind: 'box', min: [0, 0, 0], max: [10, 10, 6] };
   const cl = generateToolpath({
-    type: 'face', name: 'face', tool: TOOL,
-    stock: { min: [0, 0, 0], max: [10, 10, 6] },
+    type: 'face', name: 'face', tool: TOOL, stock,
     params: { topZ: 6, bottomZ: 5, stepdown: 2, stepover: 0.5, clearanceHeight: 15 },
   });
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  let first = null, last = null;
   eachMove(cl, (op, x, y, z, i, j, k, feed) => {
     if (op !== OP.LINE) return;
     assert.close(z, 5, 1e-6, 'single pass at bottomZ');
+    first ??= x;
+    last = x;
     if (feed === FEED.PLUNGE) return;
     minX = Math.min(minX, x); maxX = Math.max(maxX, x);
     minY = Math.min(minY, y); maxY = Math.max(maxY, y);
   });
-  assert.ok(minX <= 0 - 3 && maxX >= 10 + 3, 'X runs past stock');
+  // On to the billet from outside it and off it again; in between it turns round
+  // on the edge, which is as far out as a row has to go to be cut to its end.
+  const off = (x) => x <= 0 - 3 || x >= 10 + 3;
+  assert.ok(off(first) && off(last), `comes on and goes off clear of the stock (${first}, ${last})`);
+  assert.ok(minX <= 0 && maxX >= 10, 'X runs to both ends of the stock');
+  const { final } = simulateRemoval({ stock, ops: [{ tool: TOOL, cl }], maxCells: 40_000 });
+  assert.ok(final.every((z) => Math.abs(z - 5) < 1e-3), 'and nothing is left standing at the ends or the corners');
   assert.ok(minY - 3 <= 0, 'first row covers stock front edge');
   assert.ok(maxY + 3 >= 10, 'last row covers stock back edge');
 });

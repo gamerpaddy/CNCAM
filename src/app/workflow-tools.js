@@ -141,7 +141,11 @@ export function showFeaturePlan({ setup, result, toolFor, onApply }) {
   });
   dialog.append(el('h2', {}, [`Operations for ${setup.name}`]), dialogCloseButton(dialog),
     el('p', {}, [result.summary]),
-    rows.length ? el('ul', { class: 'feature-list' }, rows) : el('p', {}, [result.warnings.join(' ') || 'Nothing to propose.']),
+    ...(rows.length ? [el('ul', { class: 'feature-list' }, rows)] : []),
+    // said whether or not there is a list: what is not on it — a counterbore on the
+    // underside — is the thing that reads as forgotten otherwise
+    ...result.warnings.map((w) => el('div', { class: 'prop-note warn' }, [`${w[0].toUpperCase()}${w.slice(1)}.`])),
+    ...(rows.length || result.warnings.length ? [] : [el('p', {}, ['Nothing to propose.'])]),
     el('p', { class: 'lib-hint' }, ['These are a starting point: every one is an ordinary operation you can change. Read each toolpath before you cut.']));
   dialog.append(el('div', { class: 'lib-actions' }, [el('span', { class: 'spacer' }),
     el('button', { type: 'button', onclick: () => dialog.close() }, [rows.length ? 'Cancel' : 'Close']),

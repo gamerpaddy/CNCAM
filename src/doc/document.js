@@ -64,6 +64,10 @@ export class Document extends EventTarget {
     // it an operation whose strategy threw looked exactly like one never
     // generated: "Not generated yet — press Generate", after pressing it.
     this.failures = new Map();
+    // opId -> how long its last generation ran, in ms (runtime). What decides
+    // whether a path can follow an edit or has to wait to be asked for — see
+    // app/live-update.js.
+    this.took = new Map();
     // opId -> what the operation looked like when that toolpath was made, so
     // the UI can tell a current path from one the settings have moved past
     this.fingerprints = new Map();
@@ -78,7 +82,34 @@ export class Document extends EventTarget {
   }
 
   emitChange(kind) {
+    if (this.held) { this.held.add(kind); return; }
     this.dispatchEvent(new CustomEvent('change', { detail: { kind } }));
+  }
+
+  /**
+   * Say what `fn` changed once, when it is done, however many edits it made.
+   *
+   * Everything on screen is redrawn on a change — the tree, the panel, the stock,
+   * the scene. Six proposed operations are thirty edits, and each of them was
+   * redrawn for a state nobody could see; and because the undo step is only put
+   * together at the end, the Undo button was last told about the stack before it
+   * was on it, and stayed grey after an import.
+   *
+   * A selection is told apart, as it always was: listeners that keep the job (the
+   * autosave) have no use for one, and the scene treats it as its own kind.
+   */
+  once(label, fn) {
+    if (this.held) return fn();
+    this.held = new Set();
+    try {
+      return fn();
+    } finally {
+      const kinds = this.held;
+      this.held = null;
+      const selected = kinds.delete('selection');
+      if (kinds.size) this.emitChange(kinds.size === 1 ? [...kinds][0] : label);
+      if (selected) this.emitChange('selection');
+    }
   }
 
   apply(label, doFn, undoFn) {
@@ -95,10 +126,10 @@ export class Document extends EventTarget {
    *
    * For an action that is one gesture and two edits — see undo.js `group`.
    */
-  group(label, fn) { return this.undoStack.group(label, fn); }
+  group(label, fn) { return this.once(label, () => this.undoStack.group(label, fn)); }
 
-  undo() { this.undoStack.undo(); }
-  redo() { this.undoStack.redo(); }
+  undo() { this.once('undo', () => this.undoStack.undo()); }
+  redo() { this.once('redo', () => this.undoStack.redo()); }
 
   // --- models ---
 
@@ -249,12 +280,17 @@ export class Document extends EventTarget {
    * expensive part that survived, and offering to throw them away at exactly
    * that moment would be the worst advice in the app.
    *
+   * A setup nothing has been put in is not a job. Importing a part makes one, so
+   * that its stock and its zero can be seen; asking about it on the next import
+   * would be asking about something nobody did.
+   *
    * @returns { setups, operations, models } — the job, and how many models it
    *   was built on; null when there is nothing to strand
    */
   strandedJob() {
     if (!this.project.models.some((m) => this.meshes.has(m.id))) return null;
-    const setups = this.project.setups;
+    const setups = this.project.setups.filter((s) => s.operations.length > 0
+      || (s.fixtures ?? []).some((f) => !f.fromMachine));
     if (setups.length === 0) return null;
     return {
       setups: setups.length,

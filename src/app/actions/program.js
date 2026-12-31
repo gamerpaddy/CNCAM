@@ -25,6 +25,15 @@ import {
  */
 const MAX_CHECKED_PROGRAM = 32_000_000;
 const MAX_CHECKED_EXPORT = 256_000_000;
+
+/** An operation that took longer than this, in ms, is not recomputed behind an edit. */
+const LIVE_LIMIT = 10_000;
+/** How long a job has been running, in ms, before stopping it is worth its worker. */
+const WORTH_STOPPING = 1_000;
+/** Why a job was given up, for the ones the user did not stop. */
+const OUTDATED = 'its settings changed again';
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 import { transformMesh } from '../../engine/setup.js';
 import { copyPlacements } from '../../engine/instances.js';
 import { turningProfile, barFromStock } from '../../engine/lathe.js';
@@ -97,6 +106,9 @@ export function makeProgramActions(ctx, space) {
   const { doc } = ctx;
   const { resolveSetupSpace } = space;
 
+  // what the last run had to say that was wrong, so a quiet one says it once
+  let lastWrong = null;
+
   /**
    * The enabled operations ahead of `op` in its setup, each with its cutter and
    * its settings — what a strategy needs to know about the work that will
@@ -126,11 +138,78 @@ export function makeProgramActions(ctx, space) {
     return drawing ? placedPaths(drawing, stock) : null;
   }
 
+  // The run in progress, `{ quiet, done }`, or null. One at a time: two at once
+  // computed the same operation twice, and whichever finished last was believed.
+  let current = null;
+  // opId -> what is being computed for it, so that it can be given up
+  const inFlight = new Map();
+  // opId -> the fingerprint a quiet run is not to try again: it failed, or it was
+  // stopped, and doing it over after every edit elsewhere would only repeat that
+  const leftAlone = new Map();
+
+  /** Whether toolpaths are being computed right now. */
+  function generating() { return current !== null; }
+
   /**
+   * Compute the toolpaths that are missing or out of date.
+   *
    * @param force recompute every operation, not only the ones that changed —
    *   the Generate button does this on Shift+click
+   * @param quiet nobody asked: the paths are following an edit
+   *   (app/live-update.js). Nothing is opened, closed or greyed out for it, it
+   *   speaks only when something is wrong, and it leaves the operations that take
+   *   long (LIVE_LIMIT) for a Generate that somebody waits for.
    */
-  async function generate({ force = false } = {}) {
+  function generate({ force = false, quiet = false } = {}) {
+    const before = current;
+    const run = (async () => {
+      if (before) {
+        if (!quiet) ctx.ui.setBusy(true);
+        // Most of what a quiet run is computing is what this one would: waited
+        // for, and then found up to date. What has been overtaken is given up.
+        let waiting = true;
+        while (waiting) {
+          if (before.quiet) giveUpOutdated();
+          // eslint-disable-next-line no-await-in-loop
+          waiting = await Promise.race([before.done.then(() => false), pause(200).then(() => true)]);
+        }
+      }
+      return generateNow({ force, quiet });
+    })();
+    const mine = { quiet, done: run.then(() => {}, () => {}) };
+    current = mine;
+    mine.done.then(() => { if (current === mine) current = null; });
+    return run;
+  }
+
+  /**
+   * Give up every path that is being computed for settings that have moved on.
+   *
+   * A worker in the middle of one has to be thrown away and another compiled
+   * (workers/pool.js), which is dearer than letting a quick pass finish into an
+   * answer nobody wants — so a job is only stopped once it has shown itself slow.
+   */
+  function giveUpOutdated() {
+    for (const [id, job] of inFlight) {
+      const setup = doc.findSetupOf(id);
+      if (doc.project === job.project && setup && job.op.enabled
+        && opFingerprint(doc, job.op, setup) === job.fingerprint) continue;
+      if (job.started && performance.now() - job.started < WORTH_STOPPING) continue;
+      job.controller.abort(OUTDATED);
+    }
+  }
+
+  /** Whether a quiet run leaves this operation for the user to ask for. */
+  function waitsForGenerate(op, setup, fingerprint, skipped) {
+    return doc.took.get(op.id) > LIVE_LIMIT
+      || leftAlone.get(op.id) === fingerprint
+      // what it deducts is out of date and is staying so: computed now, it would be
+      // stamped as made from settings that were never cut
+      || deductedBefore(op, setup.operations).some((o) => skipped.has(o.id));
+  }
+
+  async function generateNow({ force, quiet }) {
+    if (quiet && (ctx.simulation || ctx.lastProgram?.imported)) return;
     // A simulation is a picture of a program that no longer exists once this
     // finishes. Leaving it up meant the viewport went on showing cut material
     // from the old toolpaths while the new ones were drawn over it, and the
@@ -139,6 +218,8 @@ export function makeProgramActions(ctx, space) {
     if (ctx.simulation) closeSimulation({ quiet: true });
 
     const projectAtStart = doc.project;
+    const pathsAtStart = doc.toolpaths.epoch;
+    const skipped = new Set();
     const jobs = [];
     let disabled = 0;
     let unusable = 0;
@@ -248,9 +329,13 @@ export function makeProgramActions(ctx, space) {
         // Recomputing all of them anyway made every Generate cost the whole
         // job: change one stepover in a ten-operation program and wait for the
         // waterline and the adaptive pass that nobody touched.
-        if (!force && doc.toolpaths.has(op.id)
-          && doc.fingerprints.get(op.id) === opFingerprint(doc, op, setup)) {
+        const wanted = opFingerprint(doc, op, setup);
+        if (!force && doc.toolpaths.has(op.id) && doc.fingerprints.get(op.id) === wanted) {
           reused++;
+          continue;
+        }
+        if (quiet && waitsForGenerate(op, setup, wanted, skipped)) {
+          skipped.add(op.id);
           continue;
         }
         if (!meshPrepared) {
@@ -263,7 +348,11 @@ export function makeProgramActions(ctx, space) {
         // whatever it is set to (engine/rest.js deductedBefore). Only then:
         // making every job wait for the one before it would serialise a pool
         // that exists to run them at once.
-        if (jobs.length && deductedBefore(op, setup.operations).length) await Promise.all(jobs);
+        if (jobs.length && deductedBefore(op, setup.operations).length) {
+          await Promise.all(jobs);
+          // another project was opened while they ran: none of this is wanted
+          if (doc.project !== projectAtStart) { doc.pending.clear(); return; }
+        }
 
         // What this toolpath is *of*, taken now — as the job is sent, not when it
         // comes back. Taken on the way back, it described whatever the operation
@@ -272,6 +361,10 @@ export function makeProgramActions(ctx, space) {
         // date with the 6mm settings, so Simulate and Export trusted it and the
         // file cut the stepdown that had been replaced.
         const fingerprint = opFingerprint(doc, op, setup);
+        const job = {
+          op, fingerprint, project: doc.project, controller: new AbortController(), started: 0,
+        };
+        inFlight.set(op.id, job);
         doc.pending.add(op.id);
         jobs.push(
           ctx.pool.run('toolpath', {
@@ -311,6 +404,10 @@ export function makeProgramActions(ctx, space) {
             // (engine/heights.js clearOfRoughing). See toolpath.js READS_EARLIER.
             earlier: (setup.mode ?? 'mill') === 'turn' || READS_EARLIER.has(op.type)
               ? operationsBefore(setup, op) : undefined,
+          }, {
+            signal: job.controller.signal,
+            onStart: () => { job.started = performance.now(); },
+            onTook: (ms) => doc.took.set(op.id, ms),
           }).then((cl) => {
             // The operation may have been deleted, or the whole project cleared
             // or replaced, while the worker ran. Its path then belongs to
@@ -330,8 +427,12 @@ export function makeProgramActions(ctx, space) {
             doc.toolpaths.set(op.id, cl);
             doc.fingerprints.set(op.id, fingerprint);
             doc.failures.delete(op.id);
+            leftAlone.delete(op.id);
           }, (err) => {
             if (doc.project !== projectAtStart || doc.findItem('op', op.id) !== op) return;
+            // given up because the settings had moved on: the next run has it
+            if (err?.cancelled && job.controller.signal.aborted) return;
+            leftAlone.set(op.id, fingerprint);
             // Stop is not a failure of the operation. What it had stays, and the
             // fingerprint it was made under stays too, so it still reads as out
             // of date and is regenerated before any export or simulation.
@@ -345,6 +446,7 @@ export function makeProgramActions(ctx, space) {
             failed.push({ op, message: err?.message ?? String(err) });
             doc.failures.set(op.id, err?.message ?? String(err));
           }).finally(() => {
+            if (inFlight.get(op.id) === job) inFlight.delete(op.id);
             if (doc.project === projectAtStart) {
               doc.pending.delete(op.id);
               drawArrived();
@@ -353,7 +455,9 @@ export function makeProgramActions(ctx, space) {
         );
       }
     }
-    if (jobs.length === 0 && reused === 0) {
+    // nothing to compute, and nothing taken away either
+    if (quiet && jobs.length === 0 && doc.toolpaths.epoch === pathsAtStart) return;
+    if (!quiet && jobs.length === 0 && reused === 0) {
       if (failed.length) {
         return ctx.ui.setStatus(`Nothing to generate — ${failed
           .map(({ op, message }) => `${op.name}: ${message}`).join('; ')}`, true);
@@ -381,10 +485,13 @@ export function makeProgramActions(ctx, space) {
         : 'No operations to generate', true);
     }
     if (jobs.length > 0) {
-      ctx.ui.setStatus(`Generating ${plural(jobs.length, 'toolpath')}`
-        + `${reused ? ` — ${reused} unchanged` : ''}…`);
-      ctx.ui.setBusy(true);
+      if (!quiet) {
+        ctx.ui.setStatus(`Generating ${plural(jobs.length, 'toolpath')}`
+          + `${reused ? ` — ${reused} unchanged` : ''}…`);
+      }
+      ctx.ui.setBusy(true, { quiet });
       ctx.renderTree?.();
+      ctx.syncProgramState?.();
     }
     try {
       await Promise.all(jobs);
@@ -392,7 +499,7 @@ export function makeProgramActions(ctx, space) {
       if (doc.project !== projectAtStart) return;
       const cls = doc.enabledToolpaths();
       ctx.viewport.setToolpaths(doc.visibleToolpaths());
-      const posted = refreshGcodePreview();
+      const posted = refreshGcodePreview(!quiet);
       // the tree draws each operation's result badge, so it has to be told that
       // results exist — generation writes toolpaths straight onto the document
       // and would otherwise leave every row showing what it knew before
@@ -489,6 +596,7 @@ export function makeProgramActions(ctx, space) {
       // whole program is in front of you. See op-status.js toolNumberClashes.
       for (const [number, sharing] of toolNumberClashes(doc.project)) {
         limits.unshift({
+          level: 'error',
           text: `T${number} is ${sharing.length} different cutters `
             + `(${sharing.map((t) => t.name).join(', ')}) — renumber before running this`,
         });
@@ -509,8 +617,8 @@ export function makeProgramActions(ctx, space) {
       const said = [];
       if (barren.length) said.push(`${barren.length} cut nothing: ${barren.join(', ')}`);
       if (flagged.length) {
-        said.push(`${plural(flagged.length, 'operation')} cut, but with something to `
-          + `say about it: ${flagged.join(', ')}`);
+        said.push(`${plural(flagged.length, 'operation')} ${verb(flagged.length, 'has', 'have')} `
+          + `a note to read: ${flagged.join(', ')}`);
       }
       if (failed.length) {
         said.unshift(`${failed.length} failed: ${failed
@@ -522,8 +630,19 @@ export function makeProgramActions(ctx, space) {
         ? (reused === 1 ? 'The toolpath is up to date' : `All ${reused} toolpaths are up to date`)
         : `Generated ${plural(jobs.length - failed.length, 'toolpath')}`
           + `${reused ? `, ${reused} unchanged` : ''}`;
-      ctx.ui.setStatus(`${head} — est. ${formatTime(seconds)}${suffix}${tail}`,
-        limits.length > 0 || said.length > 0);
+      // Red is for what failed and for what would break something. A pass that cut
+      // and has a remark to make about it did what was asked.
+      const wrong = failed.length > 0 || limits.some((l) => l.level === 'error');
+      const text = `${head} — est. ${formatTime(seconds)}${suffix}${tail}`;
+      // Behind an edit, the badges in the tree and the time at the end of the line
+      // say what changed; the line itself is left to what the edit had to say,
+      // unless it made a crash — and then once, not after every edit from here on.
+      const news = JSON.stringify([failed.map(({ message }) => message),
+        limits.filter((l) => l.level === 'error').map((l) => l.text)]);
+      if (!quiet || (wrong && news !== lastWrong)) {
+        ctx.ui.setStatus(text, wrong ? true : limits.length > 0 || said.length > 0 ? 'warn' : false);
+      }
+      lastWrong = wrong ? news : null;
     } catch (err) {
       console.error(err);
       ctx.ui.setStatus(`Generation failed: ${err.message}`, true);
@@ -1038,6 +1157,9 @@ export function makeProgramActions(ctx, space) {
     doc.toolpaths.clear();
     doc.fingerprints.clear();
     doc.failures.clear();
+    // cleared on purpose: they come back as they are edited or when they are asked
+    // for, and not all together behind the next change to something else
+    for (const { setup, op } of doc.allOperations()) leftAlone.set(op.id, opFingerprint(doc, op, setup));
     if (ctx.simulation) closeSimulation();
     ctx.viewport.setToolpaths(null);
     ctx.viewport.setMarker(null);
@@ -1087,6 +1209,8 @@ export function makeProgramActions(ctx, space) {
     ctx.viewport.simulation.clear();
     ctx.viewport.setSimulationMode(false);
     ctx.ui.timeline.hide();
+    // an edit made while it was up has been waiting for it to go
+    ctx.live?.nudge();
     // A checked file is shown in place of the project's program — its path in
     // the viewport and its text in the G-code panel. Closing the check left
     // both there, unlabelled, reading as this project's own program until
@@ -1673,6 +1797,8 @@ export function makeProgramActions(ctx, space) {
 
   return {
     generate,
+    generating,
+    giveUpOutdated,
     simulate,
     optimiseFeeds,
     simulateOrGenerate,

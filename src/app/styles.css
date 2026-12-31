@@ -689,6 +689,8 @@ input.tree-rename:focus { outline: none; }
   cursor: pointer;
 }
 .tree-add-op .icon { color: var(--fg-dim); }
+.tree-add-op.primary { border-style: solid; border-color: var(--accent); color: var(--fg); }
+.tree-add-op.primary .icon { color: var(--fg); }
 .tree-add-op:hover { background: var(--bg-hover); color: var(--fg); border-color: #4a4e55; border-style: solid; }
 .tree-add-op:hover .icon { color: var(--fg); }
 .tree-add-op:focus-visible { outline: none; box-shadow: var(--ring); color: var(--fg); }
@@ -878,6 +880,20 @@ input.tree-rename:focus { outline: none; }
 .hint-step.next .hint-mark { border-color: var(--accent); background: var(--accent); color: #fff; }
 .hint-step.next:hover { background: var(--accent-mid); }
 .hint-step.todo { opacity: 0.75; }
+.hint-step.done:is(button):hover { background: var(--bg-hover); color: var(--fg-dim); }
+/* the longer way to the same step, under it and quieter */
+.hint-other {
+  margin: 1px 0 2px 26px;
+  padding: 1px 4px;
+  background: none;
+  border: none;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 11.5px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.hint-other:hover { background: none; color: var(--fg); }
 
 /* --- the properties panel -------------------------------------------------
 
@@ -1005,6 +1021,7 @@ input.tree-rename:focus { outline: none; }
 /* The buttons that act on the selection, in a row at the end of its fields. */
 .prop-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .prop-actions > button { flex: 1 1 auto; }
+.note-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 
 /* armed face-picking button — the viewport is waiting for a click */
 button.pick-active {
@@ -1517,6 +1534,27 @@ button.pick-active {
 .viewport-empty-title { font-size: 15px; font-weight: 600; color: var(--fg); }
 .viewport-empty-detail { color: var(--fg-dim); line-height: 1.5; }
 .viewport-empty-card button { margin-top: 6px; }
+.viewport-empty-samples {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-top: 6px;
+  color: var(--fg-dim);
+  font-size: 11.5px;
+}
+.viewport-empty-samples button.link {
+  margin: 0;
+  padding: 2px 0;
+  background: none;
+  border: none;
+  color: var(--fg);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.viewport-empty-samples button.link:hover { color: var(--accent); background: none; }
 
 /* --- the G-code listing ------------------------------------------------------ */
 
@@ -1888,7 +1926,7 @@ button.pick-active {
 .status-message:hover { background: var(--bg-hover); border-color: transparent; }
 .status-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .status-text.error { color: var(--danger-text); }
-.status-text.error::before {
+.status-text:is(.error, .warn)::before {
   content: "";
   display: inline-block;
   width: 6px;
@@ -1898,6 +1936,8 @@ button.pick-active {
   background: var(--danger);
   vertical-align: 1px;
 }
+.status-text.warn { color: var(--warn); }
+.status-text.warn::before { background: var(--warn); }
 .status-summary { flex: 0 0 auto; color: var(--fg-dim); }
 .status-summary:empty { display: none; }
 .busy-stop {
@@ -2012,6 +2052,7 @@ button.pick-active {
 /* the status line's recent messages: whole sentences, so they may wrap */
 .context-log .context-label { white-space: normal; font-size: 12px; line-height: 1.4; color: var(--fg-dim); }
 .context-log.error .context-label { color: var(--danger-text); }
+.context-log.warn .context-label { color: var(--warn); }
 
 /* --- dialogs ----------------------------------------------------------------- */
 

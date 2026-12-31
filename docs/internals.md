@@ -196,6 +196,32 @@ the outline is chamfered from outside it and a hole from inside it. Top Z is the
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
 slightly wider chamfer than the last.
 
+**Z-level clearing cuts each piece of ground once.** The depth is shared out
+evenly and every flat of the part gets a level of its own, and a level used to
+clear all of the ground it could reach whatever the levels beside it were about to
+do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
+them apart. As few levels as the stepdown allows are cut whole, chosen for the
+least area, and each one between two of those cuts only the ground the level below
+leaves standing, after it, as an island entered from its side. Every column still
+comes down in steps no deeper than the stepdown and ends at the level it ended at
+before, so the surface left is the same one. Where the regions do not nest (rest
+machining, where ground opens out on the way down) every level is cut whole.
+Within a level `clear-chain.js` keeps the tool down: a pass waits for the
+neighbours that have to go before it and is otherwise taken nearest first, stepped
+onto from the pass beside it or from the air beside the billet, and ramped into
+only where there is no open ground to come down through. What counts as open is
+asked of the ground (the billet's outside, what the level below cleared, what
+earlier passes and earlier operations cut), and the tool centre is held out of the
+part and the clamps for every such move.
+
+**A slot and a pocket stay in the hole they are making.** A slot round a loop goes
+down it continuously, a stepdown a turn at the most and no steeper than the ramp
+angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one
+is ramped into over its first stretch only and left at the end the next depth
+starts from. A pocket is cut to its floor, through whatever pockets open below it,
+before the tool crosses to the next (`pocket.js`). A zigzag facing pass comes on
+to the billet and leaves it clear of the edge, and in between turns round *on* it.
+
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
 size rather than roughly where the drill wandered — is milled, and a milled
@@ -204,7 +230,10 @@ whatever pitch you allow, and the path that gets it to depth is the path that
 cuts. Holes come from the same recognition drilling uses, so an operation can be
 pointed at "every hole this cutter fits inside". Boring from solid steps out
 from a first pass that sweeps the centre; tell it what has already been drilled
-and it only opens the wall out.
+and it only opens the wall out. The pitch that is set is the first helix's, which
+runs in solid; the ones that open the hole out carry a narrower bite and come down
+further in a turn for the same chip (`bore.js` `pitchFor`), up to the cutter's
+width and a 5° helix.
 
 A slice cannot tell a hole from a recess in the *underside*, which is just as
 round. Recognition therefore asks how high the part comes inside each circle, and
@@ -275,6 +304,23 @@ which side of them to run: by default the *outer* profile only, which is what
 choice — it used to be the only behaviour, so a cut-out also sent the cutter
 down every bore on the part. Tool side (outside / inside / on) decides whether
 the pass leaves the profile standing, opens it up, or drives straight down it.
+
+**A wall that has been roughed is not a slot.** A contour steps down half a
+diameter at a time because an outline in a billet is cut full width. After an
+adaptive or Z-level rough there is a skin of 0.3 mm on the wall and air beside
+it, and seven laps with a ramp between each spent up to two thirds of their
+length cutting nothing. So with *Deep laps after roughing* on, which a new
+contour has, `contour.js` `roughedSkin` asks whether the rough can have left
+anything but its allowance — it went from this Top Z to this Bottom Z, was not
+held to a region, and its cutter fitted everywhere this one goes — and
+`skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
+quarter of the load of an unroughed pass allow, from as high as the wall itself
+stands. An inside corner meets the skin of the wall ahead square on, so a loop
+with one goes no deeper than makes that as heavy as the slot. Each lap comes down
+in the clear ground beside the wall and arcs in; there is nothing to ramp
+through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 and
+4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
+it is the program it always was, to the byte.
 
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
@@ -493,10 +539,24 @@ mean. Cutters are drawn in the grey of what they are made of rather than in a
 colour per family; the family is in the shape of the end, which is what the
 drawings are for.
 
-**Getting to a program is a checklist.** Import a model, pull a cutter, check
-the stock, add operations, generate — ticked off as each is done, with the step
-you are on as the button that does it. It stands down once there is a program,
-and it can be folded away before that.
+**Getting to a program is a checklist.** Import a model, check the stock, propose
+the operations, generate — ticked off as each is done, with the step you are on
+as the button that does it. It stands down once there is a program, and it can be
+folded away before that.
+
+It used to have two more steps, and they were the two a newcomer stopped at: *pull
+a cutter*, which put three hundred end mills between an imported part and its
+first toolpath, and *add a setup*, which was a button with one sensible answer. An
+import now makes the setup (`startSetup` in `app/actions/files.js`) and an
+operation is given a cutter (`cutterFor` in `doc/feature-tools.js`).
+
+What keeps that honest is `tool.suggested`: a cutter this app made up says so, in
+its panel, until somebody says they have one like it. `ownsRack` counts only the
+others. As soon as there is one — pulled, built, imported or adopted — the rack is
+the user's own, and nothing is invented for it again: a proposal with no cutter in
+it says what is missing. The flag is left out of the fingerprint, with the name
+and the photograph (`TOOL_LABELS` in `app/op-status.js`), because saying "I have
+this one" does not move a path.
 
 It sits at the top of the project tree, not over the viewport. A panel that
 explains the app by covering the thing you are working on is a bad trade after
@@ -566,6 +626,24 @@ The 2026-09 speed round found most of the waiting outside the engine:
   "out of date" badge already trusted decides it, so an unchanged job
   regenerates in ~25ms instead of ~1.4s and a one-operation change waits for
   that operation alone. Paths are drawn as each job returns.
+* **Paths follow an edit.** `app/live-update.js` waits half a second after the last
+  change and asks for a *quiet* Generate: the same function, that opens nothing,
+  greys nothing out and leaves the status line to whatever the edit had to say. It
+  is one run at a time. An edit made during a run gives up the jobs it has made
+  pointless (`giveUpOutdated`), but only once they have been running for a second:
+  a strategy is one synchronous call, so giving one up means ending its worker and
+  compiling another, and a pass that takes 60ms is cheaper to finish than to stop.
+  Pressing Generate during one waits for it, which is usually most of the work it
+  would have done. Three things are left for the button: an operation whose last
+  run took more than ten seconds (`doc.took`, measured in the worker, without the
+  wait for one), one that failed or was stopped with exactly these settings, and
+  one that deducts either of those — made now, it would be stamped as current
+  against cuts nobody has computed.
+* **One gesture is one redraw.** A group of edits (`Document.group`), an undo and a
+  redo are announced once, when they are finished. Six proposed operations were
+  thirty changes, each redrawing the tree, the panel and the scene; and because a
+  group is put on the undo stack at its end, the last redraw had been told about
+  the stack before it was on it, which left Undo greyed out after an import.
 * **Posting the preview happens in a worker.** Printing and reading back a
   33,000-line program cost ~0.4s of main thread after every Generate; the
   document's toolpath store counts its own replacements (`epoch`), which is what

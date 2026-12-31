@@ -238,6 +238,12 @@ export function generateChamfer({
       ? roomOutside(offsetLoops(shadow, g.offset, tolerance),
         { regions, radius: reach.cutRadius, tolerance, notes: leadNotes })
       : null;
+    // Every edge of the pass, before any of it is cut: which one is next depends
+    // on where they all are.
+    const laps = [];
+    const spans = [];
+    const holeLaps = new Set();
+    const feedPlane = entryPlane(params, surfaceZ, z);
     for (const { loop, isHole } of [...outers, ...holes]) {
       // outward for the outline, inward for a hole: the tool always stands in
       // the air the edge faces
@@ -256,19 +262,23 @@ export function generateChamfer({
         tolerance,
         includeGrow: reach.includeGrow,
       });
-      const feedPlane = entryPlane(params, surfaceZ, z);
-      // nearest first: a chamfer round eight holes visits eight boundaries, and
-      // the order they come out of the offsetter in is not where they are
-      for (const path of orderByProximity(closed, cl.count > 0 ? lastXY(cl) : null)) {
-        if (cutChamferLoop(cl, path, z, {
-          clearanceZ, direction, isHole, lead, feedPlane, leadRoom,
-        })) cutAnything = true;
-      }
-      // What survives a region filter is an open span, not a loop — picking one
-      // face of a top breaks the outline into the part of it that face owns.
-      for (const path of orderByProximity(open, cl.count > 0 ? lastXY(cl) : null, { open: true })) {
-        if (cutChamferSpan(cl, path, z, { clearanceZ, feedPlane })) cutAnything = true;
-      }
+      laps.push(...closed);
+      if (isHole) for (const path of closed) holeLaps.add(path);
+      spans.push(...open);
+    }
+    // Nearest first: a chamfer round eight holes visits eight boundaries, and
+    // the order they come out of the offsetter in is not where they are. All of
+    // them together — put in order one edge at a time, which is what this did,
+    // there is only ever one lap to order and the holes ran in the mesh's order.
+    for (const path of orderByProximity(laps, cl.count > 0 ? lastXY(cl) : null)) {
+      if (cutChamferLoop(cl, path, z, {
+        clearanceZ, direction, isHole: holeLaps.has(path), lead, feedPlane, leadRoom,
+      })) cutAnything = true;
+    }
+    // What survives a region filter is an open span, not a loop — picking one
+    // face of a top breaks the outline into the part of it that face owns.
+    for (const path of orderByProximity(spans, cl.count > 0 ? lastXY(cl) : null, { open: true })) {
+      if (cutChamferSpan(cl, path, z, { clearanceZ, feedPlane })) cutAnything = true;
     }
   }
 

@@ -352,6 +352,7 @@ export function renderProps(container, doc, app = {}) {
     ]);
 
   if (kind === 'tool') {
+    if (item.suggested) rows.unshift(suggestedNote(doc, item, app));
     rows.unshift(toolPreviewRow(item));
     // The same checks the wizard runs while the tool is being built. They used
     // to exist only there, so every one of them could be typed into an existing
@@ -735,7 +736,7 @@ function latheToolPreviewRow(tool) {
 function speedSuggestion(doc, tool) {
   const want = suggestCutting({
     type: tool.type, diameter: tool.diameter, flutes: tool.flutes, tipAngle: tool.tipAngle,
-    material: doc.activeSetup()?.material,
+    material: doc.activeSetup()?.material, machine: doc.machineRecord() ?? undefined,
   });
   const off = (a, b) => a > 0 && b > 0 && Math.abs(a - b) / Math.max(a, b) > 0.35;
   if (!off(want.spindleRpm, tool.spindleRpm) && !off(want.feedCut, tool.feedCut)) return [];
@@ -751,6 +752,27 @@ function speedSuggestion(doc, tool) {
       }, 'use the suggested speeds'),
     }, ['Use these speeds']),
   ])];
+}
+
+/**
+ * That this cutter is the app's idea and nobody's property, and the way to say
+ * otherwise. See doc/feature-tools.js ownsRack for what saying so changes.
+ */
+function suggestedNote(doc, tool, app) {
+  return el('div', { class: 'prop-note' }, [
+    el('div', {}, ['Made up to go with an operation: check that you have one like it, or give it the '
+      + 'sizes of the one you have.']),
+    el('div', { class: 'note-actions' }, [
+      el('button', {
+        title: 'From then on an operation is given a cutter from this list, and none is made up for it',
+        onclick: () => doc.updateItem(tool, { suggested: false }, `own T${tool.number}`),
+      }, ['I have this one']),
+      el('button', {
+        title: 'Pick cutters from the library instead',
+        onclick: () => app.actions?.addToolsFromLibrary?.(),
+      }, ['Library…']),
+    ]),
+  ]);
 }
 
 /**

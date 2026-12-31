@@ -20,7 +20,10 @@ export function uid(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${(counter++).toString(36)}`;
 }
 
-export function createProject(name = 'Untitled') {
+/** What a project is called until somebody, or its first part, names it. */
+export const UNTITLED = 'Untitled';
+
+export function createProject(name = UNTITLED) {
   const machines = defaultMachines();
   return {
     version: PROJECT_VERSION,
