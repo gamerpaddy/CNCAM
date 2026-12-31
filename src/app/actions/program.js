@@ -125,6 +125,9 @@ export function makeProgramActions(ctx, space) {
       if (!tool) continue;
       out.push({
         type: previous.type, tool: structuredClone(tool), params: structuredClone(previous.params),
+        // where it was told to go, or to keep out of: a rough that was held to one
+        // region has not been round the rest of the part
+        regions: structuredClone(previous.regions),
       });
     }
     return out;

@@ -22,7 +22,7 @@
 // by the clock, than the order it was given: this never makes a program slower.
 
 import { MOVE_STRIDE, OP, FEED } from './cl.js';
-import { READS_EARLIER } from './toolpath.js';
+import { readsEarlier } from './toolpath.js';
 
 /** Hole operations, in the order a hole is made: spot, drill, then the screw or the finish. */
 const HOLE_RANK = { spot: 0, drill: 1, tap: 2, threadMill: 2, bore: 2 };
@@ -134,8 +134,8 @@ export function mustStayOrdered(a, b, { stockBottom = null, footprints }) {
   // Operations that read what came before are tied to everything around them: a
   // rest-machining pass deducts the passes above it, so a pass moved above it, or
   // below it, changes what it cuts.
-  const reads = (op) => READS_EARLIER.has(op.type) || !!op.params?.restMachining;
-  if (reads(a) || reads(b)) return 'one of them works from what the other leaves';
+  const reads = (op, other) => readsEarlier(op.type, other.type) || !!op.params?.restMachining;
+  if (reads(a, b) || reads(b, a)) return 'one of them works from what the other leaves';
   // Facing is the first thing done to the billet; roughing is judged against it.
   if (FACING.has(a.type) || FACING.has(b.type)) return 'facing first';
   // Spot, drill, then the tap or bore that follows.

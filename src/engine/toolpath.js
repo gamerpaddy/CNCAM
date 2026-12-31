@@ -202,10 +202,23 @@ function standingAboveTopZ(args) {
  *              back to where it starts (see turning.js barEndAfter)
  *   turnGroove plunges from the bar where nothing has turned the outside yet, and
  *              from the part's own surface where something has (see metalOver)
+ *   contour2d  takes only the allowance off a wall the roughing ahead of it reached,
+ *              in as few laps as the flutes allow (see contour.js roughedSkin)
  *   waterline, parallel3d, finish5   enter and link clear of the steps a roughing
  *              pass ahead of them leaves (see heights.js clearOfRoughing)
  */
-export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'turnGroove', 'waterline', 'parallel3d', 'finish5', 'pencil', 'scallop']);
+export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'turnGroove', 'contour2d', 'waterline', 'parallel3d',
+  'finish5', 'pencil', 'scallop']);
+/** …and what it looks for among them, for one that does not mind the rest. */
+const READS_ONLY = { contour2d: new Set(['adaptive', 'clear2d']) };
+
+/**
+ * Whether the path of a strategy depends on an operation of type `previous` ahead of
+ * it: whether that is part of its fingerprint, and whether the two may change places.
+ */
+export function readsEarlier(type, previous) {
+  return READS_EARLIER.has(type) && (READS_ONLY[type]?.has(previous) ?? true);
+}
 
 /**
  * The strategies whose Top Z is simply "where the cut starts" — as opposed to a

@@ -5,7 +5,7 @@
 // empty viewport will never look. This turns that into something the tree and
 // the properties panel can put in front of them.
 
-import { toolpathStats, READS_EARLIER } from '../engine/toolpath.js';
+import { toolpathStats, READS_EARLIER, readsEarlier } from '../engine/toolpath.js';
 import { machineKey } from '../engine/motion.js';
 import { deductedBefore } from '../engine/rest.js';
 import {
@@ -261,7 +261,7 @@ function earlierFingerprints(doc, op, setup) {
   const out = [];
   for (const previous of setup.operations ?? []) {
     if (previous.id === op.id) break;
-    if (!previous.enabled) continue;
+    if (!previous.enabled || !readsEarlier(op.type, previous.type)) continue;
     out.push(opFingerprint(doc, previous, setup));
   }
   return out;

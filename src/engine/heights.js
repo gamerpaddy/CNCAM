@@ -164,7 +164,7 @@ export function roughingLeftover(earlier) {
     const q = previous.params ?? {};
     // A deep adaptive level leaves a step as tall as its stepdown on every
     // slope, and then goes back up them a fraction of a diameter at a time
-    // (strategies/adaptive.js stepUpPasses) — so what stands there afterwards is
+    // (strategies/adaptive.js stepUpLevels) — so what stands there afterwards is
     // that fraction, not the stepdown. Measured on the sloped and the clamp part
     // after the default ⌀6 adaptive (12mm stepdown, 0.25D step-up): finishing
     // entered and linked 12.5mm above the surface for nothing, and at 2.5mm no

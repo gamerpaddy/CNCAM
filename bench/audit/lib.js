@@ -133,6 +133,10 @@ export class Material {
     const dy = y1 - y0;
     const lenSq = dx * dx + dy * dy;
     const plane = Math.min(z0, z1) + 1e-4;
+    // straight down is not a line to be nearest to: it leaves the hole its deep end
+    // makes. Read at its start, a plunge took nothing off until the move after it, and
+    // that move's rapid was counted as a crash into the metal.
+    const from = lenSq > 0 ? z0 : Math.min(z0, z1);
     let cells = 0;
     let depth = 0;
     let volume = 0;
@@ -145,7 +149,7 @@ export class Material {
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         const d = Math.hypot(px - (x0 + dx * t), py - (y0 + dy * t));
         if (d > radius) continue;
-        const surface = Math.max(z0 + (z1 - z0) * t + profile(d), this.floor - 1);
+        const surface = Math.max(from + (z1 - from) * t + profile(d), this.floor - 1);
         const was = this.top[row + i];
         if (was <= surface + 1e-6) continue;
         if (was > -1e8) {

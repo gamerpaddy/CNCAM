@@ -51,6 +51,14 @@ test('a pass that works from what the others left is not moved, nor is anything 
   assert.eq(names(planOrder([ops[0], ops[1], finish], OPTS)), 'a,b,f');
 });
 
+test('a contour stays behind the roughing it takes the allowance of, and is free of the rest', () => {
+  const rough = cut('r', 1, [5, 20, 15, 20], { type: 'adaptive' });
+  const around = cut('c', 2, [85, 20, 95, 20]);
+  const drill = cut('d', 1, [45, 20, 55, 20], { type: 'drill' });
+  assert.ok(mustStayOrdered(rough, around, { stockBottom: 0, footprints: new Map([['r', new Uint8Array(4)], ['c', new Uint8Array(4)]]) }));
+  assert.eq(names(planOrder([rough, around, drill], OPTS)), 'r,d,c', 'the drill is in the spindle already');
+});
+
 test('two operations that cut the same ground keep their order; the rest are still free', () => {
   // c overlaps a, so c stays after a — but b is nowhere near either
   const ops = [cut('a', 1, [5, 20, 15, 20]), cut('b', 2, [45, 20, 55, 20]), cut('c', 1, [8, 20, 18, 20])];
