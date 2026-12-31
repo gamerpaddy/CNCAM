@@ -328,7 +328,7 @@ squares over a grid of exact drop-cutter heights says which loops there are, and
 every place one crosses a grid line is closed in on by asking the drop cutter
 again. It was a silhouette offset crossed with a raster drop cutter, and a raster
 errs high by a cell times the slope: the 27° face of the slope sample came out 0.05
-to 0.07 mm proud, at any stepdown. It is 0.006 now, which is the cusp. Down a wall
+to 0.07 mm proud, at any stepdown. It is 0.007 now, which is the cusp. Down a wall
 the line is in the same place at every level, so the last answer still brackets the
 next and nothing is asked; that is most of a part and most of the time.
 
@@ -347,12 +347,15 @@ is a raster's. After a rough, minutes and median mm left on the ground it finish
 | | step-plate | hole-plate | slope | clamp1 |
 |---|---|---|---|---|
 | ball ⌀6, before | 40.7 | 30.3 | 48.4, 0.073 | 26.9 |
-| ball ⌀6, now | 9.7 | 7.1 | 28.6, 0.006 | 8.6 |
+| ball ⌀6, now | 11.5 | 7.3 | 32.1, 0.007 | 9.9 |
 | bull ⌀8, before | 42.7 | 31.8 | 56.4, 0.078 | 31.1 |
-| bull ⌀8, now | 10.6 | 7.7 | 48.9, 0.004 | 11.3 |
+| bull ⌀8, now | 9.1 | 6.1 | 47.1, 0.004 | 11.3 |
 
-With nothing roughed ahead of it a level is a full bite, so the full laps are held to
-0.05 of the diameter and no rapid goes below the top of the billet. A pass without a
+A lap a sixth of the diameter deep is light because the roughing left a skin there. So
+`standingBeside` stands the roughing cutter against the wall at the same place: where it
+did not fit, or left stairs, the laps are held to 0.05 of the diameter, and the heaviest
+stretches of the four parts are as long as they were and no heavier. With nothing roughed
+at all that is everywhere, and no rapid goes below the top of the billet. A pass without a
 `cuspHeight` — any project saved before there was one — is stepped evenly, as it was.
 
 **In what order.** The keepout only grows on the way down, so which ring is under

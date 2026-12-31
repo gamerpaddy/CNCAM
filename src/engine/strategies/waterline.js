@@ -45,7 +45,7 @@ import { createLevelContours, grownTool } from '../../geom/level-contours.js';
 import { createDropCutter } from '../../geom/drop-cutter.js';
 import { SilhouetteStack } from '../../geom/silhouette.js';
 import { computeBounds, flatLevels } from '../../geom/mesh.js';
-import { depthPasses, MAX_DEPTH_PASSES } from '../stock.js';
+import { depthLevelsFor, depthPasses, MAX_DEPTH_PASSES } from '../stock.js';
 import { applyRegionsToPaths, regionRefusal } from '../regions.js';
 import { cutLoopPass } from './contour.js';
 import { roomOutside } from '../leads.js';
@@ -197,10 +197,14 @@ export function stepFor(slope, rounding, cusp) {
  * every number of laps up to twice the fewest is tried against the ground there is,
  * weighed by its area.
  *
+ * @param light the step for ground the roughing did not get to, and
+ * @param thickAt (z) => whether a full lap at z meets any
  * @returns [{ z, over }] highest first; `over` is how coarse a step the ground has
  *   to need finer than to be cut at this height — Infinity for a full lap
  */
-function planLevels({ mesh, tool, topZ, floorZ, most, cusp, lift }) {
+function planLevels({
+  mesh, tool, topZ, floorZ, most, cusp, lift, light, thickAt,
+}) {
   const rounding = roundingOf(tool);
   const r = cuttingRadiusOf(tool);
   const floors = flatLevels(mesh)
@@ -243,6 +247,14 @@ function planLevels({ mesh, tool, topZ, floorZ, most, cusp, lift }) {
       const from = Math.max(0, Math.floor(((g.lo - bottom) / height) * bins) - 1);
       const to = Math.min(bins - 1, Math.floor(((g.hi - bottom) / height) * bins) + 1);
       for (let b = from; b <= to; b++) if (g.step < needed[b]) needed[b] = g.step;
+    }
+    // …and what a lap would meet that the roughing left standing
+    for (let k = 1; step > light * 1.001 && k <= count; k++) {
+      if (!thickAt(k === count ? bottom : top - k * step)) continue;
+      finest = Math.min(finest, light);
+      const from = Math.max(0, Math.floor((1 - k / count) * bins));
+      const to = Math.min(bins - 1, Math.ceil((1 - (k - 1) / count) * bins));
+      for (let b = from; b <= to; b++) if (light < needed[b]) needed[b] = light;
     }
     let depth = 0;
     while (depth < HALVINGS && step / 2 ** depth > finest * 1.001) depth++;
@@ -327,14 +339,18 @@ export function generateWaterline({
   const meshBottom = computeBounds(mesh.positions).min[2];
   const floorZ = Math.max(params.bottomZ, meshBottom + tolerance);
 
-  const contours = contoursFor(mesh, tool, { stockToLeave, tolerance });
+  const contours = remembered(contoursFor(mesh, tool, { stockToLeave, tolerance }));
 
+  // a level with nothing roughed ahead of it is a slot down the side of the part
+  const light = Math.max(EVEN_STEP, UNROUGHED_STEP_D * tool.diameter);
+  const thick = standingBeside(mesh, tool, earlier);
   const roughed = (earlier ?? []).some((op) => op.enabled !== false && ROUGHS.has(op.type));
   const plan = cusp > 0
     ? planLevels({
       mesh, tool, cusp, topZ: params.topZ, floorZ,
-      // a level with nothing roughed ahead of it is a slot down the side of the part
-      most: roughed ? stepdown : Math.min(stepdown, Math.max(EVEN_STEP, UNROUGHED_STEP_D * tool.diameter)),
+      most: roughed ? stepdown : Math.min(stepdown, light),
+      light,
+      thickAt: (z) => contours.at(z).some((loop) => anyPoint(loop, (x, y, nx, ny) => thick(x, y, nx, ny, z))),
       // the least a cutter may stand over a floor and have the floor not hold it up
       lift: stockToLeave + SKIN + 0.001,
     })
@@ -343,8 +359,12 @@ export function generateWaterline({
   const rounding = roundingOf(tool);
   const needs = (slope) => stepFor(slope, rounding, cusp);
   // how far a stretch nobody needs may be cut anyway, rather than lifted over: as
-  // far as the cutter gets in the time the lift takes
-  const worthLifting = Math.max(2, (HOP_SECONDS * (params.feedCut || tool.feedCut || 600)) / 60);
+  // far as the cutter gets in the time the lift takes, most of which is feeding
+  // back down through the entry gap
+  const feeds = {
+    cut: params.feedCut || tool.feedCut || 600, plunge: params.feedPlunge || tool.feedPlunge || 200,
+  };
+  const worthLifting = Math.max(2, (HOP_SECONDS + (entryGapOf(params) * 60) / feeds.plunge) * (feeds.cut / 60));
 
   const levels = [];
   for (const { z, over } of plan) {
@@ -359,7 +379,7 @@ export function generateWaterline({
       ];
       if (over < Infinity) {
         pieces = pieces.flatMap((piece) => stretches(piece, {
-          over, needs, chord: Math.sqrt(8 * rounding * cusp), rounding, z, contours, worthLifting,
+          over, needs, chord: Math.sqrt(8 * rounding * cusp), rounding, z, contours, worthLifting, thick, light,
         }));
       }
       rings.push({ z, loop, pieces, box: boxOf(loop) });
@@ -387,24 +407,25 @@ export function generateWaterline({
     // what the roughing leaves standing beside a wall, which a rapid keeps off
     skirt: Math.max(0.3, clear.leftover > 0 ? 0.5 : 0),
     mesh, tool,
-    feeds: { cut: params.feedCut || tool.feedCut || 600, plunge: params.feedPlunge || tool.feedPlunge || 200 },
+    feeds,
   });
   let cutAnything = false;
   for (const column of orderColumns(columnsOf(levels), way)) {
-    for (const { z, pieces } of column.rings) {
-      const left = pieces.slice();
-      while (left.length) {
-        const [piece] = left.splice(nearestPiece(left, way.at()), 1);
-        if (piece.closed && leading) {
-          if (cutLoopPass(cl, piece.path, z, z, {
-            clearance, direction, lead, params, leadRoom: roomOf(z),
-            crossAt: ceiling, exitAt: z, link: (a, b) => way.over(a, b, z),
-          })) cutAnything = true;
-          continue;
+    for (const strands of strandsOf(column.rings, r)) {
+      while (strands.length) {
+        const [strand] = strands.splice(nearestPiece(strands.map(([first]) => first), way.at()), 1);
+        for (const { path, closed, z } of strand) {
+          if (closed && leading) {
+            if (cutLoopPass(cl, path, z, z, {
+              clearance, direction, lead, params, leadRoom: roomOf(z),
+              crossAt: ceiling, exitAt: z, link: (p, q) => way.over(p, q, z),
+            })) cutAnything = true;
+            continue;
+          }
+          if (closed) way.lap(direction === 'climb' ? reversed(path) : path, z);
+          else way.span(path, z, direction === 'climb');
+          cutAnything = true;
         }
-        if (piece.closed) way.lap(direction === 'climb' ? reversed(piece.path) : piece.path, z);
-        else way.span(piece.path, z, direction === 'climb');
-        cutAnything = true;
       }
     }
   }
@@ -473,8 +494,101 @@ function contoursFor(mesh, tool, { stockToLeave, tolerance }) {
   };
 }
 
-/** What a lift, a crossing and a plunge back in come to when there is hardly any way to go, seconds. */
-const HOP_SECONDS = 0.8;
+/** The same answer for the same height: the plan looks at the full laps before they are cut. */
+function remembered(contours) {
+  const seen = new Map();
+  return {
+    ...contours,
+    at: (z) => {
+      if (!seen.has(z)) seen.set(z, contours.at(z));
+      return seen.get(z);
+    },
+  };
+}
+
+/** The roughing passes that go round the whole of the part. */
+const CLEARS_ALL = new Set(['adaptive', 'clear2d']);
+
+/**
+ * (x, y, nx, ny, z) => whether more than a skin stands beside a wall where the cutter
+ * comes past it at tip height z — n the way into the metal.
+ *
+ * A lap down a wall is as deep as it is because the roughing left three tenths of a
+ * millimetre there. Where its cutter did not fit — a channel its own width, an inside
+ * corner, between two bosses — it left everything, and on a stepped flank it left
+ * stairs; taken a full lap at a time those were three or four times the bite they had
+ * been. So its cutter, allowance and all, is stood against the wall at the same place,
+ * as near as it goes at this height: where it cannot stand within its own radius of
+ * here it was never here, and where what it stands on is a slope within a stair of
+ * this height, what is left of the stair is.
+ */
+function standingBeside(mesh, tool, earlier) {
+  const r = tool.diameter / 2;
+  const roughs = [];
+  for (const op of earlier ?? []) {
+    if (op.enabled === false || !CLEARS_ALL.has(op.type) || !(op.tool?.diameter > 0)) continue;
+    // held to a region, or kept off one: where it has been is not known
+    if ((op.regions?.include?.length ?? 0) + (op.regions?.avoid?.length ?? 0) > 0) continue;
+    const q = op.params ?? {};
+    const allowance = Math.max(0, q.stockToLeave ?? 0);
+    const reach = op.tool.diameter / 2 + allowance;
+    const drop = createDropCutter(mesh, { type: 'flat', diameter: 2 * reach });
+    let stairs = q.stepdown ?? 0;
+    if (op.type === 'adaptive' && q.stepUp > 0) stairs = Math.min(stairs, q.stepUp * op.tool.diameter);
+    roughs.push({
+      drop, reach: reach + 0.05, bottom: q.bottomZ ?? -Infinity, stairs, allowance,
+      levels: q.topZ > q.bottomZ && q.stepdown > 0 ? depthLevelsFor(q, mesh, op.tool) : [],
+    });
+  }
+  return (x, y, nx, ny, z) => roughs.every(({
+    drop, reach, bottom, stairs, allowance, levels,
+  }) => {
+    if (z < bottom - 0.05) return true;
+    // From beside a sheer wall out to where this cutter is all but over its edge —
+    // and a little to either side, since next to an inside corner the way straight
+    // off one wall runs along the skin on the other.
+    const aside = allowance + 0.2;
+    for (let out = reach - r; out <= reach + 1e-9; out += r / 6) {
+      let px = x - nx * out;
+      let py = y - ny * out;
+      let held = drop(px, py);
+      for (const s of [aside, -aside]) {
+        if (!(held > z + 0.05)) break;
+        px = x - nx * out - ny * s;
+        py = y - ny * out + nx * s;
+        held = drop(px, py);
+      }
+      if (held > z + 0.05) continue;
+      if (!(held + stairs > z + 0.05)) return false;
+      // on a floor it went down to it left its allowance and no stair, but not
+      // every floor is given a level: the treads of a stair are left to the next
+      return !levels.some((level) => level > held - 0.05 && level < held + allowance + 0.05)
+        || Math.abs(drop(px - nx * 0.2, py - ny * 0.2) - held) > 0.01;
+    }
+    return true;
+  });
+}
+
+/** Whether `ask(x, y, nx, ny)` is so anywhere round a loop, looked at about every millimetre; n is to its left. */
+function anyPoint(loop, ask) {
+  const pts = dense(loop, true);
+  const n = pts.length / 2;
+  let since = Infinity;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const dx = pts[j * 2] - pts[i * 2];
+    const dy = pts[j * 2 + 1] - pts[i * 2 + 1];
+    const len = Math.hypot(dx, dy);
+    since += len;
+    if (since < 1 || !(len > 1e-6)) continue;
+    since = 0;
+    if (ask(pts[i * 2], pts[i * 2 + 1], -dy / len, dx / len)) return true;
+  }
+  return false;
+}
+
+/** What a lift, a crossing and a drop come to when there is hardly any way to go, seconds. */
+const HOP_SECONDS = 0.6;
 
 /**
  * The stretches of a ring that need a level here: where the ground is such that a
@@ -491,7 +605,7 @@ const HOP_SECONDS = 0.8;
  * be more by the root of it — and less in a hollow, where the touch moves further.
  */
 function stretches({ path, closed }, {
-  over, needs, chord, rounding, z, contours, worthLifting,
+  over, needs, chord, rounding, z, contours, worthLifting, thick, light,
 }) {
   const pts = dense(path, closed);
   const n = pts.length / 2;
@@ -526,6 +640,7 @@ function stretches({ path, closed }, {
           z1 - z0 - rounding * (Math.cos(up) - Math.cos(slope)));
         step /= Math.sqrt(Math.max(1e-6, moved / cut));
       }
+      if (step > light && over > light * 1.001 && thick(x, y, nx, ny, z)) step = light;
       wanted[i] = step * 1.001 < over ? 1 : 0;
     }
     const j = i + 1 < n ? i + 1 : 0;
@@ -693,6 +808,46 @@ function onLine(loop, x, y, slack) {
     let t = lenSq > 0 ? ((x - ax) * dx + (y - ay) * dy) / lenSq : 0;
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     if (Math.abs(ax + dx * t - x) <= slack && Math.abs(ay + dy * t - y) <= slack) return true;
+  }
+  return false;
+}
+
+/**
+ * A column's pieces in batches that have to be cut one after the other, each batch
+ * as strands that need not be: the stretches of the levels between two full laps, one
+ * below another. A ring with a ramp on one side and a dome on the other has a stretch
+ * on each at every such level, and taken level by level the tool crosses the part twice
+ * for each of them.
+ */
+function* strandsOf(rings, radius) {
+  let strands = [];
+  for (const { z, pieces } of rings) {
+    const here = pieces.map((piece) => ({ ...piece, z, box: boxOf(piece.path) }));
+    const under = here.map((piece) => strands.filter((strand) => (
+      nearEachOther(strand[strand.length - 1], piece, 2 * radius))));
+    const plain = here.every(({ closed }) => !closed)
+      && under.every((found) => found.length < 2)
+      && new Set(under.flat()).size === under.flat().length;
+    // a full lap, or stretches running together or coming apart: what is above it first
+    if (!plain && strands.length) { yield strands; strands = []; }
+    here.forEach((piece, i) => {
+      const [strand] = plain ? under[i] : [];
+      if (strand) strand.push(piece); else strands.push([piece]);
+    });
+    if (here.some(({ closed }) => closed)) { yield strands; strands = []; }
+  }
+  if (strands.length) yield strands;
+}
+
+/** Whether two paths come within `reach` of each other. */
+function nearEachOther(a, b, reach) {
+  if (a.box[0] > b.box[2] + reach || b.box[0] > a.box[2] + reach
+    || a.box[1] > b.box[3] + reach || b.box[1] > a.box[3] + reach) return false;
+  const stride = (path) => Math.max(1, Math.floor(path.length / 2 / 60)) * 2;
+  for (let i = 0; i < a.path.length; i += stride(a.path)) {
+    for (let j = 0; j < b.path.length; j += stride(b.path)) {
+      if (Math.hypot(a.path[i] - b.path[j], a.path[i + 1] - b.path[j + 1]) < reach) return true;
+    }
   }
   return false;
 }

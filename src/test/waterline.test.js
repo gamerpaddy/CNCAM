@@ -234,7 +234,7 @@ test('one feature is finished before the next is begun, and nothing is lifted ov
     assert.eq(visits, 1, 'the tool goes into a pocket once and comes out when it is done');
   }
   const ups = movesOf(cl).filter(({ from, to, rapid }) => rapid && to[2] > from[2] + 1e-6).length;
-  assert.ok(ups <= 4, `${ups} lifts for the plate, the boss and their pockets`);
+  assert.ok(ups <= 8, `${ups} lifts for the plate, the boss and their pockets, a dozen levels each`);
 });
 
 test('a billet nothing has roughed is not rapided through', () => {
@@ -248,6 +248,22 @@ test('a billet nothing has roughed is not rapided through', () => {
         `a rapid from ${from.map((v) => v.toFixed(1))} to ${to.map((v) => v.toFixed(1))}`);
     }
   }
+});
+
+test('a pocket the roughing cutter did not fit is stepped down lightly, and the walls it did reach are not', () => {
+  // 6.4mm across: room for the ball, and not for the ⌀6 before it with its 0.3 all round
+  const { mesh, pocket } = makePocketBlock({ size: 40, pocketSize: 6.4, height: 14, depth: 9 });
+  const gapsOf = (levels) => levels.slice(1).map(([z], i) => levels[i][0] - z);
+  const { cl } = job(mesh, BALL);
+  // 0.4 square is all the way the ball's centre has round it, so count from the outside
+  const within = ([x, y]) => x > pocket.min[0] && x < pocket.max[0] && y > pocket.min[1] && y < pocket.max[1];
+  const zs = [...new Set(movesOf(cl).filter(({ to, rapid }) => !rapid && within(to)).map(({ to }) => Math.round(to[2] * 1000) / 1000))]
+    .sort((a, b) => b - a).filter((z) => z < 13.9);
+  const steps = zs.slice(1).map((z, i) => zs[i] - z);
+  assert.ok(zs.length > 20, `${zs.length} heights in the pocket`);
+  assert.ok(Math.max(...steps) <= 0.31, `${Math.max(...steps).toFixed(2)}mm at once into solid metal`);
+  const outside = lengthByLevel(cl, (at) => !within(at));
+  assert.ok(Math.max(...gapsOf(outside)) > 0.8, 'the outside is a skin, and taken in full laps');
 });
 
 test('a clamp is not touched, and only the ring that meets it is cut open', () => {

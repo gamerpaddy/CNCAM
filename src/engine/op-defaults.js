@@ -24,8 +24,7 @@ import { tipLengthOf } from './tool-geometry.js';
  * Strategy-specific parameter defaults.
  *
  * `stepdownD` is a multiple of the tool diameter, resolved against the assigned
- * tool; `stepdown` (mm) wins where a strategy wants an absolute number — a
- * waterline's Z spacing is a cusp-height decision, not a cutter-width one.
+ * tool; `stepdown` (mm) wins where a strategy wants an absolute number.
  */
 export const STRATEGY_DEFAULTS = {
   face: {
@@ -291,7 +290,10 @@ export const STRATEGY_DEFAULTS = {
     depth: 'bar-far',
   },
   waterline: {
-    stepdown: 1,            // the most between two laps; the cusp decides the rest
+    // The most between two laps, which is what a wall gets: there it is a load and
+    // not a cusp, a skin that deep, so it goes with the cutter. On a slope the cusp
+    // decides.
+    stepdownD: 1 / 6,
     cuspHeight: 0.01,       // what the steps down a slope may leave standing
     tolerance: 0.01,
     stockToLeave: 0,
