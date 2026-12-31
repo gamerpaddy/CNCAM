@@ -141,7 +141,7 @@ export const OP_LABELS = {
   turnFinish: 'Finish turn',
   turnGroove: 'Groove',
   turnThread: 'Thread',
-  turnDrill: 'Centre drill',
+  turnDrill: 'Drill on the axis',
   turnBore: 'Bore',
   turnPart: 'Part off',
 };
@@ -200,10 +200,12 @@ function standingAboveTopZ(args) {
  *   turnBore   starts from the hole the drill ahead of it made
  *   turnFinish comes in from clear air unless the end of the bar has been faced
  *              back to where it starts (see turning.js barEndAfter)
+ *   turnGroove plunges from the bar where nothing has turned the outside yet, and
+ *              from the part's own surface where something has (see metalOver)
  *   waterline, parallel3d, finish5   enter and link clear of the steps a roughing
  *              pass ahead of them leaves (see heights.js clearOfRoughing)
  */
-export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'waterline', 'parallel3d', 'finish5', 'pencil', 'scallop']);
+export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'turnGroove', 'waterline', 'parallel3d', 'finish5', 'pencil', 'scallop']);
 
 /**
  * The strategies whose Top Z is simply "where the cut starts" — as opposed to a

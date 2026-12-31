@@ -465,8 +465,12 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'finishPasses', label: 'Finish passes', step: 1, min: 0, max: 20,
-        ops: ['contour2d', 'clear2d', 'pocket', 'bore'],
+        ops: ['contour2d', 'clear2d', 'pocket', 'bore', 'turnBore'],
         hint: 'Extra wall passes at final depth, each taking off a share of the stock to leave',
+        hintFor: (op) => (op.type === 'turnBore'
+          ? 'Passes that follow the bore itself at its finished size, tapers and corner radii '
+            + 'included, and take off the stock to leave. A second one is a spring pass. 0 leaves it on'
+          : null),
         // Hidden when there is nothing for them to take off — but *not* when
         // some are still asked for. Taking the stock to leave back to zero used
         // to hide the field with a live value behind it, and the strategy then

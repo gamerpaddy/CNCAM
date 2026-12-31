@@ -28,6 +28,7 @@ import './edge-ops.test.js';
 import './tool-geometry.test.js';
 import './turning.test.js';
 import './lathe-tooling.test.js';
+import './turned-features.test.js';
 import './adaptive.test.js';
 import './engagement.test.js';
 import './rest.test.js';

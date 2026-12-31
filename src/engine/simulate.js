@@ -16,7 +16,7 @@ import { MOVE_STRIDE, OP, FEED, isTilted } from './cl.js';
 import { moveTimes } from './motion.js';
 import { inheritedColumns, settleThrough, cutFromSimulation } from './workpiece.js';
 import {
-  profileTable, bladeHalfWidth, threadFlankRise, bodyCylinders,
+  profileTable, bladeHalfWidth, threadFlankRise, bodyCylinders, tipLengthOf,
 } from './tool-geometry.js';
 import { isRoundStock } from './stock.js';
 import { toolShells } from './five/tilt-kernel.js';
@@ -1047,6 +1047,10 @@ export function simulateTurning({
     // The radius a drill *tool* sweeps on its ordinary moves, and zero for
     // everything else — an insert cuts with its nose, not with its shank.
     const drillR = tool?.type === 'drill' || tool?.type === 'spot' ? cycleR : 0;
+    // …and how far its point runs ahead of that. A hole is only full size behind
+    // the point: drawn flat, a centre drill's cone came out a pocket as wide as
+    // the drill, and a hole drilled to the end of the part came out through it.
+    const point = drillR > 0 ? tipLengthOf(tool) : 0;
     const d = cl.moves;
     // A synchronised pass runs at pitch × rpm, whatever the insert's feeds say;
     // the clock knows, and it is the one the estimate reads. See motion.js.
@@ -1106,11 +1110,10 @@ export function simulateTurning({
         // turret. Asking the tool first is what let a centre drill programmed
         // with a turning insert fall through to `turnCut` along X0 — an
         // external pass at radius zero, which takes the whole bar with it.
-        const took = isDrill
-          ? boreCut(surface, mask, into, step, grid, a, b, cycleR, cycleR, true, 0)
+        const took = isDrill || (internal && drillR > 0)
+          ? drillInto(surface, mask, into, step, grid, a, b, cycleR, point)
           : internal
-            ? boreCut(surface, mask, into, step, grid, a, b,
-              drillR > 0 ? drillR : nose, drillR > 0 ? drillR : half, drillR > 0, pitch, form)
+            ? boreCut(surface, mask, into, step, grid, a, b, nose, half, pitch, form)
             : turnCut(surface, mask, into, step, grid, a, b, nose, half, bar.radius, pitch, form);
         // A thread is cut a few hundredths at a time and is never deeper than
         // the V of its own insert, which is 0.87 of its pitch. A pass that takes
@@ -1317,15 +1320,47 @@ function turnCut(surface, mask, log, step, grid, p0, p1, nose, half, barRadius, 
 }
 
 /**
- * The same, from the inside: a boring bar or a drill opening the hole outward.
+ * A drill going down the axis: its own size, and a point in front of that.
+ *
+ * It only ever widens toward its shank, so what a piece of the move leaves is the
+ * drill standing at the deep end of that piece, and one pass over the cells is all
+ * of it. `r` is how far off the axis the move is, which for a drill is nothing.
+ *
+ * @param half the drill's radius
+ * @param point how far the tip runs ahead of its full size; 0 for a flat end
+ */
+function drillInto(surface, mask, log, step, grid, p0, p1, half, point) {
+  const { zMin, dz, count } = grid;
+  const tip = Math.min(p0[1], p1[1]);
+  const top = Math.max(p0[1], p1[1]);
+  const i0 = clampIndex(Math.floor((tip - dz - zMin) / dz), count);
+  const i1 = clampIndex(Math.ceil((top + point + dz - zMin) / dz), count);
+  let deepest = 0;
+  for (let i = i0; i <= i1; i++) {
+    const cell = count + i;
+    if (mask[cell] === 0) continue;
+    // a cell is the metal around its own Z, half a cell each way
+    const up = zMin + i * dz - tip;
+    if (up < (point > 0 ? 0 : -dz)) continue;
+    const width = point > 0 && up < point ? (half * up) / point : half;
+    const cutTo = Math.min(Math.max(width, p0[0], p1[0]), surface[i]);
+    const before = surface[cell];
+    if (cutTo <= before + MIN_CHANGE) continue;
+    if (cutTo - before > deepest) deepest = cutTo - before;
+    surface[cell] = cutTo;
+    log.push(step, cell, cutTo, before);
+  }
+  return deepest;
+}
+
+/**
+ * The same as turnCut, from the inside: a boring bar opening the hole outward.
  *
  * Every sign is the other way round. The bore *grows*, the tool's nose sits on
  * the far side of the surface from where an external one would, and a cell
- * already bored bigger than this pass can reach is the one to skip. A drill is
- * the degenerate case — a flat of its own radius, which is what a hole is.
+ * already bored bigger than this pass can reach is the one to skip.
  */
-function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, isDrill, pitch = 0,
-  form = NO_FORM) {
+function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, pitch = 0, form = NO_FORM) {
   const { zMin, dz, count } = grid;
   const dr = p1[0] - p0[0];
   const dZ = p1[1] - p0[1];
@@ -1349,16 +1384,12 @@ function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, isDrill, pi
       const zi = zMin + i * dz;
       const e = Math.abs(zi - z);
       let cutTo;
-      if (pitch > 0 && !isDrill) {
+      if (pitch > 0) {
         if (e > pitch / 2) continue;           // see turnCut
         cutTo = threadFloor(zi, r, pitch, -1, form);
-      } else if (form.vee && !isDrill) {
+      } else if (form.vee) {
         if (e > half) continue;
         cutTo = r - e * form.rise;
-      } else if (isDrill) {
-        // a drill cuts its own diameter for the whole length it has reached
-        if (e > dz) continue;
-        cutTo = Math.max(half, r);
       } else if (e <= half) {
         cutTo = r;
       } else if (nose > 0 && e < nose) {

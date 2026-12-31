@@ -277,7 +277,8 @@ export const STRATEGY_DEFAULTS = {
   },
   turnBore: {
     stepdown: 0.8,          // radial depth of cut, working outward
-    stockToLeave: 0.2,
+    stockToLeave: 0.2,      // what the finishing pass along the bore takes
+    finishPasses: 1,
     depth: 'bar-hole',
   },
   turnPart: {

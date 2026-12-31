@@ -255,10 +255,10 @@ neighbours everywhere, and dropping all of them is a chord.
 **Lathe turning.** A setup is milled or turned, and a turned one machines a
 *profile* rather than a solid: the largest radius at each point along the
 spindle axis, taken as the envelope of the part so a hex bar or a part with a
-flat on it still turns to the shape that contains it. Four operations — face the
-end, rough down to the profile at a constant depth of cut, one finishing pass
-offset by the insert's nose radius, and part off with pecks. The **Lathe post**
-writes `G18 G7`: X words are **diameters**.
+flat on it still turns to the shape that contains it. The outside takes four
+operations — face the end, rough down to the profile at a constant depth of cut, one
+finishing pass offset by the insert's nose radius, and part off with pecks. The
+**Lathe post** writes `G18 G7`: X words are **diameters**.
 
 That last point is the whole design. Everything inside CNCAM holds X as a
 radius, because that is what the geometry is; exactly one function doubles it,
@@ -273,10 +273,30 @@ straight down the profile cuts every face a nose radius short and every diameter
 a nose radius deep. The profile is offset along its own normal before the pass
 is emitted, and the operation says which of the two it did.
 
+**Boring** is the same two jobs from the inside: passes parallel to the axis at one
+radius each, and then one along the bore's own wall with the nose offset inward
+(`cutAlongBore`). The passes alone leave the allowance on a straight wall and a
+staircase in a taper or a corner radius, and for a long time they were all there was:
+every bore came out 0.2 mm under size with no other operation that goes inside a hole.
+A through bore runs its nose out past the far face, where the drill ahead of it went
+far enough to let it, and says how much deeper the drill has to go where it did not.
+
+**A groove whose sides are not square** is the part's own shape and is cut to it
+(`bitesDownTheSides` in `strategies/turning.js`). How deep the blade gets, centred on
+each Z, is the highest of the part under its width. Plunges go where the most is still
+standing until no more than a stair is left, the deepest first and each with one side in
+the slot before it; then the blade goes down each side once, along that same curve. A
+floor deeper than anything the part has there is a groove that is not in the model, and
+is cut square, as typed. Every plunge starts from the metal that is over it
+(`metalOver`): the bar where nothing ahead has turned the outside, or as far out as a
+roughing could get behind the widest thing it passed.
+
 Material simulation is not the milling one with different words either: a Z-up
 height grid cannot describe a spinning bar. A turned part is a *radius for every
 Z*, because every angle sees the same tool, so it gets its own model — an outer
-radius and a bore, in the same event log and the same timeline.
+radius and a bore, in the same event log and the same timeline. A drill in it has its
+point: a hole is full size only behind that, and a bar sent in as deep as the drill's
+tip is cutting solid for the last third of a diameter.
 
 **Which outline a contour follows.** The silhouette at a depth is the shadow of
 everything *above* it, so on any part whose footprint is not constant the
@@ -1208,6 +1228,18 @@ against its own idea of the answer.
   triangles, by slicing — the same way the strategies find holes, so a
   proposal is never a feature the generator cannot see. It sets no picks: an
   empty include list means "machine everything", which is what is wanted.
+- **Recognition of a turned part** (`engine/turned-features.js`). From the two
+  profiles the strategies plan from (`turningProfile`, `boreProfile`), and with
+  `enclosedRecesses` from turning itself for the grooves, for the same reason. A
+  profile is a sample every couple of hundredths, dilated by one so that no pass
+  cuts into the part, which is right for a path and wrong for a number on a drawing: a
+  3 mm groove read 2.96 wide has no 3 mm blade that fits it. So sizes are read back
+  off the mesh's own corners (`drawnSizes`). The order is a turner's: the hole is
+  drilled while the bar is stiff, roughing before boring, grooves before the finishing
+  pass that has to cross them, parting off last. An operation added by hand to a program
+  that parts off goes in front of that. One blade does the grooves and the parting where
+  one fits, because every other blade is a tool change. `turned-features.test.js` makes
+  every plan and lays the simulated bar against the part.
 - **Pencil and scallop** (`strategies/pencil.js`, `scallop.js`, on
   `prepareFinish` in `parallel3d.js`). The residue a ball leaves is the *lowest*
   its underside reaches over every position that covers a cell (a minimum, not a

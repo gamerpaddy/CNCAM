@@ -11,6 +11,7 @@ import {
   defaultsForType, suggestCutting, suggestName, machineCanHold,
 } from './tool-library.js';
 import { MILL_SIZES } from '../engine/features.js';
+import { BORING_BARS, BAR_OVERHANG, boringBarFor } from '../engine/turned-features.js';
 import { suitsStrategy } from '../engine/tool-match.js';
 
 const DIAMETER_MATCH = 0.05;
@@ -53,12 +54,17 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   const milling = tools.filter((t) => ['flat', 'bull', 'face', 'ball', 'drill', 'spot', 'tap', 'chamfer', 'threadmill'].includes(t.type));
   const pick = (list, by) => list.sort(by)[0] ?? null;
   const found = (tool) => ({ tool, created: false, note: 'in the rack' });
-  const made = (type, over) => ({ tool: build(type, over, tools, { material, machine }), created: true, note: 'new' });
+  const made = (type, over) => ({
+    tool: build(type, over, tools, { material, machine, workDiameter: spec.workDiameter }), created: true, note: 'new',
+  });
   const none = (what) => ({ tool: null, created: false, note: 'not in your tools', missing: what });
 
+  if (LATHE_FAMILIES.has(spec.family)) return latheToolFor(spec, tools, { rackOnly, found, made, none });
   if (spec.family === 'drill') {
-    const have = milling.find((t) => t.type === 'drill' && !(t.tipAngle > 0 && t.tipAngle <= 100)
-      && Math.abs(t.diameter - spec.diameter) <= DIAMETER_MATCH);
+    const drills = milling.filter((t) => t.type === 'drill' && !(t.tipAngle > 0 && t.tipAngle <= 100));
+    const have = drills.find((t) => Math.abs(t.diameter - spec.diameter) <= DIAMETER_MATCH)
+      // opening a hole that is bored after: any drill that leaves the bar room
+      ?? (spec.orUnder ? pick(drills.filter((t) => t.diameter < spec.diameter && t.diameter >= spec.atLeast), (a, b) => b.diameter - a.diameter) : null);
     if (have) return found(have);
     return rackOnly ? none(`a ⌀${spec.diameter} drill`) : made('drill', { diameter: spec.diameter });
   }
@@ -107,15 +113,93 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   return made('flat', { diameter: millSizeFor(limit === Infinity ? 12 : limit) });
 }
 
+const LATHE_FAMILIES = new Set(['turning', 'boring', 'parting', 'threading']);
+
+/** Which insert shapes turn a profile and which take a roughing cut, best first. */
+const FINISHING_SHAPES = 'DVTCWSR';
+const ROUGHING_SHAPES = 'CWSTDRV';
+
+/**
+ * The lathe's half of toolForSpec. What a lathe tool is chosen by is not a diameter:
+ * an insert by its shape and nose, a bar by the hole it goes down and how far, a
+ * blade by its width and how far it stands out.
+ */
+function latheToolFor(spec, tools, { rackOnly, found, made, none }) {
+  const have = tools.filter((t) => t.type === spec.family);
+  const best = (list, cost) => list.map((t) => [cost(t), t]).sort((a, b) => a[0] - b[0])[0]?.[1] ?? null;
+  const reachOf = (t) => (t.maxDepth > 0 ? t.maxDepth : Infinity);
+
+  if (spec.family === 'turning') {
+    const finishing = spec.role === 'finish';
+    const shapes = finishing ? FINISHING_SHAPES : ROUGHING_SHAPES;
+    const rank = (t) => {
+      const i = shapes.indexOf(t.insert ?? 'C');
+      return i < 0 ? shapes.length : i;
+    };
+    // A made-up rougher is a rougher: the finishing pass gets an insert of its own
+    // while nobody has chosen any, and is held to what there is once somebody has.
+    const usable = have.filter((t) => t.hand !== 'L' && (rackOnly || !finishing || (t.noseRadius ?? 0) <= 0.5));
+    const tool = best(usable, (t) => rank(t) + Math.abs((t.noseRadius ?? 0) - (finishing ? 0.4 : 0.8)) * 4);
+    if (tool) return found(tool);
+    if (rackOnly) return none('a right-hand turning insert');
+    return finishing
+      ? made('turning', { insert: 'D', insertCode: 'DCMT11T304', insertIc: 9.525, diameter: 9.525, noseRadius: 0.4, leadAngle: 93 })
+      : made('turning', { insert: 'C', insertCode: 'CNMG120408', insertIc: 12.7, diameter: 12.7, noseRadius: 0.8, leadAngle: 95 });
+  }
+
+  if (spec.family === 'boring') {
+    const fits = have.filter((t) => (t.minBore > 0 ? t.minBore : t.diameter * 1.3) <= spec.maxBore + 0.01);
+    const tool = best(fits.filter((t) => reachOf(t) >= spec.reach - 1e-6), (t) => -t.diameter);
+    if (tool) return found(tool);
+    if (rackOnly) {
+      return none(`a boring bar for a ⌀${trim(spec.maxBore)} hole that reaches ${trim(spec.reach)} mm`);
+    }
+    const [diameter, minBore] = boringBarFor(spec.maxBore) ?? BORING_BARS[0];
+    return made('boring', {
+      insert: 'C', insertCode: diameter < 12 ? 'CCMT040204' : 'CCMT060204', insertIc: diameter < 12 ? 4.76 : 6.35,
+      diameter, minBore, noseRadius: 0.4, maxDepth: Math.max(diameter * BAR_OVERHANG, Math.ceil(spec.reach)),
+    });
+  }
+
+  if (spec.family === 'parting') {
+    // The widest that goes in, which is the stiffest; `reach` is how far it has to.
+    // One for the inside of a hole is a tool of its own, and goes down that hole.
+    const inside = !!spec.internal;
+    const tool = best(have.filter((t) => (t.bladeWidth || t.diameter) <= spec.maxWidth + 0.005
+      && (inside ? t.minBore > 0 && t.minBore <= spec.hole + 0.01 : !(t.minBore > 0))
+      && reachOf(t) >= spec.reach - 1e-6), (t) => -(t.bladeWidth || t.diameter));
+    if (tool) return found(tool);
+    if (rackOnly) {
+      return none(`${inside ? `an internal grooving blade for a ⌀${trim(spec.hole)} hole,` : 'a blade'} `
+        + `${trim(spec.maxWidth)} mm wide or under, that reaches ${trim(spec.reach)} mm`);
+    }
+    return made('parting', {
+      bladeWidth: spec.width, diameter: spec.width,
+      ...(inside
+        ? { minBore: Math.max(1, Math.floor(spec.hole)), maxDepth: Math.max(3, Math.ceil(spec.makeReach + 1)) }
+        : { maxDepth: Math.max(6, Math.ceil(spec.makeReach + 1)) }),
+    });
+  }
+
+  const tool = best(have.filter((t) => !(t.minBore > 0)), () => 0);
+  if (tool) return found(tool);
+  return rackOnly ? none('a threading insert') : made('threading', { bladeWidth: 1.5 });
+}
+
+const trim = (v) => `${Math.round(v * 10) / 10}`;
+
 /**
  * A tool of this family and size with speeds for the material and the machine,
  * numbered clear of the rack.
+ *
+ * @param options.workDiameter on a lathe, what is spinning: the speed is the bar's
  */
-function build(type, over, tools, { material, machine } = {}) {
+function build(type, over, tools, { material, machine, workDiameter } = {}) {
   const tool = createTool(type);
   Object.assign(tool, defaultsForType(type, over), over);
   const cut = suggestCutting({
     type, diameter: tool.diameter, tipAngle: tool.tipAngle, pitch: tool.pitch, material, machine,
+    noseRadius: tool.noseRadius, ...(workDiameter > 0 ? { workDiameter } : {}),
   });
   Object.assign(tool, cut);
   tool.number = tools.reduce((n, t) => Math.max(n, t.number ?? 0), 0) + 1;
@@ -175,7 +259,8 @@ const USUAL = {
  * @returns { tool, created }, or null for a strategy that holds no cutter
  */
 export function cutterFor(type, tools, { material, machine, proposals = [] } = {}) {
-  const wanted = proposals.find((p) => p.opType === type);
+  // (a centre drill is a drilling operation too, and not the one somebody means)
+  const wanted = proposals.find((p) => p.opType === type && !p.helper);
   if (wanted) {
     const { tool, created } = toolForSpec(wanted.toolSpec, tools, { material, machine, rackOnly: false });
     return { tool, created };

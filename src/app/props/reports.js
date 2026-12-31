@@ -11,7 +11,7 @@ import { el } from '../layout.js';
 import { plural, pluralEs } from '../../engine/text.js';
 import { cuttingReport } from '../../engine/cutting.js';
 import { cutCheck } from '../../engine/cut-check.js';
-import { isRoundStock } from '../../engine/stock.js';
+import { barDiameter } from '../../engine/stock.js';
 import { chamferGeometry, maxWidthFor } from '../../engine/strategies/chamfer.js';
 import { tipAngleOf } from '../../engine/tool-geometry.js';
 import { grooveGeometry } from '../../engine/strategies/engrave.js';
@@ -174,7 +174,7 @@ export function cuttingReportRow(doc, op, app = null) {
   const tool = doc.project.tools.find((t) => t.id === op.toolId);
   const setup = doc.findSetupOf(op.id);
   const stock = setup?.stock;
-  const workDiameter = isRoundStock(stock) ? (stock.cylinder?.diameter ?? 0) : 0;
+  const workDiameter = barDiameter(stock);
   const report = cuttingReport(op, tool, { workDiameter });
   if (!report) return el('div', { class: 'prop-note' }, ['Assign a tool to see cutting speeds.']);
 
@@ -366,7 +366,11 @@ export function turnReportRow(doc, op) {
     lines.push(['Depth of cut', `${p.stepdown} mm on radius = ${(p.stepdown * 2).toFixed(2)} mm on ⌀`]);
   }
   if (op.type === 'turnFinish') lines.push(['Passes', 'one, down the whole profile']);
-  if (op.type === 'turnRough' || op.type === 'turnFinish' || op.type === 'turnBore') {
+  if (op.type === 'turnBore' && p.finishPasses > 0) {
+    lines.push(['Leaves', p.stockToLeave > 0
+      ? `nothing — ${plural(p.finishPasses, 'finishing pass')} along the bore ${p.finishPasses === 1 ? 'takes' : 'take'} the last ${p.stockToLeave} mm`
+      : 'nothing — it is bored to size']);
+  } else if (op.type === 'turnRough' || op.type === 'turnFinish' || op.type === 'turnBore') {
     lines.push(['Leaves', `${p.stockToLeave ?? 0} mm on radius = ${((p.stockToLeave ?? 0) * 2).toFixed(2)} mm on ⌀`]);
   }
   if (op.type === 'turnPart') {

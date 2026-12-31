@@ -1375,7 +1375,7 @@ test('boring gives every step of a bore a pass of its own', () => {
   const part = makeRevolved([[6, 0], [22, 0], [22, 50], [15, 50], [15, 40], [10, 40],
     [10, 20], [6, 20], [6, 0]]);
   const bore = turnOp('turnBore', 'S08K CCMT 04 bar ⌀8', 1, part, tubeStock(45, 12, 51),
-    { bottomZ: 20 });
+    { bottomZ: 20, finishPasses: 0 });
   const { bore: hole } = runJob({ radius: 22.5, innerRadius: 6, zMin: 0, zMax: 51 }, [bore]);
   for (const [z, want] of [[45, 15 - 0.2], [30, 10 - 0.2]]) {
     assert.ok(Math.abs(hole(z) - want) < 0.05,
@@ -1392,9 +1392,75 @@ test('boring says what it reached, and names the groove it cannot', () => {
   const { cl } = turnOp('turnBore', 'S08K CCMT 04 bar ⌀8', 1, part, tubeStock(45, 12, 51),
     { bottomZ: 20 });
   const said = cl.notes.map((n) => n.text).join(' | ');
-  assert.ok(/to ⌀19\.60/.test(said), `the passes reach ⌀19.60: ${said}`);
-  assert.ok(!/⌀22\.60/.test(said), `and do not claim the groove: ${said}`);
+  assert.ok(/to ⌀20\.00/.test(said), `the passes reach ⌀20.00: ${said}`);
+  assert.ok(!/to ⌀2[23]/.test(said), `and do not claim the groove: ${said}`);
   assert.ok(/⌀23\.00 at Z26\.50 is not bored/.test(said), `and name it: ${said}`);
+});
+
+test('a bore comes out at its drawn size: taper, corner radius, shoulder and all', () => {
+  // Every pass was parallel to the axis and stopped the stock to leave short, and
+  // no other operation goes inside a hole: 0.2mm stayed on each wall of every bore
+  // the app cut, and a taper was left as a flight of steps.
+  const corner = Array.from({ length: 9 }, (_, i) => {
+    const a = ((i / 8) * Math.PI) / 2;
+    return [8 - (1 - Math.cos(a)), 21 - Math.sin(a)];
+  });
+  const part = makeRevolved([[6, 0], [22, 0], [22, 50], [10, 50], [8, 40], [8, 21], ...corner,
+    [6, 20], [6, 0]]);
+  const stock = tubeStock(45, 12, 51);
+  const cut = (finishPasses) => {
+    const op = turnOp('turnBore', 'S08K CCMT 04 bar ⌀8', 1, part, stock, { bottomZ: 20, finishPasses });
+    return { ...op, ...runJob({ radius: 22.5, innerRadius: 6, zMin: 0, zMax: 50 }, [op]) };
+  };
+  const { bore: hole, sim, cl } = cut(1);
+  assert.eq(sim.rapidCut.count, 0, `${sim.rapidCut.count} rapids through metal`);
+  for (const [z, want] of [[48, 9.6], [44, 8.8], [41, 8.2], [35, 8], [24, 8]]) {
+    assert.ok(Math.abs(hole(z) - want) < 0.03,
+      `at Z${z} the bore is ⌀${(2 * hole(z)).toFixed(3)}, drawn ⌀${(2 * want).toFixed(3)}`);
+  }
+  // the shoulder: at its face, and the hole behind it untouched
+  assert.ok(hole(20.1) > 7 && hole(19.9) < 6.01, `the shoulder is at ${hole(20.1).toFixed(2)} / ${hole(19.9).toFixed(2)}`);
+  assert.ok(/1 finishing pass along the bore/.test(cl.notes.map((n) => n.text).join(' ')), 'and says so');
+  // …and asked for none, it leaves what it was told to leave
+  const left = cut(0);
+  assert.ok(Math.abs(left.bore(30) - 7.8) < 0.03, `with no finishing pass ⌀${(2 * left.bore(30)).toFixed(2)}`);
+  // two are the same path twice
+  assert.ok(cut(2).cl.count > cl.count, 'a second one is a spring pass');
+});
+
+test('a hole that goes through is bored through', () => {
+  // The bar stopped with the front of its nose at the part's last face, so the
+  // round of the nose left a ring there as thick as all that had been bored, which
+  // the parting blade then left on the part.
+  const part = makeRevolved([[8, 0], [22, 0], [22, 30], [8, 30], [8, 0]]);
+  const stock = tubeStock(45, 12, 45);
+  stock.min[2] = -14;
+  stock.max[2] = 31;
+  const op = turnOp('turnBore', 'S08K CCMT 04 bar ⌀8', 1, part, stock, { bottomZ: 0 });
+  const { bore: hole } = runJob({ radius: 22.5, innerRadius: 6, zMin: -14, zMax: 30 }, [op]);
+  assert.ok(Math.abs(hole(0.05) - 8) < 0.03, `at the far face the bore is ⌀${(2 * hole(0.05)).toFixed(2)}`);
+  assert.ok(hole(-1.5) < 6.01, 'and the bar behind the part is left alone');
+
+  // Behind a drill that stops at the face there is solid metal in the way of the
+  // bar, so it stops too, and says how much deeper the drill has to go.
+  const bar = { kind: 'cylinder', min: [-22.5, -22.5, -14], max: [22.5, 22.5, 30],
+    cylinder: { diameter: 45, innerDiameter: 0, height: 44, center: [0, 0] } };
+  const boreTool = tool('S08K CCMT 04 bar ⌀8', 2);
+  const drilled = (bottomZ) => generateToolpath({
+    type: 'turnBore', tool: boreTool, stock: bar, mesh: part, fixtures: [],
+    params: { ...createOperation('turnBore').params, topZ: 30, bottomZ: 0, stepdown: 0.8, finishPasses: 1, stockToLeave: 0.2 },
+    earlier: [{ type: 'turnDrill', tool: tool('10mm drill', 3), params: { topZ: 30, bottomZ } }],
+  });
+  const lowest = (cl) => {
+    let z = Infinity;
+    eachMove(cl, (_, __, ___, at) => { z = Math.min(z, at); });
+    return z;
+  };
+  assert.ok(lowest(drilled(-6)) < 0, 'drilled past the end, it goes past the end');
+  const short = drilled(-3.1);
+  assert.ok(lowest(short) >= 0.39, `behind a drill that stops at the face it went to Z${lowest(short).toFixed(2)}`);
+  assert.ok(short.notes.some((n) => n.level === 'warn' && /drill 0\.\d+mm deeper/.test(n.text)),
+    short.notes.map((n) => n.text).join(' | '));
 });
 
 test('boring and grooving in a tube start inside the hole, and nothing rapids into it', () => {
@@ -1625,7 +1691,9 @@ test('boring starts from the hole the drill ahead of it made, not the one it gue
     const op = createOperation('turnBore');
     Object.assign(op.params, defaultParamsFor('turnBore', {
       stock, modelBounds: { min: [0, 0, 0], max: [0, 0, 50] }, tool: boreTool,
-    }), { bottomZ: 0 });
+    // the levels alone: a finishing pass faces the shoulders, a few tenths along the
+    // bar and as far across as the shoulder is wide
+    }), { bottomZ: 0, finishPasses: 0 });
     return { cl: generateToolpath({
       type: 'turnBore', params: op.params, tool: boreTool, stock, mesh: part, fixtures: [], earlier: given,
     }), tool: boreTool };

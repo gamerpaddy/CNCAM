@@ -633,7 +633,9 @@ export function describeIntent(op, tool) {
     case 'turnBore':
       return `Bores from Z${p.topZ} in to Z${p.bottomZ} at ${mm(p.stepdown ?? 0.8)} per pass, `
         + `working outward from ${p.boreStartRadius > 0 ? `⌀${p.boreStartRadius * 2}` : 'the existing hole'}`
-        + `, leaving ${mm(p.stockToLeave ?? 0)} on.`;
+        + (p.finishPasses > 0
+          ? `, then along the bore to finished size${p.stockToLeave > 0 ? `, taking the last ${mm(p.stockToLeave)}` : ''}.`
+          : `, leaving ${mm(p.stockToLeave ?? 0)} on.`);
     case 'turnPart':
       return `Parts off at Z${p.bottomZ}, down to ⌀${(p.partOffRadius ?? 0) * 2}`
         + (p.peck > 0 ? `, pecking ${mm(p.peck)} at a time.` : ' in one plunge.');

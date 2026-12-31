@@ -32,6 +32,11 @@ export function isRoundStock(stock) {
   return !!stock && ROUND_STOCK_KINDS.includes(stock.kind);
 }
 
+/** The diameter of a bar, which is what a lathe's speeds go by; 0 for a billet. */
+export function barDiameter(stock) {
+  return isRoundStock(stock) ? (stock.cylinder?.diameter ?? 0) : 0;
+}
+
 export function createStock(kind = 'box-margin') {
   return {
     kind,
