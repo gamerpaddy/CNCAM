@@ -15,13 +15,14 @@ import {
 import { createFixture, chuckFixtureFor, fitChuckToStock } from '../../engine/fixtures.js';
 import { activeMachine } from '../../doc/machines.js';
 import { DEFAULT_ENTRY_GAP } from '../../engine/heights.js';
-import { pickToolFor } from '../../engine/tool-match.js';
+import { pickToolFor, suitsStrategy } from '../../engine/tool-match.js';
 import { drillOversize } from '../../engine/lathe.js';
 import { tipLengthOf } from '../../engine/tool-geometry.js';
 import { getSetting } from '../settings.js';
 import { planOrder } from '../../engine/order.js';
 import { recogniseFeatures } from '../../engine/features.js';
-import { toolForSpec } from '../../doc/feature-tools.js';
+import { toolForSpec, cutterFor, ownsRack } from '../../doc/feature-tools.js';
+import { speedFixes } from '../../doc/machine-fit.js';
 import { mergeMeshes, computeBounds } from '../../geom/mesh.js';
 import { showOrderPlan, showFeaturePlan, showArrayDialog } from '../workflow-tools.js';
 import { openStrategyPicker } from '../strategy-picker.js';
@@ -104,21 +105,25 @@ export function makeEditActions(ctx, space) {
    * stock and the model, and stepping taken from what the strategy is for and
    * how big the cutter is. A default that has to be corrected before the first
    * generate is not a default, it is homework.
+   *
+   * @param options.tool the cutter to give it, when that has been decided
    */
-  function addOperationTo(setup, type = null) {
+  function addOperationTo(setup, type = null, { tool: given = null } = {}) {
     // eslint-disable-next-line no-param-reassign
     type ??= (setup.mode ?? 'mill') === 'turn' ? 'turnRough' : 'contour2d';
     const op = createOperation(type);
     // and holding a cutter that can do the job: a chamfer born holding a flat
     // end mill cannot cut at all, which is a mistake to find rather than a
-    // default (see engine/tool-match.js)
-    let tool = pickToolFor(type, doc.project.tools);
+    // default (see engine/tool-match.js). A rack nobody has filled holds none, so
+    // one is made for it (doc/feature-tools.js cutterFor).
+    const suggested = given ?? suggestedCutter(setup, type);
+    let tool = suggested ?? pickToolFor(type, doc.project.tools);
     const { stock } = resolveSetupSpace(setup);
     const defaults = (cutter) => defaultParamsFor(type, {
       stock, modelBounds: setupModelBounds(setup), tool: cutter, boreBottomZ: setupBoreBottom(setup),
     });
     let params = defaults(tool);
-    if (type === 'turnDrill') {
+    if (type === 'turnDrill' && !suggested) {
       const fitting = drillThatFits(setup, params);
       if (fitting && fitting !== tool) {
         tool = fitting;
@@ -128,12 +133,50 @@ export function makeEditActions(ctx, space) {
     op.toolId = tool?.id ?? null;
     Object.assign(op.params, params, clearOfRoughing(setup, op, type, params));
     op.name = uniqueOpName(setup, OP_LABELS[type] ?? type);
-    doc.addOperation(setup, op);
+    const made = !!tool && !doc.project.tools.includes(tool);
+    doc.group('add operation', () => {
+      if (made) doc.addTool(tool);
+      doc.addOperation(setup, op);
+    });
     doc.select('op', op.id);
     if (type === 'command') ctx.ui.setStatus(`Added ${op.name} — type the lines it writes`);
     else if (!op.toolId) ctx.ui.setStatus(noToolYet(op), true);
-    else ctx.ui.setStatus(`Added ${op.name} with T${tool.number} ${tool.name}`);
+    else {
+      ctx.ui.setStatus(`Added ${op.name} with ${made ? 'a new cutter, ' : ''}T${tool.number} ${tool.name}`
+        + (made ? ` — change it in the Tool row if you have another` : ''));
+    }
     return op;
+  }
+
+  /**
+   * The cutter for a new operation while the rack is one nobody has filled: made to
+   * suit the part, or one made earlier that does. Null once the rack is the user's
+   * own, where `pickToolFor` chooses out of what is there and nothing is invented.
+   */
+  function suggestedCutter(setup, type) {
+    const mode = setup.mode ?? 'mill';
+    if (type === 'command' || ownsRack(doc.project.tools, mode)) return null;
+    return cutterFor(type, doc.project.tools, {
+      material: setup.material,
+      machine: activeMachine(doc.project, mode),
+      proposals: mode === 'mill' ? readPart(setup)?.proposals : [],
+    })?.tool ?? null;
+  }
+
+  /**
+   * What is on the part this setup machines and what the setup does not do about it
+   * yet (engine/features.js), or null when there is no part.
+   */
+  function readPart(setup) {
+    const { meshes, stock } = resolveSetupSpace(setup);
+    if (!meshes.length) return null;
+    // what the setup already does, so that it is not proposed a second time
+    const existing = setup.operations.filter((o) => o.enabled !== false).map((o) => ({
+      type: o.type,
+      toolDiameter: doc.project.tools.find((t) => t.id === o.toolId)?.diameter ?? 0,
+      restricted: (o.regions?.include?.length ?? 0) > 0,
+    }));
+    return recogniseFeatures(mergeMeshes(meshes), { stock, existing });
   }
 
   /**
@@ -222,7 +265,12 @@ export function makeEditActions(ctx, space) {
    */
   function retypeOperation(op, type) {
     const setup = doc.findSetupOf(op.id);
-    const tool = doc.project.tools.find((t) => t.id === op.toolId);
+    const holding = doc.project.tools.find((t) => t.id === op.toolId);
+    // A cutter that was made up for the old strategy goes with it: a ⌀12 end mill
+    // nobody chose is no reason to finish a curved surface in steps.
+    const suggested = setup && (!holding || (holding.suggested && !suitsStrategy(type, holding)))
+      ? suggestedCutter(setup, type) : null;
+    const tool = suggested ?? holding;
     const params = retypeParams(type, op.params, { tool, from: op.type });
     if (setup && depthMeaningDiffers(op.type, type)) {
       const { stock } = resolveSetupSpace(setup);
@@ -245,6 +293,7 @@ export function makeEditActions(ctx, space) {
     // A command holds no cutter, and an operation that was one has none to
     // bring — so the tool goes with the change in either direction.
     if (type === 'command') patch.toolId = null;
+    else if (suggested) patch.toolId = suggested.id;
     else if (op.type === 'command' || !op.toolId) {
       patch.toolId = pickToolFor(type, doc.project.tools)?.id ?? null;
     }
@@ -252,8 +301,12 @@ export function makeEditActions(ctx, space) {
     if (setup && isAutoName(op.name, op.type)) {
       patch.name = uniqueOpName(setup, label, op.id);
     }
-    doc.updateItem(op, patch, 'change strategy');
-    ctx.ui.setStatus(`Strategy set to ${label} — stepping reset to suit it`);
+    doc.group('change strategy', () => {
+      if (suggested && !doc.project.tools.includes(suggested)) doc.addTool(suggested);
+      doc.updateItem(op, patch, 'change strategy');
+    });
+    ctx.ui.setStatus(`Strategy set to ${label} — stepping reset to suit it`
+      + (suggested ? `, holding T${suggested.number} ${suggested.name}` : ''));
   }
 
   /**
@@ -404,31 +457,26 @@ export function makeEditActions(ctx, space) {
    * Proposed, not added: the checklist is the user's, and Apply adds what is
    * ticked as one undo step, making any cutter the rack does not have.
    */
-  function proposeOperations(setup = doc.activeSetup()) {
-    if (!setup) return ctx.ui.setStatus('Add a setup first', true);
+  function proposeOperations(into = null) {
+    const setup = into ?? doc.activeSetup() ?? (doc.project.models.length ? ensureSetup() : null);
+    if (!setup) return ctx.ui.setStatus('Import a model first: there is no part to read', true);
     if ((setup.mode ?? 'mill') === 'turn') {
       return ctx.ui.setStatus('Operations are proposed for a milled part; a lathe job is a profile and a sequence you choose', true);
     }
-    const { meshes, stock } = resolveSetupSpace(setup);
-    if (!meshes.length) return ctx.ui.setStatus('Import a model first: there is no part to read', true);
-    // what the setup already does, so that it is not proposed a second time
-    const existing = setup.operations.filter((o) => o.enabled !== false).map((o) => ({
-      type: o.type,
-      toolDiameter: doc.project.tools.find((t) => t.id === o.toolId)?.diameter ?? 0,
-      restricted: (o.regions?.include?.length ?? 0) > 0,
-    }));
-    const result = recogniseFeatures(mergeMeshes(meshes), { stock, existing });
-    // A project with tools of its own is held to them: nothing is made for it, and
-    // a proposal with no cutter in the rack says so and is left unticked. One with
-    // an empty rack gets cutters made. Decided once, before any are made, so that
-    // the first new drill does not turn the rest of the proposals rack-only.
-    const rackOnly = doc.project.tools.length > 0;
+    const result = readPart(setup);
+    if (!result) return ctx.ui.setStatus('Import a model first: there is no part to read', true);
+    // A rack that is the user's own is held to: nothing is made for it, and a
+    // proposal with no cutter in it says so and is left unticked. One nobody has
+    // filled gets cutters made. Decided once, before any are made, so that the
+    // answer is the same for the first proposal and the last.
+    const rackOnly = ownsRack(doc.project.tools, 'mill');
+    const cutters = { material: setup.material, machine: activeMachine(doc.project, 'mill'), rackOnly };
     // the cutter each would get, with the ones it would have to make counted into
     // the rack as it goes, so two new drills do not both claim the same number
     const preview = () => {
       let rack = [...doc.project.tools];
       return (proposal) => {
-        const got = toolForSpec(proposal.toolSpec, rack, { material: setup.material, rackOnly });
+        const got = toolForSpec(proposal.toolSpec, rack, cutters);
         if (got.created) rack = [...rack, got.tool];
         return got;
       };
@@ -444,19 +492,32 @@ export function makeEditActions(ctx, space) {
         doc.group('add recognised features', () => {
           for (const p of result.proposals) {
             if (!ids.includes(p.id)) continue;
-            const got = toolForSpec(p.toolSpec, doc.project.tools, { material: setup.material, rackOnly });
+            const got = toolForSpec(p.toolSpec, doc.project.tools, cutters);
             if (!got.tool) { skipped++; continue; }
             if (got.created) doc.addTool(got.tool);
-            const op = addOperationTo(setup, p.opType);
-            assignTool(op, got.tool.id);
+            const op = addOperationTo(setup, p.opType, { tool: got.tool });
             if (Object.keys(p.params).length) doc.updateItem(op.params, p.params, `${p.opType} for the recognised feature`);
             added++;
           }
         });
-        ctx.ui.setStatus(`${plural(added, 'operation')} added to ${setup.name} - Generate, and read each toolpath. Ctrl+Z takes them all back`
+        ctx.ui.setStatus(`${plural(added, 'operation')} added to ${setup.name} — read each toolpath before it is cut. Ctrl+Z takes them all back`
           + (skipped ? `. ${plural(skipped, 'operation')} left out: no cutter for it in your tools` : ''));
       },
     });
+  }
+
+  /**
+   * Bring every operation of a setup inside the machine's spindle and feed limits,
+   * at the chip each was taking — see doc/machine-fit.js. One undo step.
+   */
+  function fitSpeeds(setup = doc.activeSetup()) {
+    const machine = activeMachine(doc.project, setup?.mode ?? 'mill');
+    const fixes = speedFixes(setup, doc.project.tools, machine);
+    if (!fixes.length) return ctx.ui.setStatus('Every operation already runs inside what the machine can do');
+    doc.group(`speeds for ${machine.name}`, () => {
+      for (const { item, patch } of fixes) doc.updateItem(item, patch, 'speeds for the machine');
+    });
+    return ctx.ui.setStatus(`${fixes.map((f) => f.label).join('; ')} — the chip stays what it was`);
   }
 
   /**
@@ -615,6 +676,7 @@ export function makeEditActions(ctx, space) {
     reorderOperation,
     optimiseOrder,
     proposeOperations,
+    fitSpeeds,
     arrayParts,
     deleteItem,
     deleteSelected,

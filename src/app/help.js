@@ -26,21 +26,26 @@ const WORKFLOW = [
     + 'Models in the tree, Ctrl+I, or drop the file on the window. A .dxf comes in '
     + 'the same way and lands as a *drawing* on the stock — curves to engrave rather '
     + 'than a solid to machine.'],
-  ['Pull the cutters', 'Tools… on the toolbar, or Library beside Tools in the tree; '
-    + 'New builds one that is not in it. Every cutter is drawn to scale, so a bull '
+  ['Check the setup it came in', 'The part arrives in one, with a billet round it. '
+    + 'Raw stock as a size, how the part is fixtured, where the '
+    + 'controller\'s zero sits, and any clamps the tool has to keep out of — '
+    + 'Clamp… under the setup in the tree.'],
+  ['Pull the cutters you have', 'Tools… on the toolbar, or Library beside Tools in the '
+    + 'tree; New builds one that is not in it. With none of your own in the list a cutter '
+    + 'is made up for each operation, and says so until you say you have one like it. '
+    + 'Every cutter is drawn to scale, so a bull '
     + 'nose and a ball are told apart by shape. A lathe shows lathe tooling and '
     + 'a mill shows end mills; drills and centre drills are in both. Cutters sit '
     + 'in catalogues — two built in, plus any of your own, which can be exported '
     + 'to a file and imported anywhere.'],
-  ['Describe the setup', 'Raw stock as a size, how the part is fixtured, where the '
-    + 'controller\'s zero sits, and any clamps the tool has to keep out of — '
-    + 'Clamp… under the setup in the tree.'],
-  ['Add operations, in machining order', 'A, or Operation… under the setup. '
+  ['Add operations, in machining order', 'Propose… under the setup reads the part and '
+    + 'lists what it asks for. By hand: A, or Operation… under the setup. '
     + 'Face, rough, profile, holes, chamfer, finish. Drag rows in the tree to '
     + 'reorder — the order is the program. Double-click a row, or type in the name '
     + 'at the top of the panel, to rename it.'],
-  ['Generate and look at it', 'Generate on the toolbar, or Ctrl+G — the number on it '
-    + 'is how many operations are waiting. Each operation reports what it cut; an "!" '
+  ['Look at the paths', 'They follow every edit, a moment after it; the time at the bottom '
+    + 'says what the edit cost. Slow ones wait for Generate on the toolbar, or Ctrl+G — the '
+    + 'number on it is how many are waiting. Each operation reports what it cut; an "!" '
     + 'means it has something to say — it cut nothing, or it cut but skipped '
     + 'something — and hovering it says what. The setup panel says whether the '
     + 'whole program fits the machine.'],

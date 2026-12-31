@@ -469,10 +469,24 @@ mean. Cutters are drawn in the grey of what they are made of rather than in a
 colour per family; the family is in the shape of the end, which is what the
 drawings are for.
 
-**Getting to a program is a checklist.** Import a model, pull a cutter, check
-the stock, add operations, generate — ticked off as each is done, with the step
-you are on as the button that does it. It stands down once there is a program,
-and it can be folded away before that.
+**Getting to a program is a checklist.** Import a model, check the stock, propose
+the operations, generate — ticked off as each is done, with the step you are on
+as the button that does it. It stands down once there is a program, and it can be
+folded away before that.
+
+It used to have two more steps, and they were the two a newcomer stopped at: *pull
+a cutter*, which put three hundred end mills between an imported part and its
+first toolpath, and *add a setup*, which was a button with one sensible answer. An
+import now makes the setup (`startSetup` in `app/actions/files.js`) and an
+operation is given a cutter (`cutterFor` in `doc/feature-tools.js`).
+
+What keeps that honest is `tool.suggested`: a cutter this app made up says so, in
+its panel, until somebody says they have one like it. `ownsRack` counts only the
+others. As soon as there is one — pulled, built, imported or adopted — the rack is
+the user's own, and nothing is invented for it again: a proposal with no cutter in
+it says what is missing. The flag is left out of the fingerprint, with the name
+and the photograph (`TOOL_LABELS` in `app/op-status.js`), because saying "I have
+this one" does not move a path.
 
 It sits at the top of the project tree, not over the viewport. A panel that
 explains the app by covering the thing you are working on is a bad trade after
@@ -542,6 +556,24 @@ The 2026-09 speed round found most of the waiting outside the engine:
   "out of date" badge already trusted decides it, so an unchanged job
   regenerates in ~25ms instead of ~1.4s and a one-operation change waits for
   that operation alone. Paths are drawn as each job returns.
+* **Paths follow an edit.** `app/live-update.js` waits half a second after the last
+  change and asks for a *quiet* Generate: the same function, that opens nothing,
+  greys nothing out and leaves the status line to whatever the edit had to say. It
+  is one run at a time. An edit made during a run gives up the jobs it has made
+  pointless (`giveUpOutdated`), but only once they have been running for a second:
+  a strategy is one synchronous call, so giving one up means ending its worker and
+  compiling another, and a pass that takes 60ms is cheaper to finish than to stop.
+  Pressing Generate during one waits for it, which is usually most of the work it
+  would have done. Three things are left for the button: an operation whose last
+  run took more than ten seconds (`doc.took`, measured in the worker, without the
+  wait for one), one that failed or was stopped with exactly these settings, and
+  one that deducts either of those — made now, it would be stamped as current
+  against cuts nobody has computed.
+* **One gesture is one redraw.** A group of edits (`Document.group`), an undo and a
+  redo are announced once, when they are finished. Six proposed operations were
+  thirty changes, each redrawing the tree, the panel and the scene; and because a
+  group is put on the undo stack at its end, the last redraw had been told about
+  the stack before it was on it, which left Undo greyed out after an import.
 * **Posting the preview happens in a worker.** Printing and reading back a
   33,000-line program cost ~0.4s of main thread after every Generate; the
   document's toolpath store counts its own replacements (`epoch`), which is what

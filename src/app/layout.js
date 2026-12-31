@@ -40,6 +40,8 @@ import { describeMachine } from '../doc/machines.js';
 import { withKey, keyFor } from './shortcuts.js';
 // eslint-disable-next-line import/first
 import { icon } from './icons.js';
+// eslint-disable-next-line import/first
+import { SAMPLES } from './samples.js';
 
 /**
  * A toolbar button: an icon and its word. The word goes on narrow windows and
@@ -621,6 +623,17 @@ export function buildLayout(root, actions, project) {
         onclick: () => actions.openModel(),
         title: withKey('Import STEP, IGES, STL, OBJ or DXF', 'import'),
       }, ['Import a model…']),
+      // A part to look round with, for somebody who has not brought one. The whole
+      // way to a program is a few presses from here, and none of them needs a file.
+      el('div', { class: 'viewport-empty-samples' }, [
+        el('span', {}, ['or try']),
+        ...SAMPLES.map((s) => el('button', {
+          type: 'button',
+          class: 'link',
+          title: s.hint,
+          onclick: () => actions.openSample(s),
+        }, [s.name])),
+      ]),
     ]),
   ]);
   // The simulation's collisions, in a red band across the top of the view. A status line is
@@ -656,7 +669,7 @@ export function buildLayout(root, actions, project) {
     onclick: (e) => openContextMenu(anchorAbove(e), log.length
       ? log.slice().reverse().map((entry) => ({
         label: `${entry.time}  ${entry.text}`,
-        className: entry.isError ? 'context-log error' : 'context-log',
+        className: `context-log ${entry.tone}`.trim(),
         onclick: () => copyText(entry.text),
         hint: 'Click to copy this message',
       }))
@@ -873,9 +886,15 @@ export function buildLayout(root, actions, project) {
       saveState.dataset.state = state;
       if (state === 'saved') saveState.title = `Saved in this browser at ${new Date().toLocaleTimeString()}. Save a project file to keep an independent copy.`;
     },
-    setStatus(text, isError = false) {
+    /**
+     * @param level true for something that did not happen or must not be run; 'warn'
+     *   for something that did and wants looking at — a pass that cut and has a note
+     *   to go with it is not a failure, and red says it is
+     */
+    setStatus(text, level = false) {
+      const tone = level === 'warn' ? 'warn' : level ? 'error' : '';
       statusText.textContent = text;
-      statusText.className = `status-text${isError ? ' error' : ''}`;
+      statusText.className = `status-text ${tone}`.trim();
       statusMessage.title = `${text}\n\nClick for the recent messages`;
       // the same message twice in a row is one entry — a status set again by a
       // refresh is not news
@@ -884,7 +903,7 @@ export function buildLayout(root, actions, project) {
         const now = new Date();
         log.push({
           text,
-          isError,
+          tone,
           time: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
         });
         if (log.length > 30) log.shift();
@@ -895,12 +914,14 @@ export function buildLayout(root, actions, project) {
      * takes seconds during which nothing in the UI moves, and a frozen-looking
      * app invites a second click that queues a second identical job.
      */
-    setBusy(on) {
+    setBusy(on, { quiet = false } = {}) {
       busy.classList.toggle('on', !!on);
       stopButton.hidden = !on;
-      // the buttons that would start another job stand down while one runs
-      generateButton.disabled = !!on;
-      simulateButton.disabled = !!on;
+      // The buttons that would start another job stand down while one runs — one
+      // somebody asked for. Paths being kept up to date behind an edit
+      // (app/live-update.js) are no reason to refuse the press that wants them.
+      generateButton.disabled = !!on && !quiet;
+      simulateButton.disabled = !!on && !quiet;
       generateButton.classList.toggle('running', !!on);
     },
     /**
@@ -939,8 +960,12 @@ export function buildLayout(root, actions, project) {
         const mark = step.state === 'done' ? icon('check', 12) : String(i + 1);
         return el('li', {}, [el(step.onclick ? 'button' : 'div', {
           class: `hint-step ${step.state}`,
+          ...(step.title ? { title: step.title } : {}),
           ...(step.onclick ? { type: 'button', onclick: step.onclick } : {}),
-        }, [el('span', { class: 'hint-mark' }, [mark]), el('span', { class: 'hint-label' }, [step.label])])]);
+        }, [el('span', { class: 'hint-mark' }, [mark]), el('span', { class: 'hint-label' }, [step.label])]),
+        // the longer way round, for whoever wants it, under the short one
+        ...(step.other ? [el('button', { type: 'button', class: 'hint-other', onclick: step.other.onclick },
+          [step.other.label])] : [])]);
       }));
       body.hidden = hintFolded;
 

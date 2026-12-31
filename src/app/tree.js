@@ -261,7 +261,7 @@ export function renderTree(container, doc, app = {}) {
         nodes.push(operationRow(doc, setup, op, app));
       }
 
-      nodes.push(addRow(setup, app));
+      nodes.push(addRow(doc, setup, app));
     }
   }
 
@@ -279,9 +279,18 @@ export function renderTree(container, doc, app = {}) {
  * tree. Side by side, so a setup ends in one line of affordances rather than
  * two more rows that look like items in it.
  */
-function addRow(setup, app) {
+function addRow(doc, setup, app) {
   const turning = (setup.mode ?? 'mill') === 'turn';
+  // Offered in the open while the setup is empty, which is when it saves the most;
+  // after that it is on the setup's menu.
+  const propose = !turning && setup.operations.length === 0 && doc.project.models.length > 0;
   return el('div', { class: 'tree-add-row' }, [
+    ...(propose ? [el('button', {
+      type: 'button',
+      class: 'tree-add-op primary',
+      title: 'Reads the holes, pockets, slopes, top and outline, and offers the operations for them',
+      onclick: () => app.actions?.proposeOperations(setup),
+    }, [icon('wand', 13), 'Propose…'])] : []),
     el('button', {
       type: 'button',
       class: 'tree-add-op',
