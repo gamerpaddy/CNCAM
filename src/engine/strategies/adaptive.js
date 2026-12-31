@@ -9,34 +9,45 @@
 // Adaptive inverts that. The bite is the parameter, so the cutter can go the
 // full flute depth at a feed the spike would never have allowed:
 //
-//   * The pass peels inward from the stock boundary in steps of one bite, so
-//     every cut meets material on one side and cleared space on the other.
-//   * Material is tracked in a raster (geom/coverage.js), so a front that
-//     reappears somewhere nothing has been cleared — inside a pocket the part
-//     walls off — is recognised and left alone rather than driven into.
-//   * Those regions are opened from the inside instead: down at the most
-//     sheltered spot, then rings spiralling outward as far as that region's own
-//     walls. Same peel, run the other way round, so the bite is bounded there
-//     too.
-//   * Moves between passes stay at depth when the way is already cleared,
-//     instead of retracting to clearance and coming back.
+//   * The billet is taken in slabs as deep as the stepdown, each from its floor
+//     up: the deep ground first, straight from the top, and then the shelves and
+//     slopes over it, every level cutting only what the ones under it could not
+//     reach. Where the ground over a level is thinner than a stepdown the bite
+//     is wider for it. See adaptive-plan.js.
+//   * A level is peeled away from ground that is already open — the edge of the
+//     billet, what the level under it cut, what an earlier operation cleared —
+//     in steps of one bite, so every cut meets material on one side and cleared
+//     space on the other. See adaptive-wave.js.
+//   * Material is tracked in a raster (geom/coverage.js), which says what a pass
+//     would really take, and where nothing is left to take.
+//   * What the front has no way into — a pocket the part walls off — is opened
+//     from the inside: down at the most sheltered spot, then rings spiralling
+//     outward to that region's own walls. Same peel, run the other way round, so
+//     the bite is bounded there too.
+//   * Moves between passes stay at depth: fed when they are short, and at rapid
+//     half a millimetre over the floor when they are not, round whatever stands
+//     in the way.
 //   * A wall pass at the end takes off the ≤ one bite the peel could not reach,
 //     which leaves an even, predictable allowance for the finishing tool.
+//   * What is too narrow for any of that — a gap hardly wider than the cutter —
+//     is taken in thin slices from the top, where the operation has levels close
+//     enough together for one.
 //
 // Entry is the one motion the bite limit does not govern: a ramp descends
 // through material by angle, not by width, and the pass that takes off the wedge
 // it leaves is as wide as the cutter however light the rest of the cut is. That
-// is what `rampAngle` is for, and why the entries are kept few — everything
-// reachable is linked at depth instead. Those moves are emitted as leads, so
-// what the bite limit does and does not cover stays visible downstream.
+// is what `rampAngle` is for, and why there are hardly any: a level begins
+// beside the billet, coming down through air, and goes on from where it has
+// been. Those moves are emitted as leads, so what the bite limit does and does
+// not cover stays visible downstream.
 
-import { CLBuilder, FEED, OP, MOVE_STRIDE, eachMove } from '../cl.js';
-import { clearedStack } from '../rest.js';
-import { generateClear } from './clear2d.js';
+import { CLBuilder, FEED } from '../cl.js';
+import { biteAt, planSlabs } from './adaptive-plan.js';
+import { Wave, joinedPaths } from './adaptive-wave.js';
 import { plural } from '../text.js';
 import {
   offsetLoops, offsetNormalized, diffLoops, clipOpenPaths, loopToOpenPath,
-  loopsBounds, loopArea, unionWithHoles,
+  loopsBounds, loopArea, intersectLoops,
 } from '../../geom/clipper.js';
 import { pointInLoops, segmentInLoops } from '../../geom/inside.js';
 import {
@@ -44,11 +55,13 @@ import {
 } from '../../geom/coverage.js';
 import { SilhouetteStack } from '../../geom/silhouette.js';
 import { depthLevelsFor, depthRefusal, stockOutline } from '../stock.js';
-import { applyRegionsToArea, mergeCleared, regionRefusal } from '../regions.js';
+import { applyRegionsToArea, clearedEdgeAt, regionRefusal } from '../regions.js';
 import { orientLoop } from '../leads.js';
 import { cutSpanWithRamp, rampSlopeFor } from '../linking.js';
-import { applyCutting } from '../cutting.js';
+import { applyCutting, effectiveCutting } from '../cutting.js';
 import { entryPlane, crossingPlane, goHome } from '../heights.js';
+import { chipThinningFactor } from '../../doc/materials.js';
+import { TYPICAL_MACHINE } from '../motion.js';
 import { mergeTolerance } from '../simplify.js';
 import { fluteLengthOf, profileTable } from '../tool-geometry.js';
 
@@ -73,25 +86,27 @@ const PROBES = 12;
 const DEFAULT_RESOLUTION = 0.1;
 
 /**
- * Is this front the first one round a bore in the stock — a tube's own hole?
+ * How much faster than the table's feed a cut `ae` diameters wide may run.
  *
- * That ring is the one pass that has air on its inside by construction, and no
- * reading of the raster can be trusted to say so. The material mask is dilated
- * by a cell, which narrows a round bore by a cell all the way round, and round
- * a hole a few cutter radii across the disc then reads 0.16–0.22 of itself over
- * metal against the 0.14 a straight wall at the same bite gives. Every ring of
- * the bore failed "has cleared space beside it", the whole family was refused,
- * and the material round the bore was opened from the inside by a seeded spiral
- * that circled back over the rings the outside peel had already cut: measured
- * on a ⌀80 tube with a ⌀16 bore, 3500mm of the 8300mm a level cut was air —
- * 0.5mm of feed per 1mm of cutting, where the same billet solid is 0.1.
+ * Under half the diameter wide, a tooth leaves the cut before its chip has grown
+ * to the feed per tooth: at 0.15xD it is seven tenths of it. The tool rubs, and
+ * the pass takes 1.4 times as long as the cutter was sold for. Raising the feed
+ * until the chip is as thick as the table says is what every table for this kind
+ * of roughing assumes has been done.
  *
- * It is told by its winding: material lies inside a front the peel marches in
- * from the stock edge, so a front wound the other way is round a hole.
+ * Capped well short of what the formula gives for a skim. Left alone where the
+ * operation states a feed of its own, which is a feed for this cut and not for
+ * the cutter; and in a program saved before this existed, which asks for nothing.
  */
-function openedByBore(loop, hole) {
-  return !hole && loopArea(loop) < 0;
+function chipThinning(params, ae) {
+  if (!params.chipThinning || params.feedCut > 0) return 1;
+  const faster = Math.min(MOST_THINNING, chipThinningFactor(ae));
+  // a few per cent is not worth a word in the program every time it changes
+  return faster > 1.05 ? faster : 1;
 }
+
+/** The most the feed is raised for a thin chip. */
+const MOST_THINNING = 1.5;
 
 /** Tuple comparison, first difference wins. */
 function lexLess(a, b) {
@@ -186,7 +201,7 @@ export function generateAdaptive({
 
   const report = {
     peak: 0, entries: 0, links: 0, hops: 0, steepest: 0, seeds: 0, opened: 0, unopened: 0,
-    leftAbove: 0, plunges: 0, plungeDepth: 0,
+    leftAbove: 0, plunges: 0, plungeDepth: 0, widest: 0, fastest: 1,
   };
   // where the metal stands at the first entry — see engine/toolpath.js ENTERS_AT_STOCK_TOP
   let zEntry = params.entryTopZ ?? params.topZ;
@@ -195,6 +210,10 @@ export function generateAdaptive({
   // map shares — see `unreachedAbove`. Null until a level has cut; a cell no
   // level has cut stands at the top of the billet.
   let standing = null;
+  // The same, only where the whole of a cell went — see ClearingMap.clearAt.
+  let sure = null;
+  // …and where a cutter with a nose left the floor of it — see ClearingMap.works.
+  let floored = null;
   // And the lowest level each cell of the same raster was stock at: the depth at
   // which the part takes over from the billet there. What `standing` stands above
   // that is stock nothing reached — see `strandedStock`.
@@ -202,27 +221,101 @@ export function generateAdaptive({
   let rasterGrid = null;
 
   const levels = depthLevelsFor(params, mesh, tool);
-  for (const z of levels) {
+  const fine = stepUpLevels(params, mesh, tool, levels);
+  // What the part leaves of each level, worked out once and from the top down,
+  // which is the only way round a silhouette can be asked: the levels are then
+  // cut in another order — see adaptive-plan.js.
+  const ground = new Map();
+  for (const z of fine) {
     // the part as it stands the allowance below the tip: the skin left on is as
     // thick upward as it is outward — see the note in clear2d.js
     const shadow = silhouette.down(z - Math.max(0, stockToLeave));
-    // where the centre may go, and what is still standing at this level
-    let allowed = applyRegionsToArea(
+    // where the centre may go
+    const allowed = applyRegionsToArea(
       diffLoops(outer, offsetLoops(shadow, r + stockToLeave, tolerance)),
       // depth-aware: see the note in clear2d.js and engine/rest.js
       // a bite's worth: cleared ground narrower than that saves no cutting
-      regions, { radius: r, tolerance, z, minClearedWidth: target * tool.diameter },
+      regions, { radius: r, tolerance, z, minClearedWidth: bite },
     );
-    // A level that clears nothing has lowered nothing, so it must not lower the
-    // height the *next* level enters through — see the note on zEntry below.
-    if (allowed.length === 0) continue;
+    ground.set(z, { shadow, allowed, area: allowed.reduce((sum, loop) => sum + loopArea(loop), 0) });
+  }
+  // how far from its axis the cutter leaves a floor
+  const floorRadius = floorRadiusOf(tool, stockToLeave);
+  const bites = {
+    bite,
+    stepdown: Math.max(0.05, params.stepdown ?? 1),
+    widest: Math.min(Math.max(bite, (params.widestBite ?? 0) * tool.diameter), floorRadius),
+  };
+  const slabs = planSlabs({
+    levels: fine, topZ: params.topZ, areaAt: (z) => ground.get(z).area, bites,
+  });
+  const steps = [];
+  for (const slab of slabs) {
+    slab.levels.forEach((z, i) => steps.push({
+      z, slab, floor: i === 0, below: i > 0 ? slab.levels[i - 1] : null,
+    }));
+  }
+  // where the metal stands over the slab being cut, and where it will once the
+  // floor of this one is down
+  let zFloor = zEntry;
+  let handoff = null;
+  // What a slab leaves that its cutter could reach — see `slice` below: the cells
+  // of it, and the deepest level it was left at.
+  let missed = null;
+  let missedTo = Infinity;
+  const between = new Set();
+  // The last level of a slab is where its loose ends are picked up.
+  const finishSlab = (index) => {
+    const { slab, slice } = steps[index];
+    if (steps[index + 1]?.slab === slab) return;
+    if (missed && !slice) {
+      // Taken again a thin slice at a time, from the top down, as every level but
+      // this strategy's own is. A gap hardly wider than the cutter is a slot
+      // whichever way it is cut, and one two diameters deep is not to be asked of
+      // it; a quarter of a diameter deep it is lighter work than the peel beside
+      // it. Only where the operation has levels that close together.
+      const over = [...slab.levels].reverse().filter((z) => z >= missedTo - 1e-9);
+      let top = slab.top;
+      const thin = [];
+      for (const z of over) {
+        if ((top - z) * tool.diameter > WALL_LOAD * bites.bite * bites.stepdown) break;
+        thin.push({ z, slab, floor: false, below: null, slice: { top } });
+        top = z;
+      }
+      if (thin.length > 0) { steps.splice(index + 1, 0, ...thin); return; }
+    }
+    missed = null;
+    missedTo = Infinity;
+    if (handoff) { handoff.lift(); handoff = null; }
+  };
+  const base = zEntry;
+  for (let index = 0; index < steps.length; index++) {
+    const {
+      z, floor, below, slab, slice,
+    } = steps[index];
+    if (floor) zEntry = zFloor;
+    // a slice begins where the one over it ended
+    if (slice) zEntry = slab.top === params.topZ && slice.top === slab.top ? base : slice.top;
+    const { shadow } = ground.get(z);
+    let { allowed } = ground.get(z);
+    // the ground the levels under this one in the slab have cut, and this one
+    // with it: they took everything over it
+    let reached = below === null ? [] : ground.get(below).allowed;
+    if (slice) {
+      const patch = offsetLoops(cellLoops(missed, rasterGrid), r, tolerance);
+      reached = diffLoops(allowed, patch);
+      allowed = intersectLoops(allowed, patch);
+    }
+    if (allowed.length === 0 || (reached.length > 0 && !slice && !opensGround(allowed, reached))) {
+      finishSlab(index);
+      continue;
+    }
     const kept = offsetLoops(shadow, stockToLeave, tolerance);
     const billet = stockOutline(stock, 0);
     const material = diffLoops(billet, kept);
-    // Stock a level above could not reach and this one could. Where taking it
-    // here would be a cut deeper than a stepdown and a quarter, or deeper than
-    // the flutes, it is kept out of this level's reach; anything shorter is cut
-    // here, with the entries over it raised to clear it — see `topAt`.
+    // What earlier operations cleared of this level, as the ground the cutter
+    // may stand on and as the ground that is gone.
+    const cleared = clearedEdgeAt(regions, { radius: r, tolerance, z, minClearedWidth: bite });
     // This level's stock on the raster every level's map shares, undilated: the
     // cells that really are stock here, which `standing` is only asked about.
     const grid = makeGrid(bounds, cellSize, r + 4 * cellSize);
@@ -233,6 +326,10 @@ export function generateAdaptive({
       if (stockHere[k] && z < lowestStock[k]) lowestStock[k] = z;
     }
     if (standing) {
+      // Stock a level above could not reach and this one could. Where taking it
+      // here would be a cut deeper than a stepdown and a quarter, or deeper than
+      // the flutes, it is kept out of this level's reach; anything shorter is cut
+      // here, with the entries over it raised to clear it — see `topAt`.
       const above = unreachedAbove({
         standing, z, stockHere, allowed, radius: r, grid, tolerance,
         deepest: Math.min(fluteLengthOf(tool), DEPTH_OVER_STEPDOWN * Math.max(0.05, params.stepdown ?? 1)),
@@ -240,21 +337,14 @@ export function generateAdaptive({
       if (above) {
         report.leftAbove = Math.max(report.leftAbove, above.height);
         allowed = diffLoops(allowed, above.keepout);
-        if (allowed.length === 0) continue;
+        if (allowed.length === 0) { finishSlab(index); continue; }
       }
     }
-
-    // The allowed area in separate pieces — one per place the cutter can be
-    // without crossing the part — worked out when the first seed asks, which on
-    // a level with nothing walled off is never. See `within` in peel().
-    let pieces = null;
-    const pieceAt = ([x, y]) => {
-      pieces ??= unionWithHoles(allowed).map((piece) => [piece.outer, ...piece.holes]);
-      return pieces.find((loops) => pointInLoops(loops, x, y));
-    };
+    // How wide a bite this level takes: as wide as its depth leaves room for.
+    const width = biteAt(zEntry - z, bites);
 
     const map = new ClearingMap({
-      material, allowed, radius: r, cellSize, bounds,
+      material, allowed, radius: r, floorRadius, cellSize, bounds,
       // The billet's edge where it has material inside it — see ClearingMap.
       // Measured a tolerance clear of the part, because where the part runs
       // out to the edge of the billet the two lie on one line, and which side
@@ -262,10 +352,36 @@ export function generateAdaptive({
       edges: clipOpenPaths(billet.map(loopToOpenPath),
         offsetLoops(shadow, stockToLeave + tolerance, tolerance), 'difference'),
     });
+    // …less what the levels under this one took on their way, and what was gone
+    // before the operation began
+    if (cleared.length > 0) {
+      const gone = rasterizeLoops(offsetLoops(cleared, r, tolerance), grid);
+      standing ??= new Float64Array(gone.length).fill(stock.max[2]);
+      sure ??= standing.slice();
+      floored ??= standing.slice();
+      for (let k = 0; k < gone.length; k++) {
+        if (!gone[k]) continue;
+        standing[k] = Math.min(standing[k], z);
+        sure[k] = Math.min(sure[k], z);
+        floored[k] = Math.min(floored[k], z);
+      }
+    }
+    if (standing) {
+      for (let k = 0; k < map.uncut.length; k++) if (standing[k] <= z + 1e-9) map.uncut[k] = 0;
+      for (let k = 0; k < map.doubt.length; k++) if (sure[k] <= z + 1e-9) map.doubt[k] = 0;
+      if (map.low) for (let k = 0; k < map.low.length; k++) if (floored[k] <= z + 1e-9) map.low[k] = 0;
+    }
     // the stock at this level before any of it was cut — see `standing`
     const before = map.uncut.slice();
     const level = new LevelCutter({
-      cl, map, z, zEntry, clearance, rampAngle, bite, tolerance, standing, stockHere,
+      cl, map, z, zEntry, clearance, rampAngle, bite: width, tolerance, standing, stockHere,
+      from: handoff, flank,
+      thinning: chipThinning(params, width / tool.diameter),
+      // what the cut may weigh: depth times width, as the operation set it
+      load: bites.bite * bites.stepdown,
+      feeds: effectiveCutting({ params }, tool),
+      // the outline a cutter beside the billet has its centre on
+      beside: outer,
       // A level's swath edge is the cutter's own flank: a bull or ball nose leaves
       // a ridge up to the height of that flank above the level, and an entry gap
       // smaller than it rapids into the ridge — 0.5mm into the bull's 1.5mm
@@ -300,7 +416,15 @@ export function generateAdaptive({
     // Starting at one bite gives the ramp material to descend into and drops
     // 239mm of the 1845mm cut on a 40mm part, with the finished surface
     // unchanged to a thousandth of a millimetre.
-    level.peel((k) => offsetNormalized(outer, -(k + 1) * bite, tolerance));
+    //
+    // On a level that comes after others in its slab the ground they cut is open
+    // as well, and so is what an earlier operation cleared; the front marches
+    // away from those exactly as it does from the edge of the billet.
+    const open = [...reached, ...cleared];
+    const wave = new Wave({
+      outer, allowed, open, tolerance, neck: bite,
+    });
+    level.peel(() => wave.advance(width));
 
     // whatever that could not reach, opened from the inside
     let stalled = 0;      // material still standing when seeding could go no further
@@ -329,12 +453,35 @@ export function generateAdaptive({
       // and the hole left full of stock while the pass reported success.
       // The room at the seed is the inradius there, which is exactly what has to
       // fit — see ClearingMap.roomAt.
-      const seedR = Math.min(bite, r / 2, map.roomAt(seed[0], seed[1]));
+      const seedR = Math.min(width, r / 2, map.roomAt(seed[0], seed[1]));
       const start = circleLoop(seed, seedR, tolerance);
+      // A patch the front has been over already is stock it left on purpose, or
+      // could not take: it is put back, or nothing would grow from here. And one
+      // in a place too narrow for the front has a front of its own.
+      const roomy = pointInLoops(wave.allowed, ...seed);
+      const grow = roomy ? wave : new Wave({ outer, allowed, tolerance });
+      if (!roomy || !pointInLoops(wave.rest, ...seed)) {
+        const patch = new Uint8Array(map.uncut.length);
+        for (let k = 0; k < patch.length; k++) patch[k] = map.uncut[k] & map.allowed[k];
+        const loops = offsetLoops(cellLoops(patch, map.grid), map.grid.cellSize, tolerance);
+        if (roomy) grow.close(loops); else grow.only(loops);
+      }
+      grow.open([start]);
+      let radius = seedR;
       level.peel(
-        (k) => (k === 0 ? [start] : offsetNormalized([start], k * bite, tolerance)),
+        (k) => {
+          if (k === 0) return [reversed(loopToOpenPath(start))];
+          // Spiralling out of a hole, the rim of the cutter travels further than
+          // its centre and a step of one bite is a cut of more than one: twice
+          // as much while the ring is no wider than the cutter. The step is
+          // what makes it one, down to half a bite, under which the laps cost
+          // more than they spare.
+          const step = width * Math.max(0.5, Math.min(1, radius / (radius + r) + width / (4 * r)));
+          radius += step;
+          return grow.advance(step);
+        },
         {
-          maxRings: Math.ceil(spread / bite) + 2,
+          maxRings: Math.ceil((2 * spread) / width) + 2,
           hole: true,
           openWith: true,
           // A ring tighter than the cutter itself is still the entry, whatever
@@ -344,26 +491,7 @@ export function generateAdaptive({
           // the ramp angle, so these are emitted as leads — same as the wedge a
           // ramp leaves. Calling them ordinary cutting would report a bite the
           // limit does not govern and cannot honour.
-          entryRings: Math.ceil((r - seedR) / bite) + 1,
-          // The rings stop at the walls of the region this seed opened.
-          //
-          // They are circles about the seed and they go on growing until they
-          // are as wide as the whole job, so on a part with more than one
-          // walled-off region they arrive — still centred on the first pocket —
-          // over every other one, and over the band of stock the outer peel
-          // leaves standing against the part for the wall pass to take. Being
-          // the only thing left there with material under it, they cut it:
-          // measured on a plate with three pockets in a billet 6mm oversize,
-          // 1010 of the 2326 points a level's seeded peels emitted were outside
-          // the plate altogether, sweeping the margin in arcs struck from a
-          // pocket 40mm away. That is what "it carries on circling outward
-          // outside the pocket, from the same centre" is a picture of.
-          //
-          // Clipping to the seed's own piece hands that band back to the wall
-          // pass, whose it was: it comes out as one lap round the boundary
-          // instead of forty arcs, and the peel is a peel again. Where a level
-          // has one region only, this is the area it was clipping to anyway.
-          within: pieceAt(seed),
+          entry: () => radius < r,
         },
       );
       // An attempt that took nothing off leaves the map exactly as it was, and
@@ -375,35 +503,78 @@ export function generateAdaptive({
     }
 
     // wall pass: the ≤ one bite the peel left standing against the part
-    level.cutSpans(allowed.map((loop) => {
-      const oriented = orientLoop(loop, direction, loopArea(loop) < 0);
-      return level.thin(loopToOpenPath(oriented));
-    }));
+    //
+    // Against the part, and not round the rest of the region's edge: only where
+    // there is stock within the cutter's reach. Where the cutter touches the
+    // billet from outside it cuts nothing, and run there first it struck a strip
+    // of billet a third of a millimetre wide off the raster — every cell of it is
+    // within a radius — and the strip stood until a level near the bottom took
+    // it, 19mm deep.
+    //
+    // Nor where a level under this one, or an operation before it, has been along
+    // the same wall. That is read off the outlines and not off the raster: what
+    // the peel leaves beside a wall is anything up to a bite, and less than a
+    // cell of it is stock the raster does not have. Asked, it called a strip
+    // half a millimetre thick and ten tall air, all down one side of a block.
+    const along = clipOpenPaths(allowed.map((loop) => loopToOpenPath(
+      orientLoop(loop, direction, loopArea(loop) < 0))),
+    offsetLoops(material, r - 2 * tolerance, tolerance), 'intersect');
+    const done = open.length > 0 ? offsetLoops(open, NEW_GROUND, tolerance) : [];
+    const walls = done.length > 0 ? clipOpenPaths(along, done, 'difference') : along;
+    level.cutSpans(joinedPaths(walls).map((path) => level.thin(path)), { sure: true });
 
-    level.finish();
+    handoff = level.handoff(handoff);
     // Counted here rather than where the seeding gave up, because the wall pass
     // comes after it and may well take the piece off: what makes this worth
     // saying is material still standing when the level is *over*.
     if (stalled > 0 && map.remainingArea() >= stalled - 1e-9) report.unopened++;
+    // …and what of it a cutter in the region could have cut, for the slices
+    if (!slice && (stalled > 0 || level.refused)) {
+      const reach = reachMask(rasterizeLoops(allowed, grid), grid, r);
+      let cells = 0;
+      const left = new Uint8Array(reach.length);
+      for (let k = 0; k < left.length; k++) {
+        if (reach[k] && stockHere[k] && map.uncut[k]) { left[k] = 1; cells++; }
+      }
+      if (cells * map.cellArea > WORTH_SLICING * r * r) {
+        missed ??= new Uint8Array(left.length);
+        for (let k = 0; k < left.length; k++) if (left[k]) missed[k] = 1;
+        missedTo = Math.min(missedTo, z);
+      }
+    }
     // What this level took down to its own depth. Every level's map is laid on
     // the same raster, so the cells line up from one level to the next.
     standing ??= new Float64Array(before.length).fill(stock.max[2]);
+    sure ??= standing.slice();
+    floored ??= standing.slice();
+    const low = map.low ?? map.uncut;
     for (let k = 0; k < before.length; k++) {
       if (before[k] && !map.uncut[k] && z < standing[k]) standing[k] = z;
+      if (before[k] && !map.doubt[k] && z < sure[k]) sure[k] = z;
+      if (before[k] && !low[k] && z < floored[k]) floored[k] = z;
     }
     // Only a level that cut something has taken the surface down to itself. A
     // level that found nothing to do leaves the material where it was, and the
     // pass below has to enter through *that*, not through a plane no cutter
     // ever reached.
-    if (level.cut) { cutAnything = true; zEntry = z; }
+    if (level.cut) {
+      cutAnything = true;
+      report.widest = Math.max(report.widest, width);
+      report.fastest = Math.max(report.fastest, level.thinning);
+      if (floor) zFloor = z;
+      if (!levels.includes(z)) between.add(z);
+    }
+    finishSlab(index);
   }
 
-  const steppedUp = cutAnything
-    ? stepUpPasses(cl, { mesh, tool, params, regions, stock, fixtures }, levels, clearance) : null;
   goHome(cl, clearance);
-  cl.info(summary(report, tool, target, cl.merger)
-    + (steppedUp ? `, then ${steppedUp.levels} intermediate levels ${steppedUp.step}mm apart `
-      + 'to take the steps off the slopes' : ''));
+  const extra = (between.size ? `, ${plural(between.size, 'level')} between the deep ones `
+      + 'to take the steps off the slopes' : '')
+    + (report.widest > bite * 1.05 ? `, bite widened to ${(report.widest / tool.diameter).toFixed(2)}xD `
+      + 'where a level is too shallow to need it narrow' : '')
+    + (report.fastest > 1 ? `, fed at up to ${report.fastest.toFixed(1)}x the feed of the tool `
+      + 'where the bite thins the chip' : '');
+  cl.info(summary(report, tool, target, cl.merger, extra));
   if (report.leftAbove > 0) {
     cl.warn(`stock up to ${report.leftAbove.toFixed(1)}mm tall was left standing where a `
       + 'level above could not reach it — cutting it lower down would take it deeper than '
@@ -487,7 +658,15 @@ class LevelCutter {
     // which the ring after them runs straight through at full width for the
     // whole depth of the level. Measured on the sloped part with a ⌀6 at a
     // 0.15xD bite: 1.00xD taken, 10.3mm deep, in one 7.8mm move.
-    this.buriedWidth = 1.5 * this.map.radius;
+    //
+    // That is about the load, so where the level is shallow enough for a buried
+    // cutter to be lighter work than the bite the pass was set to, it is no wall.
+    const lightEnough = (WALL_LOAD * this.load) / Math.max(1e-3, this.zEntry - this.z);
+    this.wallWidth = Math.max(this.wallWidth, Math.min(2 * this.map.radius, lightEnough));
+    this.buriedWidth = Math.max(1.5 * this.map.radius, Math.min(2 * this.map.radius, lightEnough));
+    // What a ring whose neighbour is still standing reads: it would take two
+    // bites at once — see chooseSpan.
+    this.twoBites = 1.5 * this.bite + 0.5 * this.map.grid.cellSize;
     // The length that goes with it is one bite, and it has to be short: what
     // the cutter meets going into an island is over in the distance its leading
     // edge takes to cross the island's own edge, so an island a couple of
@@ -495,7 +674,7 @@ class LevelCutter {
     // no more. Nothing is shattered by it because the width has to reach three
     // quarters of the diameter first, and a peel running beside its last ring
     // reads one bite.
-    this.minBuried = this.bite;
+    this.minBuried = Math.min(this.bite, this.map.radius / 2);
     this.thin = (path) => thinPath(path, this.minSegment);
     // Whether the levels above left anything standing on this level's stock at
     // all, which on nearly every level they did not — and then nothing that
@@ -510,10 +689,27 @@ class LevelCutter {
     this.py = 0;
     this.pz = NaN;         // and how high, so a move can tell whether it began at depth
     this.trail = [];       // [x0, y0, x1, y1] for every move made at depth — see stoodAt
+    // Whether any part of a front was left standing on this level. Until then a
+    // front is known to have the last one's ground beside it, whatever the
+    // raster makes of it.
+    this.refused = false;
     this.cursor = null;    // where the tool sits at depth, null when retracted
+    if (this.from) {
+      ({ px: this.px, py: this.py, pz: this.pz } = this.from);
+      this.trail = [...this.from.trail];
+      this.cursor = [this.px, this.py];
+    }
     this.cut = false;
     // How far a stay-down link may run: the vertical travel it saves, there and
     // back. See canStayDown.
+    // How much room a rapid over the floor keeps from what stands beside it.
+    this.berth = 0.25 * this.map.grid.cellSize;
+    // How far apart two points have to be before lifting off the floor and
+    // crossing at rapid beats feeding along it: the hop costs about half a
+    // second whatever its length, most of it stopping and starting.
+    // and it is made over the ridge a shaped cutter leaves at the edge of a swath
+    this.hopHeight = Math.max(LOW_HOP, this.flank ?? 0);
+    this.hopWorth = Math.max(2 * this.map.radius, HOP_SECONDS * (this.feeds?.feedCut || 600) / 60);
     this.linkLimit = Math.max(4 * this.map.radius, 2 * Math.abs(this.clearance - this.z));
   }
 
@@ -537,16 +733,21 @@ class LevelCutter {
     // and the single reading at its far end is taken with the whole wall
     // already behind the cutter. Same hazard, opposite direction, as the one
     // adaptive.test.js documents.
+    let widest = 0;
     if (atDepth && feed === FEED.CUT) {
       const length = Math.hypot(x - this.px, y - this.py);
       const steps = Math.max(1, Math.min(64, Math.ceil(length / this.probeStep)));
       for (let s = 1; s <= steps; s++) {
         const t = s / steps;
-        this.report.peak = Math.max(this.report.peak, this.map.widthAt(
+        widest = Math.max(widest, this.map.widthAt(
           this.px + (x - this.px) * t, this.py + (y - this.py) * t,
           x - this.px, y - this.py));
       }
+      // read against the bite this level was given, which is the promise there is
+      // to keep: 0.4xD on a level half a millimetre deep is not a heavy cut
+      this.report.peak = Math.max(this.report.peak, widest / this.bite);
     }
+    this.feedFor(feed, widest);
     this.cl.cut(x, y, z, feed);
     if (atDepth) {
       this.map.sweep(this.px, this.py, x, y);
@@ -560,6 +761,22 @@ class LevelCutter {
     this.px = x; this.py = y;
     this.cut = true;
   };
+
+  /**
+   * The cutting feed this move is to run at, stated when it is not the one in
+   * force: the feed of the table for whatever the cutter may be buried in — an
+   * entry, a step onto the next ring — and that feed raised for the thin chip of
+   * a narrow bite while it is in one. A move that takes more than its bite — the
+   * inside of a corner, the end of a pocket — is not in a narrow one, and is not
+   * hurried. See chipThinning.
+   */
+  feedFor(feedClass, width) {
+    if (!(this.thinning > 1)) return;
+    const cut = feedClass === FEED.CUT && width <= this.twoBites + this.map.grid.cellSize ? Math.round(this.feeds.feedCut * this.thinning) : this.feeds.feedCut;
+    if (cut === this.report.feed) return;
+    this.report.feed = cut;
+    this.cl.event('feeds', { cut, plunge: this.feeds.feedPlunge });
+  }
 
   rapidTo(x, y, z) {
     this.cl.rapid(x, y, z);
@@ -616,20 +833,18 @@ class LevelCutter {
   }
 
   /**
-   * Walk a family of fronts, cutting where each one crosses the allowed region.
+   * Walk a family of fronts, cutting each as it comes.
    *
-   * @param frontAt k => closed loops, one bite further along than the last
-   * @param hole whether the material lies outside the fronts rather than inside,
-   *   which is what decides the sense that makes the cut climb
+   * @param frontAt k => open paths inside the region, one bite further along
+   *   than the last — see adaptive-wave.js — or nothing when there is no more
    * @param openWith whether the first front is an entry, and so exempt from
    *   needing cleared space beside it
-   * @param within the one piece of the allowed area these fronts belong to;
-   *   the whole of it when the peel is free to go wherever the level allows
+   * @param entry () => whether the front just handed out is still part of the
+   *   way in
    */
   peel(frontAt, {
-    maxRings = MAX_RINGS, hole = false, openWith = false, entryRings = 0, within = null,
+    maxRings = MAX_RINGS, hole = false, openWith = false, entry = () => false,
   } = {}) {
-    const region = within ?? this.allowed;
     const pool = [];
     let ring = 0;
     let more = true;
@@ -647,20 +862,15 @@ class LevelCutter {
       while (more && fresh() < LOOKAHEAD && ring < maxRings) {
         const front = frontAt(ring);
         if (!front || front.length === 0) { more = false; break; }
-        for (const loop of front) {
-          const oriented = orientLoop(loop, this.direction, hole !== (loopArea(loop) < 0));
-          for (const path of clipOpenPaths([loopToOpenPath(oriented)], region, 'intersect')) {
-            const span = this.thin(path);
-            if (span.length >= 2) {
-              pool.push({
-                span, ring, opener: ring === 0 && (openWith || openedByBore(loop, hole)),
-                entry: ring < entryRings,
-                // a seeded ring is a circle about a point, clipped to the piece it
-                // is in: see trimToMaterial
-                seeded: hole,
-              });
-            }
-          }
+        const isEntry = entry();
+        for (const path of front) {
+          const span = this.thin(this.direction === 'conventional' ? path : reversed(path));
+          if (span.length < 2) continue;
+          pool.push({
+            span, ring, opener: ring === 0 && openWith, entry: isEntry, wave: true,
+            // see trimToMaterial
+            seeded: hole,
+          });
         }
         ring++;
       }
@@ -685,9 +895,10 @@ class LevelCutter {
    * Asked whether they remove anything along the whole of each: see
    * removesMaterial.
    */
-  cutSpans(spans, { requireContact = true } = {}) {
+  cutSpans(spans, { requireContact = true, trim = false, sure = false } = {}) {
     const pool = spans.filter((s) => s.length >= 2)
-      .map((span) => ({ span, ring: 0, opener: !requireContact, whole: true }));
+      .flatMap((span) => (trim ? this.trimToMaterial(this.startClear(span)) : [span]))
+      .map((span) => ({ span, ring: 0, opener: !requireContact, whole: true, sure }));
     for (;;) {
       const pick = this.chooseSpan(pool);
       if (pick.index < 0) break;
@@ -726,29 +937,202 @@ class LevelCutter {
   chooseSpan(pool) {
     // anything with no material left under it is finished business
     for (let i = pool.length - 1; i >= 0; i--) {
-      if (!this.removesMaterial(pool[i].span, pool[i].whole)) pool.splice(i, 1);
+      if (!pool[i].sure && !this.removesMaterial(pool[i].span, pool[i].whole)) pool.splice(i, 1);
     }
     const bothWays = this.direction === 'both';
-    let best = -1;
-    let bestKey = null;
-    let bestReverse = false;
+    const offers = [];
     for (let i = 0; i < pool.length; i++) {
       const { span, ring, opener } = pool[i];
-      if (!opener && !this.touchesCleared(span)) continue;
+      if (!opener && (!pool[i].wave || this.refused) && !pool[i].sure && !this.touchesCleared(span)) continue;
       const ends = bothWays ? [[span[0], false], [span[span.length - 1], true]]
         : [[span[0], false]];
       for (const [entry, reverse] of ends) {
         const hop = this.cursor
           ? Math.hypot(entry[0] - this.cursor[0], entry[1] - this.cursor[1])
           : 0;
-        const linked = this.cursor ? this.canStayDown(this.cursor, entry) : true;
-        const key = [linked ? 0 : 1, ring, hop];
-        if (bestKey === null || lexLess(key, bestKey)) {
-          bestKey = key; best = i; bestReverse = reverse;
+        const linked = this.cursor
+          ? this.canStayDown(this.cursor, entry) || this.floorWay(entry) !== null : true;
+        offers.push({ index: i, reverse, key: [linked ? 0 : 1, ring, hop] });
+      }
+    }
+    offers.sort((a, b) => (lexLess(a.key, b.key) ? -1 : lexLess(b.key, a.key) ? 1 : 0));
+    // The first of them whose neighbour is out of the way. A ring is one bite of
+    // stock only once the ring outside it has been cut; chosen for being near
+    // before that, it is two, for its whole length. Where every one of them
+    // reads heavy the outermost goes first, which is the one with nothing left
+    // to wait for.
+    // A pass that is nowhere yet starts from the outside whatever it reads.
+    if (!this.cursor && offers.length > 0) return offers[0];
+    for (const offer of offers) {
+      if (pool[offer.index].opener || !this.doubled(pool[offer.index].span)) return offer;
+    }
+    let first = null;
+    for (const offer of offers) {
+      if (!first || pool[offer.index].ring < pool[first.index].ring) first = offer;
+    }
+    return first ?? { index: -1, reverse: false };
+  }
+
+  /**
+   * Would this span take two bites at once, along more of it than a corner?
+   *
+   * Read over three probes together. One of them is a cell out either way, which
+   * at a narrow bite is most of the difference between one ring and two.
+   */
+  doubled(span) {
+    const pts = samplePath(span, this.probeStep);
+    const width = pts.map(([x, y], i) => {
+      const [ax, ay] = pts[Math.max(0, i - 1)];
+      const [bx, by] = pts[Math.min(pts.length - 1, i + 1)];
+      return this.map.widthAt(x, y, bx - ax, by - ay);
+    });
+    const together = Math.min(3, width.length);
+    let sum = 0;
+    for (let i = 0; i < width.length; i++) {
+      sum += width[i] - (i >= together ? width[i - together] : 0);
+      if (i >= together - 1 && sum > this.twoBites * together) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The way back over the floor to where a span begins, or null where there is
+   * none worth taking: up by a hair, across at rapid, down again.
+   *
+   * A pass that only climbs ends at one wall and starts the next ring from the
+   * other, so half of what the tool travels at depth is the way back, over
+   * ground it has just emptied. Fed, that was a sixth of the time of a roughing
+   * pass on the sloped part. Lifted out of a slab two diameters deep it is two
+   * long climbs, and there were two hundred of them on the clamp.
+   *
+   * It is asked more of than a link is: the whole disc over cleared ground all
+   * the way — a link may meet the bite it is on its way to — and the centre a
+   * cell inside the region, because a rapid is no place to find out that a
+   * straight line cut a corner.
+   *
+   * Where the part stands in the straight way, the way the tool came is still
+   * open: back along its own trail, cutting across wherever that is clear.
+   *
+   * @returns [[x, y], …], the points to go through: the first is stepped to at
+   *   feed, and the last is beside the start of the span
+   */
+  floorWay(to) {
+    if (!this.cursor || this.pz > this.z + 1e-9) return null;
+    const [cx, cy] = this.cursor;
+    const direct = Math.hypot(to[0] - cx, to[1] - cy);
+    if (direct < this.hopWorth) return null;
+    // Not from where the last pass ended nor to where the next is touched: the
+    // stock of the ring in hand stands against the cutter all the way back, and a
+    // rapid that brushes it is a rapid in metal. The way is a ring further out,
+    // which it steps to at feed.
+    const off = this.stoodAt(cx, cy, 2.5 * this.map.radius, this.berth)
+      .find((at) => this.canStayDown(this.cursor, at));
+    if (!off) return null;
+    const ends = this.stoodAt(to[0], to[1], 2.5 * this.map.radius, this.berth)
+      .filter((at) => this.canStayDown(at, to));
+    for (const at of ends) if (this.clearWay(off, at)) return [off, at];
+    if (ends.length === 0) return null;
+    // Longer than this and lifting is quicker: two climbs, and a straight line.
+    const home = this.stockPlane ?? this.clearance;
+    const lift = 2 * rapidTime(home - this.z, RAPID_Z) + rapidTime(direct, RAPID_XY);
+    const room = (lift - 2 * rapidTime(this.hopHeight, RAPID_Z)) * RAPID_XY.speed;
+    if (!(room > direct)) return null;
+    const round = this.wayRound(off, ends[0], room);
+    if (!round) return null;
+    // every corner on the way costs something of the speed it is taken at
+    let [ax, ay] = off;
+    let time = 2 * rapidTime(this.hopHeight, RAPID_Z);
+    for (const [x, y] of round) {
+      time += CORNER_SECONDS + Math.hypot(x - ax, y - ay) / RAPID_XY.speed;
+      [ax, ay] = [x, y];
+    }
+    return time < lift ? [off, ...round] : null;
+  }
+
+  /**
+   * A way over the cleared floor round whatever stands between two places, no
+   * longer than `limit`: the shortest over a coarse grid, straightened.
+   */
+  wayRound(from, to, limit) {
+    const step = Math.max(2 * this.map.grid.cellSize, this.map.radius / 3);
+    const reach = Math.ceil((limit / step + 1) / 2) + 1;
+    const mid = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2];
+    const side = 2 * reach + 1;
+    if (side * side > 40000) return null;
+    // the grid is laid through `from`, and the far end is reached from the first
+    // node there is a clear line from
+    const oi = Math.round((from[0] - mid[0]) / step) + reach;
+    const oj = Math.round((from[1] - mid[1]) / step) + reach;
+    const at = (k) => [from[0] + ((k % side) - oi) * step, from[1] + (Math.floor(k / side) - oj) * step];
+    const open = new Int8Array(side * side);      // 1 clear, −1 not, 0 not asked
+    const clear = (k) => {
+      if (open[k] === 0) {
+        const [x, y] = at(k);
+        open[k] = this.map.allowedAt(x, y) && this.map.clearAt(x, y, this.berth) ? 1 : -1;
+      }
+      return open[k] === 1;
+    };
+    const cost = new Float64Array(side * side).fill(Infinity);
+    const came = new Int32Array(side * side).fill(-1);
+    const start = oj * side + oi;
+    const heap = new Heap();
+    const left = (k) => { const [x, y] = at(k); return Math.hypot(x - to[0], y - to[1]); };
+    cost[start] = 0;
+    heap.push(start, left(start));
+    let end = -1;
+    while (heap.size > 0) {
+      const k = heap.pop();
+      if (open[k] === 2) continue;
+      if (k !== start) open[k] = 2;
+      if (left(k) < 1.5 * step && this.clearWay(at(k), to)) { end = k; break; }
+      const i = k % side;
+      const j = Math.floor(k / side);
+      for (let dj = -1; dj <= 1; dj++) {
+        for (let di = -1; di <= 1; di++) {
+          if ((di === 0 && dj === 0) || i + di < 0 || j + dj < 0 || i + di >= side || j + dj >= side) continue;
+          const q = (j + dj) * side + i + di;
+          const c = cost[k] + step * (di !== 0 && dj !== 0 ? Math.SQRT2 : 1);
+          if (c >= cost[q] || open[q] === 2 || !clear(q)) continue;
+          const whole = c + left(q);
+          if (whole > limit) continue;
+          cost[q] = c;
+          came[q] = k;
+          heap.push(q, whole);
         }
       }
     }
-    return { index: best, reverse: bestReverse };
+    if (end < 0) return null;
+    const points = [to];
+    for (let k = end; k >= 0; k = came[k]) points.push(at(k));
+    points.reverse();
+    points[0] = from;
+    const way = [];
+    for (let i = 0; i < points.length - 1;) {
+      // The farthest there is a clear line to. Which points can be seen is not
+      // in order — round a bump and past it — so they are asked from the far
+      // end, a tenth of the way at a time and then one at a time.
+      let far = points.length - 1;
+      const stride = Math.max(1, Math.floor((far - i) / 10));
+      while (far > i + 1 && !this.clearWay(points[i], points[far])) far = Math.max(i + 1, far - stride);
+      if (far === i + 1 && !this.clearWay(points[i], points[far])) return null;
+      while (stride > 1 && far + 1 < points.length && this.clearWay(points[i], points[far + 1])) far++;
+      way.push(points[far]);
+      i = far;
+    }
+    return way;
+  }
+
+  clearWay(from, to) {
+    const dist = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    const steps = Math.max(2, Math.ceil(dist / this.map.grid.cellSize));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = from[0] + (to[0] - from[0]) * t;
+      const y = from[1] + (to[1] - from[1]) * t;
+      if (!this.map.allowedAt(x, y)) return false;
+      if (!this.map.clearAt(x, y, this.berth)) return false;
+    }
+    return this.lineAllowed(from, to);
   }
 
   /**
@@ -773,7 +1157,7 @@ class LevelCutter {
    * @returns { run, rest } — the longest part that may be cut now, and the
    *   pieces that may not
    */
-  splitAtWall(span) {
+  splitAtWall(span, nested = false) {
     // A cell, not `probeStep`. This is the one question asked *along* a span
     // rather than about it as a whole, and an island is a couple of cells wide:
     // probed every bite instead, the samples straddle it and the run that comes
@@ -799,12 +1183,13 @@ class LevelCutter {
     // beside it: buried past three quarters of the diameter counts at half the
     // length. See `buriedLimit`.
     const walls = [
-      ...runsOf(width.map((w) => w > this.wallWidth), true)
+      ...(nested ? [] : runsOf(width.map((w) => w > this.wallWidth), true))
         .filter(([a, b]) => pathLength(pts.slice(a, b)) >= 2 * this.map.radius),
       ...runsOf(width.map((w) => w > this.buriedWidth), true)
-        .filter(([a, b]) => pathLength(pts.slice(a, b)) >= this.minBuried),
+        .filter(([a, b]) => pathLength(pts.slice(a, b)) >= (nested ? this.map.radius : this.minBuried)),
     ];
     if (walls.length === 0) return { run: span, rest: [] };
+    this.refused = true;
 
     const blocked = new Uint8Array(pts.length);
     for (const [a, b] of walls) for (let i = a; i < b; i++) blocked[i] = 1;
@@ -833,7 +1218,7 @@ class LevelCutter {
     // An opener is the entry that starts a seeded peel; it is allowed to meet
     // material on every side, which is what boring a hole is.
     if (!item.opener) {
-      const { run, rest } = this.splitAtWall(span);
+      const { run, rest } = this.splitAtWall(span, item.wave && !this.refused);
       // Nothing here may be cut after all — leave it standing rather than
       // pushing a piece back that would be offered again on the same terms.
       if (!run) return;
@@ -911,12 +1296,16 @@ class LevelCutter {
     let stock = 0;
     for (let k = 0; k <= n; k++) {
       const [x, y] = at((k / n) * length);
-      if (this.map.engagementAt(x, y) > 0) { flags[k] = 1; stock++; }
+      if (this.map.works(x, y)) { flags[k] = 1; stock++; }
     }
     if (stock === n + 1) return [span];
     if (stock === 0) return [];
     const spacing = length / n;
-    const margin = 1;                                // a probe either side
+    // Past the end of the stock by a probe, and by how far round the cutter's
+    // nose falls away over one cell: a pass that stops where the raster says the
+    // stock does leaves a wedge behind the curve of its own end, which in a strip
+    // thinner than a cell is stock no reading will ever show again.
+    const margin = Math.ceil(1 + Math.sqrt(2 * this.map.radius * this.map.grid.cellSize) / spacing);
     const joinGap = Math.max(1, Math.floor(2 * this.map.radius / spacing));
     // the runs of stock, widened by the margin, and merged across short gaps
     const runs = [];
@@ -945,6 +1334,21 @@ class LevelCutter {
   }
 
   /**
+   * A closed span begun somewhere it has nothing to cut, if there is such a
+   * place: cut into its stretches of stock from anywhere else, the stretch the
+   * seam falls in comes out as two, and the second of them is an entry.
+   */
+  startClear(span) {
+    if (!isClosed(span) || span.length < 5) return span;
+    const n = span.length - 1;
+    for (let i = 0; i < n; i++) {
+      if (this.map.works(span[i][0], span[i][1])) continue;
+      return i === 0 ? span : [...span.slice(i, n), ...span.slice(0, i + 1)];
+    }
+    return span;
+  }
+
+  /**
    * Would this span remove anything, or is it tracing air the peel already
    * passed? Sampled rather than walked: these run once per candidate per pick,
    * and the question is about whether a whole pass is worth making.
@@ -959,7 +1363,7 @@ class LevelCutter {
    */
   removesMaterial(span, whole = false) {
     for (const [x, y] of samplePath(span, this.probeStep, whole ? Infinity : PROBES)) {
-      if (this.map.engagementAt(x, y) > 0) return true;
+      if (this.map.works(x, y)) return true;
     }
     return false;
   }
@@ -1027,6 +1431,16 @@ class LevelCutter {
     for (const at of this.stoodAt(sx, sy, 2.5 * r)) {
       if (this.canStayDown(at, span[0])) return { at, certain: true };
     }
+    const outside = this.besideBillet(span[0]);
+    if (outside) return { at: outside, certain: false };
+    // A corner the last fronts met in is a span a millimetre long with stock on
+    // three sides, which no link is let near. Coming down on it is a plunge into
+    // solid the depth of the slab; stepping into it from ground the cutter has
+    // stood on is a few tenths of a second buried, as every step from one ring
+    // to the next is.
+    for (const at of this.stoodAt(sx, sy, Math.max(2 * this.bite, r))) {
+      if (this.withinRegion(at, span[0])) return { at, certain: true };
+    }
     // the direction the span runs, so the search starts to either side of it
     const [nx, ny] = span.length > 1
       ? [span[1][0] - sx, span[1][1] - sy] : [1, 0];
@@ -1051,14 +1465,53 @@ class LevelCutter {
   }
 
   /**
+   * A place just off the billet to come down at, for a span that begins near its
+   * edge: the first front of a level always does. There is nothing there to ramp
+   * into, and the way in is a step sideways of one bite.
+   *
+   * On the outline the centre stays in when the cutter touches the billet, and
+   * the least bit outside that, because a saw does not cut to the drawing. With
+   * a clamp or a face to keep off it stays on the outline itself, which is where
+   * the keep-outs are known to have been taken out of.
+   */
+  besideBillet([x, y]) {
+    let best = null;
+    for (const loop of this.beside) {
+      const n = loop.length / 2;
+      for (let i = 0, k = n - 1; i < n; k = i++) {
+        const ax = loop[k * 2];
+        const ay = loop[k * 2 + 1];
+        const dx = loop[i * 2] - ax;
+        const dy = loop[i * 2 + 1] - ay;
+        const lenSq = dx * dx + dy * dy;
+        let u = lenSq > 0 ? ((x - ax) * dx + (y - ay) * dy) / lenSq : 0;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        const px = ax + dx * u;
+        const py = ay + dy * u;
+        const d = Math.hypot(px - x, py - y);
+        if (!best || d < best.d) best = { d, px, py };
+      }
+    }
+    // no farther than the first front lies, or a cutter's radius where that is
+    // more: a short step sideways through solid is still kinder than a plunge
+    if (!best || best.d > Math.max(1.5 * this.bite, this.map.radius)) return null;
+    if (best.d > 1e-6
+      && !this.lineAllowed([best.px, best.py], [x, y])) return null;
+    const off = best.d > 1e-6 && !this.firm ? BESIDE / best.d : 0;
+    return [best.px + (best.px - x) * off, best.py + (best.py - y) * off];
+  }
+
+  /**
    * The few places nearest (x, y), within `within`, where the cutter has stood
    * at this level's depth — nearest first, as [x, y].
    *
    * Along a move the cutter was there for the whole of it, so the nearest point
    * of the *segment* counts and not only its ends: the disc about any of them
    * lies inside what the move swept, and that was cut down to the level.
+   *
+   * @param berth only places with nothing standing within this of the cutter
    */
-  stoodAt(x, y, within) {
+  stoodAt(x, y, within, berth = null) {
     const t = this.trail;
     const limit = within * within;
     const best = [];
@@ -1074,6 +1527,7 @@ class LevelCutter {
       const py = ay + dy * u;
       const d = (px - x) * (px - x) + (py - y) * (py - y);
       if (d > limit || (best.length >= STOOD_TRIES && d >= best[best.length - 1][0])) continue;
+      if (berth !== null && !(this.map.allowedAt(px, py) && this.map.clearAt(px, py, berth))) continue;
       best.push([d, px, py]);
       best.sort((p, q) => p[0] - q[0]);
       if (best.length > STOOD_TRIES) best.pop();
@@ -1084,8 +1538,24 @@ class LevelCutter {
   cutSpan(span, entry = false) {
     const [sx, sy] = span[0];
     const feed = entry ? FEED.LEAD : FEED.CUT;
+    const way = this.floorWay(span[0]);
+    if (way) {
+      this.report.links++;
+      const [ox, oy] = way.shift();
+      this.emit(ox, oy, this.z, FEED.LEAD);
+      const up = this.z + this.hopHeight;
+      this.rapidTo(this.px, this.py, up);
+      for (const [x, y] of way) this.rapidTo(x, y, up);
+      this.emit(this.px, this.py, this.z, FEED.PLUNGE);
+      this.emit(sx, sy, this.z, FEED.LEAD);
+      for (let i = 1; i < span.length; i++) this.emit(span[i][0], span[i][1], this.z, feed);
+      this.cursor = span[span.length - 1];
+      return;
+    }
     if (this.cursor && this.canStayDown(this.cursor, span[0])) {
       this.report.links++;
+      // up from the level under this one, through what it has just emptied
+      if (this.pz < this.z - 1e-9) this.rapidTo(this.px, this.py, this.z);
       this.emit(sx, sy, this.z, FEED.LEAD);
       for (let i = 1; i < span.length; i++) this.emit(span[i][0], span[i][1], this.z, feed);
       this.cursor = span[span.length - 1];
@@ -1305,6 +1775,23 @@ class LevelCutter {
     return true;
   }
 
+  /** The line itself against the region as it really is — see canStayDown. */
+  lineAllowed(from, to) {
+    return segmentInLoops(this.allowed, from[0], from[1], to[0], to[1], this.linkSlack)
+      && (!this.firm || segmentInLoops(this.firm, from[0], from[1], to[0], to[1], this.tolerance));
+  }
+
+  /** Is the straight way between two points inside the region, whatever stands on it? */
+  withinRegion(from, to) {
+    const dist = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    const steps = Math.max(2, Math.ceil(dist / this.map.grid.cellSize));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      if (!this.map.insideAt(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t)) return false;
+    }
+    return this.lineAllowed(from, to);
+  }
+
   canStayDown(from, to) {
     const dist = Math.hypot(to[0] - from[0], to[1] - from[1]);
     if (dist > this.linkLimit) return false;
@@ -1346,16 +1833,34 @@ class LevelCutter {
     // line reaches the *part*. Straying into the allowance is what the cell of
     // slack always allowed, and refusing that too cost a fifth more cutting on
     // parts that were never touched.
-    return segmentInLoops(this.allowed, from[0], from[1], to[0], to[1], this.linkSlack)
-      && (!this.firm || segmentInLoops(this.firm, from[0], from[1], to[0], to[1], this.tolerance));
+    return this.lineAllowed(from, to);
   }
 
-  finish() {
-    // The end of a level is a transition like any other: the next one starts
-    // somewhere else on the same job, and the crossing plane clears the job.
-    if (this.cursor) this.rapidTo(this.px, this.py, this.stockPlane ?? this.clearance);
+  /**
+   * Where the tool is and has been, for the next level of the same slab.
+   *
+   * That level is higher and begins beside the ground this one opened, so there
+   * is nothing to go home for: the tool rises to it and carries on, and may come
+   * down again wherever it has stood, because what is empty to this depth is
+   * empty to a lesser one.
+   *
+   * @param before what this level was handed, passed on if it cut nothing
+   */
+  handoff(before) {
     this.cl.flushMerged();
-    this.cursor = null;
+    if (!this.cursor) return before;
+    return {
+      px: this.px,
+      py: this.py,
+      pz: this.pz,
+      trail: this.trail,
+      // The end of a slab is a transition like any other: the next one starts
+      // somewhere else on the same job, and the crossing plane clears the job.
+      lift: () => {
+        this.rapidTo(this.px, this.py, this.stockPlane ?? this.clearance);
+        this.cl.flushMerged();
+      },
+    };
   }
 }
 
@@ -1424,6 +1929,24 @@ const OPEN_HAIR = 0.5;
 /** How many of the places the cutter has stood nearest a span an open descent tries before the raster's. */
 const STOOD_TRIES = 4;
 
+/** How far off the floor a crossing over ground this level has cut is made, in mm. */
+const LOW_HOP = 0.5;
+
+/** How far off the side of the billet the cutter comes down beside it, in mm. */
+const BESIDE = 0.2;
+
+/** What one corner of a way round costs, in seconds: slowing for it and getting back to speed. */
+const CORNER_SECONDS = 0.1;
+
+/** What such a crossing costs over its own length, in seconds — see hopWorth. */
+const HOP_SECONDS = 0.6;
+
+/** How much stock has to be left within reach before the slab is gone over again, in cutter radii squared. */
+const WORTH_SLICING = 0.25;
+
+/** How many times the load the pass was set to a cut has to be before it is a wall — see buriedWidth. */
+const WALL_LOAD = 2;
+
 /** How much taller than the part stock has to stand to count as left, in mm. */
 const STRANDED_HEIGHT = 5;
 
@@ -1466,6 +1989,59 @@ function strandedStock(lowest, standing, skip = null) {
 /** How close to the rim of the cutter a cell has to be before it counts as touched rather than entered. */
 const RIM = 0.01;
 
+/**
+ * How fast a rapid runs when a choice has to be made between two of them, in
+ * mm/s and mm/s²: a mill of the size this is mostly used with, see
+ * engine/motion.js.
+ */
+const RAPID_XY = { speed: TYPICAL_MACHINE.xy / 60, accel: TYPICAL_MACHINE.accel };
+const RAPID_Z = { speed: TYPICAL_MACHINE.z / 60, accel: TYPICAL_MACHINE.accelZ };
+
+/** Seconds from rest to rest over `distance`. */
+function rapidTime(distance, { speed, accel }) {
+  return distance > (speed * speed) / accel
+    ? distance / speed + speed / accel : 2 * Math.sqrt(Math.max(0, distance) / accel);
+}
+
+/** The smallest first: what the search for a way round takes its next step from. */
+class Heap {
+  constructor() { this.keys = []; this.items = []; }
+
+  get size() { return this.items.length; }
+
+  push(item, key) {
+    const { keys, items } = this;
+    let i = items.length;
+    while (i > 0) {
+      const up = (i - 1) >> 1;
+      if (keys[up] <= key) break;
+      keys[i] = keys[up]; items[i] = items[up];
+      i = up;
+    }
+    keys[i] = key; items[i] = item;
+  }
+
+  pop() {
+    const { keys, items } = this;
+    const top = items[0];
+    const key = keys.pop();
+    const item = items.pop();
+    const n = items.length;
+    if (n === 0) return top;
+    let i = 0;
+    for (;;) {
+      let next = 2 * i + 1;
+      if (next >= n) break;
+      if (next + 1 < n && keys[next + 1] < keys[next]) next++;
+      if (keys[next] >= key) break;
+      keys[i] = keys[next]; items[i] = items[next];
+      i = next;
+    }
+    keys[i] = key; items[i] = item;
+    return top;
+  }
+}
+
 /** Index ranges [start, end) over which `flags` is truthy (or falsy), in order. */
 function runsOf(flags, value) {
   const want = Boolean(value);
@@ -1475,6 +2051,16 @@ function runsOf(flags, value) {
     if (i < flags.length && Boolean(flags[i]) === want) { if (from < 0) from = i; continue; }
     if (from >= 0) out.push([from, i]);
     from = -1;
+  }
+  return out;
+}
+
+/** A flat path the other way round. */
+function reversed(path) {
+  const out = new Array(path.length);
+  for (let i = 0; i < path.length; i += 2) {
+    out[path.length - 2 - i] = path[i];
+    out[path.length - 1 - i] = path[i + 1];
   }
   return out;
 }
@@ -1519,53 +2105,63 @@ function densify(pts, step) {
  * stock up to 16mm thick (5mm on average) standing where the pass said it left
  * 0.3, for a finishing cutter to find.
  *
- * So the pass goes back for them: the same part, the same allowance, at a
- * fraction of a diameter apart, cutting only what the deep levels did not —
- * which is exactly a Z-level rough with rest machining read off this program's
- * own moves (engine/rest.js). Each slice is as thin as the step, so the bite is
- * light whatever its width, and on a part with no slopes there is nothing to
- * find and nothing is added.
+ * So there are levels between the deep ones, a fraction of a diameter apart.
+ * They used to be a second program, a Z-level rough of what the deep levels had
+ * left, run from the top down afterwards: slices a millimetre and a half thick,
+ * each cutting the full width of the step, at the light load of a finishing cut.
+ * Cut from the bottom of the slab up instead — see adaptive-plan.js — each takes
+ * a strip as wide as the slope goes back in one step and as tall as the slab
+ * above it, so the same steps come off in a fraction of the path. On a part with
+ * no slopes they open no ground and cost nothing.
  *
- * `params.stepUp` is the spacing in diameters; absent or zero leaves it off,
+ * `params.stepUp` is the spacing in diameters; absent or zero leaves them off,
  * which is what a program saved before this existed asks for.
  *
- * @returns { levels, step } or null when nothing was added
+ * @returns every level, the strategy's own included, from the top down
  */
-function stepUpPasses(cl, job, levels, clearance) {
-  const { tool, params, mesh, stock } = job;
+function stepUpLevels(params, mesh, tool, levels) {
   const step = Math.round(Math.max(0, params.stepUp ?? 0) * tool.diameter * 1000) / 1000;
-  if (!(step > 0.05)) return null;
+  if (!(step > 0.05)) return levels;
   let widest = 0;
   for (let i = 1; i < levels.length; i++) widest = Math.max(widest, levels[i - 1] - levels[i]);
-  if (!(widest > step * 1.5)) return null;
-  cl.merger?.flush();
-  const sofar = { moves: cl.data.subarray(0, cl.count * MOVE_STRIDE), count: cl.count };
-  const fine = { ...params, stepdown: step, restMachining: true, finishPasses: 0 };
-  const tolerance = params.tolerance ?? 0.01;
-  const cleared = clearedStack([{ cl: sofar, tool }], depthLevelsFor(fine, mesh, tool), { tolerance, stock });
-  if (cleared.length === 0) return null;
-  const extra = generateClear({
-    // What this pass left *and* what was cleared before it began — a facing
-    // pass ahead of it, say. Without the second, the fine levels above the first
-    // thing adaptive cut itself took the whole faced billet for stock: four laps
-    // of the billet through air at every level above the part, 7.6m of a 28m
-    // program on the hole plate after a face.
-    ...job, params: fine,
-    regions: { include: [], avoid: [], ...(job.regions ?? {}), cleared: mergeCleared(job.regions?.cleared, cleared) },
-  });
-  const heights = new Set();
-  let started = false;
-  eachMove(extra, (op, x, y, z, i, j, k, feed) => {
-    if (op === OP.RAPID) {
-      if (!started) { goHome(cl, clearance); started = true; }
-      cl.rapid(x, y, z);
-    } else if (op === OP.LINE && started) {
-      cl.cut(x, y, z, feed);
-      if (feed === FEED.CUT) heights.add(Math.round(z * 1000));
-    }
-  });
-  return heights.size ? { levels: heights.size, step } : null;
+  if (levels.length) widest = Math.max(widest, (params.topZ ?? 0) - levels[0]);
+  if (!(widest > step * 1.5)) return levels;
+  const merged = [...levels, ...depthLevelsFor({ ...params, stepdown: step }, mesh, tool)]
+    .sort((a, b) => b - a);
+  return merged.filter((z, i) => i === 0 || merged[i - 1] - z > 1e-6);
 }
+
+/**
+ * Does a level reach anywhere the ones under it in its slab did not? A sliver
+ * along a wall that both reach is two booleans disagreeing about one line.
+ */
+function opensGround(allowed, reached) {
+  const fresh = diffLoops(allowed, reached);
+  return fresh.length > 0 && offsetNormalized(fresh, -NEW_GROUND / 2, NEW_GROUND / 4).length > 0;
+}
+
+/** How wide a strip of new ground has to be before a level goes back for it, in mm. */
+const NEW_GROUND = 0.05;
+
+/**
+ * How far from its axis this cutter still cuts a floor, in mm: to the edge of a
+ * square end, and on a ball or a bull nose to where the nose has risen by half
+ * the allowance — nothing, next to what the pass leaves standing.
+ *
+ * Passes no farther apart than that leave no ridge taller, wherever two fronts
+ * meet; so it is also as wide as a bite is ever widened to.
+ */
+function floorRadiusOf(tool, stockToLeave) {
+  const { table, samples, radius, flat } = profileTable(tool);
+  if (flat) return radius;
+  const ridge = Math.max(LEAST_RIDGE, stockToLeave / 2);
+  let at = 0;
+  while (at < samples && table[at + 1] <= ridge) at++;
+  return Math.max(radius / 10, (radius * at) / samples);
+}
+
+/** The ridge a shaped cutter may leave on a floor where no allowance is asked for, in mm. */
+const LEAST_RIDGE = 0.05;
 
 /** The most turns a helical entry takes before it is steepened instead. */
 const HELIX_LAPS = 40;
@@ -1644,9 +2240,9 @@ function thinPath(path, minSegment) {
  */
 function summary({
   peak, entries, links, hops, steepest, seeds, opened, unopened,
-}, tool, target, merger) {
-  // `peak` is already a radial width in mm — see ClearingMap.widthAt
-  const peakBite = peak / tool.diameter;
+}, tool, target, merger, extra = '') {
+  // `peak` is in bites, each level's own — see LevelCutter.emit
+  const peakBite = peak * target;
   const over = peakBite > target * 1.5
     ? ` — heavier than the ${target.toFixed(2)}xD asked for; try a smaller cutter here`
     : '';
@@ -1680,5 +2276,5 @@ function summary({
     + `${walled}, `
     + `${plural(links, 'stay-down link')}, `
     + `${hops} crossing at the feed plane rather than at clearance, `
-    + `${dropped}% of the sampled points merged away${steep}${left}${over}`;
+    + `${dropped}% of the sampled points merged away${steep}${extra}${left}${over}`;
 }
