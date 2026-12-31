@@ -246,8 +246,14 @@ export class PieceChain {
     if (!(floor > 0) || done.length === 0) return false;
     const box = boxOf(pass.loop);
     if (Math.max(box[2] - box[0], box[3] - box[1]) > SMALL * this.radius) return false;
+    // Asked at the edge of the cutter, all round it: the line of the pass itself is
+    // always within reach of the pass beside it.
+    const rim = floor * 0.97;
     for (const [x, y] of startsOf(pass, floor)) {
-      if (!this.covered(x, y, floor)) return false;
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        if (!this.covered(x + rim * Math.cos(a), y + rim * Math.sin(a), floor)) return false;
+      }
     }
     const around = grownBox(box, floor);
     const cut = this.boxed.filter((one) => meets(one.box, around)).map((one) => one.loop);
@@ -284,6 +290,10 @@ export class PieceChain {
         if (!this.covered(a[0] + ux * s - uy * side, a[1] + uy * s + ux * side, this.radius)) return false;
       }
     }
+    // Standing still well inside one open region is the common yes: a drop in the
+    // air beside the billet.
+    if (length < 1e-6 && this.open.some((loops) => pointInLoops(loops, a[0], a[1])
+      && distanceToLoops(loops, a[0], a[1]) >= half)) return true;
     const band = length < 1e-6
       ? [footprint(a[0], a[1], half)] : swept([a[0], a[1], b[0], b[1]], half, false);
     const box = boxOf(band.flat());

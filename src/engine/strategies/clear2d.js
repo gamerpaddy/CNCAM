@@ -535,6 +535,32 @@ function orderRings(rings, airOutside, sides, step, spines = null) {
 }
 
 /**
+ * The same path with a point in the middle of every side that leaves the edge and
+ * comes back to it between two points that are on it.
+ *
+ * A straight wall is its two corners. Where a rest pass comes up to one, the edge
+ * of what is already cleared meets the wall at both of them, and asked of its
+ * points the whole wall was cleared ground: 28mm of a pocket's side, standing the
+ * full depth of it, that the pass sent in to finish the corners went past.
+ */
+function withMiddles(path, closed, edge, eps) {
+  const n = path.length / 2;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const x = path[i * 2];
+    const y = path[i * 2 + 1];
+    out.push(x, y);
+    if (i === n - 1 && !closed) break;
+    const k = (i + 1) % n;
+    const mx = (x + path[k * 2]) / 2;
+    const my = (y + path[k * 2 + 1]) / 2;
+    if (!isOnLoops(edge, mx, my, eps) && isOnLoops(edge, x, y, eps)
+      && isOnLoops(edge, path[k * 2], path[k * 2 + 1], eps)) out.push(mx, my);
+  }
+  return out;
+}
+
+/**
  * The stretches of a path that are not on the stock edge.
  *
  * The region's boundary runs exactly along the billet's edge wherever the
@@ -585,20 +611,45 @@ function standingTop(regions, loops, keepout, radius, z, zEntry) {
   return counted === 0 ? zEntry : Math.min(zEntry, top);
 }
 
+/**
+ * Is (x, y) on one of `loops`, within `eps`? The answer distanceToLoops gives,
+ * without working out how far off every side of them it is first: it is asked at
+ * every point of a ring, of the billet's whole outline, and is no at nearly all.
+ */
+function isOnLoops(loops, x, y, eps) {
+  for (const loop of loops) {
+    for (let i = 0, k = loop.length - 2; i < loop.length; k = i, i += 2) {
+      const ax = loop[k];
+      const bx = loop[i];
+      if ((ax < x - eps && bx < x - eps) || (ax > x + eps && bx > x + eps)) continue;
+      const ay = loop[k + 1];
+      const by = loop[i + 1];
+      if ((ay < y - eps && by < y - eps) || (ay > y + eps && by > y + eps)) continue;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / lenSq)) : 0;
+      if (Math.hypot(x - ax - dx * t, y - ay - dy * t) <= eps) return true;
+    }
+  }
+  return false;
+}
+
 function flatLength(path, closed = false) {
   let sum = 0;
   for (let i = 2; i < path.length; i += 2) sum += Math.hypot(path[i] - path[i - 2], path[i + 1] - path[i - 1]);
   return sum;
 }
 
-function offEdgeRuns(path, closed, edge, eps = 1e-4) {
+function offEdgeRuns(whole, closed, edge, eps = 1e-4) {
+  const path = withMiddles(whole, closed, edge, eps);
   const n = path.length / 2;
   if (n < 2) return [];
   const on = new Array(n);
   let any = false;
   let all = true;
   for (let i = 0; i < n; i++) {
-    on[i] = distanceToLoops(edge, path[i * 2], path[i * 2 + 1]) <= eps;
+    on[i] = isOnLoops(edge, path[i * 2], path[i * 2 + 1], eps);
     if (on[i]) any = true; else all = false;
   }
   if (!any) return [{ path, closed }];
@@ -754,7 +805,7 @@ function resampleLoop(loop, at) {
  */
 function touchesStockEdge(loop, outer, eps = 1e-4) {
   for (let i = 0; i < loop.length; i += 2) {
-    if (distanceToLoops(outer, loop[i], loop[i + 1]) <= eps) return true;
+    if (isOnLoops(outer, loop[i], loop[i + 1], eps)) return true;
   }
   return false;
 }

@@ -1,6 +1,12 @@
 // The exact drop cutter against answers that owe it nothing: the plane worked out
 // by hand, and every triangle searched point by point.
 import { test, assert } from './runner.js';
+import { loadSampleBuffer } from './samples.js';
+import { parseSTL } from '../io/stl.js';
+import { meshFromSoup } from '../geom/mesh.js';
+import { createSetup } from '../doc/schema.js';
+import { resolveSetup } from '../engine/setup.js';
+import { computeStock } from '../engine/stock.js';
 import { createDropCutter, cutterForm, TOUCH } from '../geom/drop-cutter.js';
 import {
   makeRamp, makePocketBlock, makeMushroom, makeRoundedPocketBlock, makeBox, makeTube,
@@ -134,6 +140,16 @@ test('coming off the head of a slope there is no gap between the face and its ed
       before = z;
     }
   }
+});
+
+test('nor beside a wall that leans by less than the hair, for a ball', async () => {
+  // found on clamp1, where the ground below was reported 2mm under the answer
+  const mesh = meshFromSoup(parseSTL(await loadSampleBuffer('clamp1.stl')));
+  const { meshes } = resolveSetup(createSetup(), [mesh], computeStock);
+  const drop = createDropCutter(meshes[0], { type: 'ball', diameter: 6.004 });
+  const [x, y] = [-20.648850367865684, 10.202004054361971];
+  const low = Math.min(drop(x - 5e-4, y), drop(x + 5e-4, y));
+  assert.ok(drop(x, y) > low - 1e-3, `${drop(x, y)} between neighbours no lower than ${low}`);
 });
 
 test('a cutter whose silhouette is not convex is not answered for', () => {
