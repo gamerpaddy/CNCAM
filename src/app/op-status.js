@@ -23,6 +23,13 @@ import { effectiveCutting } from '../engine/cutting.js';
 import { isFiveAxisOp } from '../engine/five/ops.js';
 import { fiveAxisEnabled } from './settings.js';
 
+/**
+ * What a tool record says that cannot move a path: who it is, what it looks like,
+ * and whether the app made it up. Everything else is in the fingerprint of every
+ * operation that uses the tool — see opFingerprint.
+ */
+const TOOL_LABELS = new Set(['id', 'name', 'image', 'coating', 'suggested']);
+
 /** Strategies whose depth does not come from a stepdown. */
 const NO_STEPDOWN = new Set([
   'drill', 'parallel3d', 'pencil', 'scallop', 'finish5', 'chamfer',
@@ -187,7 +194,7 @@ export function opFingerprint(doc, op, setup = null) {
     // a cutter you had already generated with marked all of its passes out of
     // date, for a change that cannot move a single move.
     tool && Object.fromEntries(
-      Object.entries(tool).filter(([k]) => k !== 'id' && k !== 'name' && k !== 'image' && k !== 'coating')),
+      Object.entries(tool).filter(([k]) => !TOOL_LABELS.has(k))),
     drawing && [drawing.paths, drawing.placement],
     // The models this setup machines, resolved — not the raw `modelIds`, which
     // is empty on every setup the app makes and so never changes. Importing or
@@ -622,7 +629,7 @@ export function toolNumberClashes(project) {
 
 /** What makes two tool records the same cutter: everything but who it is and how it is run. */
 const NOT_THE_CUTTER = new Set([
-  'id', 'name', 'number', 'image', 'coating', 'notes', 'favourite', 'favorite',
+  'id', 'name', 'number', 'image', 'coating', 'suggested', 'notes', 'favourite', 'favorite',
   'feedCut', 'feedPlunge', 'spindleRpm',
 ]);
 

@@ -100,7 +100,11 @@ engrave. That is how you cut a logo, a part number or a fold line, none of which
 are features of the part.
 
 Any of these can be dragged onto the window instead of opened from the toolbar —
-and so can a `.cncam` project, or a G-code file to check.
+and so can a `.cncam` project, or a G-code file to check. With nothing to hand,
+the empty window offers four parts of its own to try.
+
+A part arrives in a setup, with a billet round it and zero on top, and the next
+step on the list is **Propose operations**: import, propose, simulate, export.
 
 ### Milling operations
 
@@ -218,12 +222,25 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
 
 * **Propose operations from the part.** Reads the model — the top, the enclosed
   pockets, every round hole by size, the billet round the outline — and offers
-  the operations for them, in running order, as a checklist, with the cutters
-  (from your rack where it has them, new ones with speeds for your material
-  where it has not). A hole the size of a tapping drill offers the tap, switched
+  the operations for them, in running order, as a checklist, with the cutters:
+  from your tools if you have any in the project, and otherwise made up, with
+  speeds for your material and your machine. An operation added by hand is given
+  one the same way. A made-up cutter says that it is one until you say you have
+  it, and once there is a cutter of your own nothing is made up any more. A hole the size of a tapping drill offers the tap, switched
   off: a 5 mm hole is as likely to be a 5 mm hole as an M6. A recess that only
   opens on the underside is named rather than offered: it needs a second setup.
   Nothing is added until you say, and what you tick goes in as one undo step.
+* **Toolpaths that follow the edit.** Change a stepover and its path is redrawn a
+  moment later, in the background, with what the change did to the cycle time next
+  to the total. Only the operations the edit touches are computed, one being
+  computed for a value that has been changed again is given up, and one that takes
+  more than ten seconds waits for Generate. *Keep the toolpaths up to date while
+  editing*, in Options, turns it off.
+* **Speeds the machine has.** A 6 mm ball in aluminium wants 12,200 rpm and a knee
+  mill has 8,000. New cutters arrive inside the limits of the machine you chose,
+  with the feed brought down along with the spindle so that the chip stays the
+  same; where the machine was changed afterwards, the setup panel says which
+  operation asks for too much and one button fits them.
 * **Material.** A setup says what its billet is made of. It sets the speeds and
   feeds the tool wizard suggests (with chip thinning for a light cut), what each
   cut is checked against — surface speed, chip load, and the power it takes

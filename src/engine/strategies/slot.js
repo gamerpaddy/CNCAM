@@ -34,10 +34,10 @@ import { segmentInLoops } from '../../geom/inside.js';
 import { silhouetteAbove } from '../../geom/silhouette.js';
 import { depthPasses, stockReach } from '../stock.js';
 import {
-  orderByProximity, cutLoopWithRamp, cutSpanWithRamp, SteepRamps,
+  orderByProximity, startNearest, rampSlopeFor, cutLoopWithRamp, cutSpanWithRamp, SteepRamps,
 } from '../linking.js';
 import { orientLoop } from '../leads.js';
-import { applyRegionsToPaths } from '../regions.js';
+import { applyRegionsToPaths, regionsActive } from '../regions.js';
 import { entryPlane, crossingPlane, goHome, EntrySurface } from '../heights.js';
 import { applyCutting } from '../cutting.js';
 import { mergeTolerance } from '../simplify.js';
@@ -175,6 +175,24 @@ export function generateSlot({
     }
     return paths;
   });
+  // A ring nothing clips is one cut from the top to the bottom of it — see
+  // spiralDown. Lane by lane: the middle one to the floor, and the walls down
+  // beside it.
+  const whole = ({ points, closed }) => closed && (!regionsActive(regions) || levels.every((z) => {
+    const kept = applyRegionsToPaths([points], regions, { radius: r, tolerance, z });
+    return kept.closed.length === 1 && kept.open.length === 0;
+  }));
+  if (rampAngle > 0 && lanePaths.flat().every(whole)) {
+    for (const paths of lanePaths) {
+      for (const points of orderByProximity(paths.map((p) => p.points), cl.count > 0 ? lastXY(cl) : null)) {
+        if (spiralDown(cl, points, {
+          top: params.entryTopZ ?? params.topZ, floor: floorZ, stepdown: params.stepdown, clearanceZ,
+          crossAt, rampAngle, params, direction, onSteepen: (degrees) => ramps.note(degrees),
+        })) cutAnything = true;
+      }
+    }
+    continue;
+  }
   for (const z of levels) {
     surface.beginLevel();
     for (const paths of lanePaths) {
@@ -347,6 +365,114 @@ function shiftPath(points, closed, d, tolerance) {
   return [out];
 }
 
+/** The height the tool travels at on its way to a pass at `z`. */
+function homeOver(z, crossAt, clearanceZ) {
+  return crossAt != null && crossAt > z + 1e-9 ? Math.min(crossAt, clearanceZ) : clearanceZ;
+}
+
+/** Straight up out of wherever the tool is, and across to (x, y). */
+function travelTo(cl, x, y, home) {
+  if (cl.count > 0 && lastZ(cl) < home - 1e-9) cl.rapid(...lastXY(cl), home);
+  cl.rapid(x, y, home);
+}
+
+/**
+ * A closed lane from the top of the metal to the floor of the slot in one go.
+ *
+ * A ring cut a depth at a time ramps down over the first part of a lap, goes
+ * all the way round at depth, and has then been over the length of the ramp
+ * twice; and because the lap ends where the ramp did and not where the ring
+ * begins, the next depth climbed out of the slot and came back in for the
+ * start of it. Round a small hole the ramp is longer than the hole: on the hole
+ * plate and the clamp a quarter of the cutting was ramps under laps that cut
+ * the same ground again, and there were 56 and 72 climbs out of the slot.
+ *
+ * Going down all the time costs neither. A turn drops a stepdown at the most,
+ * so the metal in front of the cutter is never deeper than a depth pass takes,
+ * and no more than the ramp angle allows; the lap at the bottom takes the last
+ * turn's slope out of the floor.
+ */
+function spiralDown(cl, path, {
+  top, floor, stepdown, clearanceZ, crossAt, rampAngle, params, direction, onSteepen,
+}) {
+  if (path.length < 6 || !(top > floor + 1e-9)) return false;
+  let loop = orientLoop(path, direction, false);
+  if (cl.count > 0) loop = startNearest(loop, lastXY(cl));
+  const n = loop.length / 2;
+  const at = (i) => [loop[(i % n) * 2], loop[(i % n) * 2 + 1]];
+  let perimeter = 0;
+  for (let i = 0; i < n; i++) perimeter += Math.hypot(at(i + 1)[0] - at(i)[0], at(i + 1)[1] - at(i)[1]);
+  if (!(perimeter > 1e-6)) return false;
+  // the depth shared out as the depth passes share it
+  const turn = (top - floor) / Math.max(1, Math.ceil((top - floor) / Math.max(stepdown, 1e-6) - 1e-9));
+  const ramp = rampSlopeFor(turn, perimeter, rampAngle);
+  if (ramp.steepened) onSteepen?.((Math.atan(ramp.slope) * 180) / Math.PI);
+  const slope = Math.min(ramp.slope, turn / perimeter);
+
+  const [x0, y0] = at(0);
+  const home = homeOver(floor, crossAt, clearanceZ);
+  travelTo(cl, x0, y0, home);
+  const plane = entryPlane(params, top, floor);
+  if (plane != null && plane < home - 1e-9) cl.rapid(x0, y0, plane);
+  cl.cut(x0, y0, top, FEED.PLUNGE);
+  let z = top;
+  for (let i = 0; ; i++) {
+    const [ax, ay] = at(i);
+    const [bx, by] = at(i + 1);
+    const drop = Math.hypot(bx - ax, by - ay) * slope;
+    if (drop <= 1e-12) continue;
+    if (z - drop > floor + 1e-9) {
+      z -= drop;
+      cl.cut(bx, by, z, FEED.RAMP);
+      continue;
+    }
+    // the floor, part way along this side, and once round at it
+    const f = (z - floor) / drop;
+    const fx = ax + (bx - ax) * f;
+    const fy = ay + (by - ay) * f;
+    cl.cut(fx, fy, floor, FEED.RAMP);
+    for (let k = 1; k <= n; k++) cl.cut(...at(i + k), floor);
+    cl.cut(fx, fy, floor);
+    return true;
+  }
+}
+
+/**
+ * An open lane at one depth, entered at the end the tool is at and left at the
+ * other.
+ *
+ * The usual ramp into an open path (linking.js cutSpanWithRamp) goes on to the
+ * far end and comes all the way back, which takes the wedge under the ramp out
+ * and cuts the whole of the lane twice. Where the lane is longer than two ramps
+ * it is quicker to turn round at the bottom of the ramp, take the wedge out,
+ * and go once along — which also leaves the tool at the end the next depth can
+ * start from.
+ */
+function cutOpen(cl, pts, zEntry, z, rampAngle, onSteepen) {
+  const emit = (x, y, zz, feed = FEED.CUT) => cl.cut(x, y, zz, feed);
+  let length = 0;
+  for (let i = 1; i < pts.length; i++) length += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  const run = rampAngle > 0 ? (zEntry - z) / Math.tan((rampAngle * Math.PI) / 180) : 0;
+  if (!(run > 1e-9) || length < 2 * run) {
+    cutSpanWithRamp(emit, pts, zEntry, z, rampAngle, { onSteepen });
+    return;
+  }
+  emit(...pts[0], zEntry, FEED.PLUNGE);
+  const ramped = [pts[0]];
+  let gone = 0;
+  for (let i = 1; gone < run - 1e-9; i++) {
+    const [ax, ay] = pts[i - 1];
+    const [bx, by] = pts[i];
+    const side = Math.hypot(bx - ax, by - ay);
+    const t = Math.min(1, (run - gone) / Math.max(side, 1e-12));
+    gone += side * t;
+    ramped.push([ax + (bx - ax) * t, ay + (by - ay) * t]);
+    emit(...ramped[ramped.length - 1], Math.max(z, zEntry - ((zEntry - z) * gone) / run), FEED.RAMP);
+  }
+  for (let i = ramped.length - 2; i >= 0; i--) emit(...ramped[i], z, FEED.LEAD);
+  for (let i = 1; i < pts.length; i++) emit(...pts[i], z);
+}
+
 /**
  * One lane of one path at one depth. @returns whether anything was emitted
  *
@@ -361,8 +487,7 @@ function shiftPath(points, closed, d, tolerance) {
 function cutOne(cl, path, closed,
   { z, zEntry, clearanceZ, crossAt, rampAngle, feedPlane, direction, onSteepen = null }) {
   const n = path.length / 2;
-  const home = crossAt != null && crossAt > z + 1e-9
-    ? Math.min(crossAt, clearanceZ) : clearanceZ;
+  const home = homeOver(z, crossAt, clearanceZ);
   // Is the tool already standing in this slot, at the depth the pass above it
   // left, over the point this one starts from? Then there is nothing to lift
   // out for: the next pass begins where the last one ended. Every pass used to
@@ -373,14 +498,10 @@ function cutOne(cl, path, closed,
     const lz = lastZ(cl);
     return Math.hypot(lx - x, ly - y) < 1e-6 && lz <= zEntry + 1e-6 && lz >= z - 1e-6;
   };
-  const travelTo = (x, y) => {
-    if (cl.count > 0 && lastZ(cl) < home - 1e-9) cl.rapid(...lastXY(cl), home);
-    cl.rapid(x, y, home);
-  };
   if (closed) {
     if (n < 3) return false;
     const loop = orientLoop(path, direction, false);
-    if (!standingAt(loop[0], loop[1])) travelTo(loop[0], loop[1]);
+    if (!standingAt(loop[0], loop[1])) travelTo(cl, loop[0], loop[1], home);
     cutLoopWithRamp(cl, loop, zEntry, z, rampAngle, { feedPlane, onSteepen });
     return true;
   }
@@ -390,10 +511,9 @@ function cutOne(cl, path, closed,
   // an open line is cut from whichever end the tool is at
   if (standingAt(pts[n - 1][0], pts[n - 1][1])) pts = pts.reverse();
   if (!standingAt(pts[0][0], pts[0][1])) {
-    travelTo(pts[0][0], pts[0][1]);
+    travelTo(cl, pts[0][0], pts[0][1], home);
     if (feedPlane != null && feedPlane > z + 1e-9) cl.rapid(pts[0][0], pts[0][1], feedPlane);
   }
-  cutSpanWithRamp((x, y, zz, feed = FEED.CUT) => cl.cut(x, y, zz, feed),
-    pts, zEntry, z, rampAngle, { onSteepen });
+  cutOpen(cl, pts, zEntry, z, rampAngle, onSteepen);
   return true;
 }

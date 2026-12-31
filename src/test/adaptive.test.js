@@ -280,7 +280,7 @@ test('adaptive keeps the cutter clear of an overhanging cap', () => {
   assert.ok(worst > r - 0.05, `cut ${worst.toFixed(3)}mm from the cap, need >= ${r}`);
 });
 
-test('adaptive lifts the tool less often than Z-level clearing, despite more passes', () => {
+test('adaptive hardly lifts the tool, despite cutting further than Z-level clearing', () => {
   const mesh = makeBox(20, 20, 10);
   const stock = { min: [-20, -20, 0], max: [40, 40, 10] };
   const params = paramsFor();
@@ -296,8 +296,11 @@ test('adaptive lifts the tool less often than Z-level clearing, despite more pas
   assert.ok(adaptive.cutLength > zlevel.cutLength,
     `adaptive cuts further — that is the trade `
     + `(${adaptive.cutLength.toFixed(0)} vs ${zlevel.cutLength.toFixed(0)} mm)`);
-  assert.ok(adaptive.retracts < zlevel.retracts,
-    `but lifts fewer times (${adaptive.retracts} vs ${zlevel.retracts})`);
+  // This used to be "fewer times than Z-level clearing", which was a statement
+  // about Z-level clearing lifting after every pass. It no longer does (see
+  // strategies/clear-chain.js), so adaptive is held to a number of its own: the
+  // one it had when the comparison was written.
+  assert.ok(adaptive.retracts <= 18, `but it lifts seldom (${adaptive.retracts})`);
 });
 
 test('a flat floor at the final depth is machined, not treated as an obstacle', () => {

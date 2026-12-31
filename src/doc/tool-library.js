@@ -528,10 +528,12 @@ export function coarsePitch(diameter) {
  *
  * @param workDiameter for lathe tools, the diameter of the bar being cut, which
  *   is what sets the surface speed. Ignored for milling.
+ * @param machine the machine the cutter goes in, when there is one: a suggestion
+ *   is never for a speed its spindle does not have — see fitToMachine.
  */
 export function suggestCutting({
   type = 'flat', diameter = 6, flutes, tipAngle = 0, workDiameter = 30, pitch = 0,
-  material, radialEngagement,
+  material, radialEngagement, machine,
 }) {
   // A spot drill is its own family now, but projects saved before it was still
   // hold theirs as short, blunt drills — and those are spot drills whatever
@@ -564,7 +566,7 @@ export function suggestCutting({
     : lathe
       ? clampRound(rpm * spec.fz, 10, 600, 5)
       : clampRound(rpm * teeth * spec.fz * chipFactor * thinning * diameter, 20, 6000, 10);
-  return {
+  const suggestion = {
     flutes: teeth,
     fluteLength: Math.round(defaultFluteLength(type, diameter, tipAngle) * 10) / 10,
     spindleRpm: rpm,
@@ -580,6 +582,58 @@ export function suggestCutting({
       : Math.max(10, Math.round((feedCut * (lathe ? 0.8 : 0.35)) / 5) * 5),
     shank: [{ diameter: shankFor(diameter), length: Math.max(25, diameter * 4) }],
     holder: [{ diameter: Math.max(25, diameter * 2.5), length: 50 }],
+  };
+  return { ...suggestion, ...fitToMachine({ type: family, pitch: pitch > 0 ? pitch : coarsePitch(diameter), ...suggestion }, machine) };
+}
+
+/**
+ * A cutter's speed and feeds brought inside what a machine can do, with the chip
+ * kept as it was.
+ *
+ * A spindle asked for 12200 rpm that tops out at 8000 turns at 8000, and the
+ * control says nothing. The feed worked out for 12200 goes on as programmed, so
+ * every tooth takes half as much again as it was meant to — on the smallest
+ * cutters in the drawer, which are the ones asked for the speed in the first
+ * place. So the feeds come down with the spindle.
+ *
+ * The same the other way round: an axis asked for more feed than it is allowed
+ * does not reach it, and the teeth rub at a speed chosen for a chip they are not
+ * getting. The spindle comes down with the feed, no further than it will turn.
+ *
+ * @param cutting { spindleRpm, feedCut, feedPlunge, type, pitch } — a tool, or
+ *   what an operation runs one at (engine/cutting.js effectiveCutting)
+ * @returns { spindleRpm, feedCut, feedPlunge }, or null when it fits as it is
+ */
+export function fitToMachine(cutting, machine) {
+  const rpm = cutting?.spindleRpm;
+  const feed = cutting?.feedCut;
+  if (!machine || !(rpm > 0) || !(feed > 0)) return null;
+  const most = machine.spindleMax > 0 ? machine.spindleMax : Infinity;
+  const least = machine.spindleMin > 0 ? machine.spindleMin : 0;
+  const fastest = machine.maxFeed > 0 ? machine.maxFeed : Infinity;
+  const plunge = cutting.feedPlunge > 0 ? cutting.feedPlunge : 0;
+
+  let scale = Math.min(1, most / rpm);
+  const overFeed = Math.min(1, fastest / (Math.max(feed, plunge) * scale));
+  const tapping = cutting.type === 'tap';
+  // a tap's feed is its pitch, so both come down together or the thread is torn
+  let speed = rpm * scale;
+  if (overFeed < 1) speed = tapping ? speed * overFeed : Math.max(speed * overFeed, Math.min(speed, least));
+  scale *= overFeed;
+  if (scale > 1 - 1e-9) return null;
+
+  // down, never up: rounding is not a reason to ask for more than the limit
+  const round = (v, step) => Math.max(1, Math.floor(v / step + 1e-9) * step);
+  const spindleRpm = round(speed, speed < most * (1 - 1e-9) && speed >= 1000 ? 10 : 1);
+  if (tapping && cutting.pitch > 0) {
+    const turning = Math.floor(spindleRpm * cutting.pitch);
+    return { spindleRpm, feedCut: turning, feedPlunge: turning };
+  }
+  const fine = (v) => round(v, v >= 200 ? 10 : v >= 20 ? 5 : 1);
+  return {
+    spindleRpm,
+    feedCut: fine(feed * scale),
+    feedPlunge: plunge > 0 ? fine(plunge * scale) : cutting.feedPlunge,
   };
 }
 

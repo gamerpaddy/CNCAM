@@ -41,7 +41,7 @@ function hasAny(list) { return Array.isArray(list) && list.length > 0; }
  * slice, which is the smallest area and claims the least. The stack is deepest
  * first, so that is the head of it.
  */
-function clearedAt(regions, z) {
+export function clearedLoopsAt(regions, z) {
   const stack = regions?.cleared;
   if (!hasAny(stack)) return [];
   // an ordinary loop list, from before this was a stack
@@ -101,7 +101,7 @@ export function regionRefusal(regions, radius = 0, tolerance = 0.01) {
  */
 function toolAdjusted(regions, radius, tolerance, includeGrow = -radius, keepPick = false,
   z, minClearedWidth = 0) {
-  const cleared = clearedAt(regions, z);
+  const cleared = clearedLoopsAt(regions, z);
   return {
     avoid: hasAny(regions?.avoid) ? offsetLoops(regions.avoid, radius, tolerance) : [],
     include: hasAny(regions?.include)
@@ -387,7 +387,7 @@ export function mergeCleared(a, b) {
   const flank = Math.max(0, ...[...a, ...b].map((slice) => slice.flank ?? 0));
   return zs.map((z) => ({
     z,
-    loops: unionLoops([...clearedAt({ cleared: a }, z), ...clearedAt({ cleared: b }, z)]),
+    loops: unionLoops([...clearedLoopsAt({ cleared: a }, z), ...clearedLoopsAt({ cleared: b }, z)]),
     flank,
   })).filter((slice) => slice.loops.length > 0);
 }
@@ -463,7 +463,7 @@ export function applyRegionsToArea(loops, regions, {
   if (avoid.length) out = diffLoops(out, avoid);
   if (cleared.length) {
     out = diffLoops(out, cleared);
-    out = reachingMetal(out, clearedAt(regions, z), radius, tolerance);
+    out = reachingMetal(out, clearedLoopsAt(regions, z), radius, tolerance);
   }
   return out;
 }
