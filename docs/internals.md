@@ -1388,6 +1388,13 @@ against its own idea of the answer.
   (`onlyLevel`): elsewhere the cutter counts as passing, so rows and laps end at the
   foot of a slope as they do at a wall, and a ball with rest machining on follows
   with the slopes alone.
+- **Holes left to the drill** (`engine/hole-caps.js`). To a milling strategy a round
+  hole is a way down that the cutter fits, so a roughing pass with a small cutter went
+  down every one of them in a helix, ten times as long as the drill takes, and a
+  finishing ball dived into holes nothing had opened yet. `drilledUpTo` closes the holes
+  up to that size with a disc over the mouth, on the copy of the part the strategy is
+  given and nowhere else. A cap lies in the face the hole is in, to the last digit: a
+  hundredth above it is one more level for the roughing to stop at.
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the

@@ -66,6 +66,7 @@ export function threadForHole(diameter, pitch) {
  * reasons.
  *
  * @param centreOnly a hole counts as open when its centre is — see drill.js findHoles
+ * @param upTo only holes up to this diameter, mm; 0 for any
  * @param outward look for bosses rather than holes — external thread milling,
  *   and nothing else so far. The two are the same scan (see drill.js), and the
  *   only thing that changes here is the noun in the warnings, because "no round
@@ -73,6 +74,7 @@ export function threadForHole(diameter, pitch) {
  */
 function holesFor(cl, {
   mesh, tool, params, regions, wantDiameter, radiusUsed, what, outward = false, centreOnly = false,
+  upTo = 0,
 }) {
   const bounds = computeBounds(mesh.positions);
   const topZ = Math.min(params.topZ, bounds.max[2]);
@@ -86,7 +88,8 @@ function holesFor(cl, {
   const found = (outward ? findBosses : findHoles)(mesh, {
     topZ, bottomZ, bounds, covered, centreOnly,
   });
-  const asked = (h) => !(wantDiameter > 0) || Math.abs(h.r * 2 - wantDiameter) <= matchTol;
+  const asked = (h) => (!(wantDiameter > 0) || Math.abs(h.r * 2 - wantDiameter) <= matchTol)
+    && (!(upTo > 0) || h.r * 2 <= upTo + 0.05);
   const matched = found.filter(asked);
   const hidden = covered.filter(asked);
   noteCovered(cl, hidden);
@@ -95,6 +98,8 @@ function holesFor(cl, {
     if (hidden.length === 0) cl.warn(found.length === 0
       ? `no round ${outward ? 'bosses' : 'holes'} found between `
         + `Z${topZ.toFixed(2)} and Z${bottomZ.toFixed(2)}`
+      : !(wantDiameter > 0) ? `no ${noun} is ⌀${upTo} or under — this part has `
+        + `${[...new Set(found.map((h) => (h.r * 2).toFixed(2)))].join(', ')}mm holes`
       : `no ${noun} matches ⌀${wantDiameter.toFixed(2)}±${matchTol} — this part has `
         + `${[...new Set(found.map((h) => (h.r * 2).toFixed(2)))].join(', ')}mm `
         + `${outward ? 'bosses' : 'holes'}. ${what}`);
@@ -159,6 +164,8 @@ export function generateSpot({
     what: '',
     // how wide the way down is gets asked below, of every hole
     centreOnly: true,
+    // the ones that are drilled, when the big ones are milled
+    upTo: params.drilledUpTo ?? 0,
   });
   if (found.length === 0) return cl.finish();
 

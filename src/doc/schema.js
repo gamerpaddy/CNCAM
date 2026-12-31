@@ -494,6 +494,10 @@ export function createOperation(type = 'contour2d') {
       // Rest machining: skip what the operations before this one already took
       // off. See engine/rest.js.
       restMachining: false,
+      // Round holes up to this diameter are drilled: milling goes over them as if
+      // they were filled, and spotting takes them and no others. 0 is off. See
+      // engine/hole-caps.js.
+      drilledUpTo: 0,
       // Engraving: cut at a depth below the surface rather than at one Z.
       // See engine/strategies/engrave.js.
       engraveFollow: true,

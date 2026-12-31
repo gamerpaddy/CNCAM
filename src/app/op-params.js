@@ -104,6 +104,9 @@ const CLOSED_PASSES = ['contour2d', 'pocket', 'clear2d', 'waterline'];
 const DIRECTIONAL = [...CLOSED_PASSES, 'adaptive', 'chamfer', 'engrave', 'vcarve', 'bore', 'slot',
   'threadMill'];
 const LEADABLE = [...CLOSED_PASSES, 'chamfer'];
+// the passes that can go over the drilled holes: engine/hole-caps.js LEAVES_DRILLED
+const LEAVES_HOLES = ['contour2d', 'pocket', 'clear2d', 'adaptive', 'parallel3d', 'scallop',
+  'waterline', 'pencil'];
 
 /**
  * What Top Z and Bottom Z mean for this strategy.
@@ -288,6 +291,11 @@ export const OP_PARAM_GROUPS = [
           : null),
         // a drawn circle has no floor to stop at, so there is nothing to choose
         when: (op) => !op.params.drawingId,
+      },
+      {
+        key: 'drilledUpTo', label: 'Holes up to (mm)', min: 0, max: 100, step: 0.5, ops: ['spot'],
+        hint: 'The largest hole to spot. Set it when the big ones are milled, not drilled: a spot '
+          + 'in the floor of a finished counterbore is a mark. 0 spots every hole',
       },
       {
         key: 'diameterTol', label: 'Diameter match (±mm)', step: 0.1, min: 0, max: 10, ops: ['drill'],
@@ -476,6 +484,12 @@ export const OP_PARAM_GROUPS = [
           : op.type.startsWith('turn')
             ? 'Radial allowance — how much bigger than finished size roughing leaves it'
             : null),
+      },
+      {
+        key: 'drilledUpTo', label: 'Leave drilled holes up to (mm)', min: 0, max: 100, step: 0.5,
+        ops: LEAVES_HOLES,
+        hint: 'Round holes up to this size are left to the drill: the pass goes over them as if '
+          + 'they were filled. 0 goes down every hole the cutter fits',
       },
       {
         key: 'restMachining', label: 'Skip what earlier passes cleared', type: 'checkbox',

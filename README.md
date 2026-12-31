@@ -118,7 +118,9 @@ step on the list is **Propose operations**: import, propose, simulate, export.
 | 3D finishing | Parallel finish, Waterline finish, Constant-scallop finish, Pencil finish |
 
 Roughing is stock aware and can rest machine against what an earlier operation
-already took off, so the finisher is not cutting air for an hour.
+already took off, so the finisher is not cutting air for an hour. Any milling pass
+can leave the holes that are going to be drilled (*Leave drilled holes up to*), and
+goes over them as if they were filled.
 
 A hole is finished, not just made: spot the centres so the drill starts where it
 was told, drill them, and then either **tap** them — rigid tapping, spindle

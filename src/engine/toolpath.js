@@ -7,6 +7,7 @@ import {
 import { estimateSeconds, TYPICAL_MACHINE } from './motion.js';
 import { fixtureTop } from './fixtures.js';
 import { clampParams, nonNumeric } from './param-limits.js';
+import { capHoles, LEAVES_DRILLED } from './hole-caps.js';
 import { generateCommand } from './strategies/command.js';
 import { generateFace } from './strategies/face.js';
 import { generateContour } from './strategies/contour.js';
@@ -446,7 +447,8 @@ export function generateToolpath(given) {
       + 'there is no depth to cut');
     return cl.finish();
   }
-  const cl = generate(clamped);
+  const drilled = LEAVES_DRILLED.has(clamped.type) ? clamped.params.drilledUpTo : 0;
+  const cl = generate(drilled > 0 ? { ...clamped, mesh: capHoles(clamped.mesh, drilled) } : clamped);
   if (heldNotes.length) {
     cl.notes = [...(cl.notes ?? []), ...heldNotes.map((text) => ({ level: 'warn', text }))];
   }
