@@ -214,6 +214,14 @@ asked of the ground (the billet's outside, what the level below cleared, what
 earlier passes and earlier operations cut), and the tool centre is held out of the
 part and the clamps for every such move.
 
+**A slot and a pocket stay in the hole they are making.** A slot round a loop goes
+down it continuously, a stepdown a turn at the most and no steeper than the ramp
+angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one
+is ramped into over its first stretch only and left at the end the next depth
+starts from. A pocket is cut to its floor, through whatever pockets open below it,
+before the tool crosses to the next (`pocket.js`). A zigzag facing pass comes on
+to the billet and leaves it clear of the edge, and in between turns round *on* it.
+
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
 size rather than roughly where the drill wandered — is milled, and a milled

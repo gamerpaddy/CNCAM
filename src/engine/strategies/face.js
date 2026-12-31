@@ -184,6 +184,19 @@ export function generateFace({
   const shaped = regionsActive(regions) || !isOwnBounds(area);
   const crossAt = crossingPlane(params, stock, fixtures);
 
+  // Where a zigzag turns round. The overrun is for coming on to the billet and
+  // for leaving it; between two rows the tool stays down, and driving a radius
+  // and more out into the air to step over and come back was a fifth of the
+  // whole pass with a ⌀25 mill on a 100mm plate. With the centre on the edge
+  // of the billet the cutter has cut the row to its end for well past half a
+  // stepover to either side, and stepping over there has half of it in the metal
+  // — less than the row takes.
+  //
+  // Only where the edge is the end of the row: square to it, with no region that
+  // may end a row somewhere else.
+  const turnsAtEdge = !oneWay && !shaped && [cos, sin].some((v) => Math.abs(v) < 1e-9)
+    && step / 2 < rFloor * 0.95;
+
   let zEntry = params.topZ;
   for (const z of depthPasses(params.topZ, floorZ, params.stepdown)) {
     let forward = true;
@@ -192,9 +205,12 @@ export function generateFace({
     const home = crossAt != null && crossAt > z + 1e-9
       ? Math.min(crossAt, clearance) : clearance;
 
-    for (const v of rows) {
-      const a = toWorld(forward ? uMin : uMax, v);
-      const b = toWorld(forward ? uMax : uMin, v);
+    for (const [row, v] of rows.entries()) {
+      const pullIn = overrun * (forward ? 1 : -1);
+      const start = (forward ? uMin : uMax) + (turnsAtEdge && row > 0 ? pullIn : 0);
+      const end = (forward ? uMax : uMin) - (turnsAtEdge && row < rows.length - 1 ? pullIn : 0);
+      const a = toWorld(start, v);
+      const b = toWorld(end, v);
       // one span across the whole row, or the pieces of it that survive the
       // region — in the order the tool is travelling, so a row broken by an
       // island is still cut left to right
