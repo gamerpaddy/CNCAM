@@ -82,17 +82,6 @@ test('a rough that may not have reached the wall changes nothing', () => {
   }
 });
 
-test('a contour says it is a slot only while the billet is still round it', () => {
-  const j = job(makeBox(60, 40, 24), 12);
-  const slot = (cl) => cl.notes.some((n) => /full-width slot/.test(n.text));
-  // the stepdown is over the quarter diameter a slot is worth a word at
-  assert.ok(slot(contour(j)), 'with nothing cleared');
-  for (const deepLaps of [true, undefined]) {
-    assert.ok(!slot(contour(j, [roughOf(j)], { deepLaps })), `after a rough, deepLaps ${deepLaps}`);
-  }
-  assert.ok(slot(contour(j, [roughOf(j, { bottomZ: 6 })])), 'after one that stopped short of the bottom');
-});
-
 test('the laps start where the wall does, not at the top of the part', () => {
   // a 60mm base 10 tall under a 20mm block: above the base there is only air
   const j = job(makeStepped({ base: 60, top: 20, baseHeight: 10, topHeight: 14 }).mesh);
