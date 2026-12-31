@@ -5,6 +5,7 @@ import { test, assert } from './runner.js';
 import { generateToolpath } from '../engine/toolpath.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
 import { createDropCutter } from '../geom/drop-cutter.js';
+import { surfaceProbe } from '../geom/heightmap.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import {
   makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock,
@@ -177,5 +178,43 @@ test('a jump in the surface is gone round by its corner, never across it', () =>
       assert.close(a[0], b[0], 1e-9, 'straight down');
       assert.ok(!high(a[0]), 'on the low side of it');
     }
+  }
+});
+
+test('behind a roughing pass a flat cutter takes level ground in wide rows, and leaves none of it', () => {
+  // a pocket with corners rounder than the cutter, so that the floor's edge is met at every angle
+  const made = makeRoundedPocketBlock({ w: 80, d: 50, pocketW: 50, pocketD: 30, pocketR: 6, depth: 8 });
+  const length = (run) => run.moves.reduce((s, { a, b, cut }) => s + (cut ? Math.hypot(b[0] - a[0], b[1] - a[1]) : 0), 0);
+  for (const tool of [FLAT, BULL]) {
+    const wide = finish('parallel3d', made, tool, {}, { earlier: ROUGH });
+    const close = finish('parallel3d', made, tool, { stepoverFlat: 0 }, { earlier: ROUGH });
+    assert.ok(length(wide) < length(close) / 2, `${tool.type}: ${length(wide).toFixed(0)}mm against ${length(close).toFixed(0)}`);
+    // with nothing roughed ahead of it the rows are as deep as the billet, and stay as asked
+    assert.ok(length(finish('parallel3d', made, tool)) > length(close) * 0.8, 'close where the depth is not known');
+    // every place the axis may stand at the floor's height: the level part of the
+    // cutter has been over the ground under it
+    const drop = createDropCutter(wide.mesh, tool);
+    const level = tool.type === 'bull' ? tool.diameter / 2 - tool.cornerRadius : tool.diameter / 2;
+    const ground = surfaceProbe(wide.mesh);
+    const [x0, y0] = wide.min; const [x1, y1] = wide.max;
+    let missed = 0;
+    let asked = 0;
+    for (let y = y0 + 0.5; y < y1; y += 1.1) {
+      for (let x = x0 + 0.5; x < x1; x += 1.1) {
+        const z = drop(x, y);
+        // over the face itself, not out over the pocket with the rim on its edge
+        if (Math.abs(z - ground(x, y)) > 1e-3) continue;
+        asked++;
+        const over = wide.moves.some(({ a, b, cut }) => {
+          if (!cut || Math.abs(a[2] - z) > 0.006 || Math.abs(b[2] - z) > 0.006) return false;
+          const dx = b[0] - a[0]; const dy = b[1] - a[1];
+          const t = Math.min(1, Math.max(0, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+          return Math.hypot(a[0] + dx * t - x, a[1] + dy * t - y) <= level;
+        });
+        if (!over) missed++;
+      }
+    }
+    assert.ok(asked > 1000, `${asked} places asked`);
+    assert.eq(missed, 0, `${tool.type}: places never cut`);
   }
 });

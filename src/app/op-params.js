@@ -431,6 +431,13 @@ export const OP_PARAM_GROUPS = [
           || (op.params.slotWidth ?? 0) > 0,
       },
       {
+        key: 'stepoverFlat', label: 'Stepover on flats (×D)', step: 0.05, min: 0, max: 0.8, ops: ['parallel3d'],
+        hint: 'For a flat or bull-nose cutter: on level ground it leaves no ridge between '
+          + 'its passes, so they can be much further apart there than on a slope. Used '
+          + 'where a roughing pass before this one has left the flats nearly to size, and '
+          + 'never wider than the flat of the cutter allows. 0 steps the same everywhere.',
+      },
+      {
         key: 'engagement', label: 'Radial bite (×D)', step: 0.05, min: 0.01, max: 1, ops: ['adaptive'],
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
       },
