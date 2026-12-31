@@ -9,8 +9,12 @@ import { simulateRemoval } from '../engine/simulate.js';
 import { planLevels, orderPieces } from '../engine/strategies/clear-plan.js';
 import { pitchFor } from '../engine/strategies/bore.js';
 import { computeBounds, meshFromSoup, mergeMeshes } from '../geom/mesh.js';
+import { clearedStack } from '../engine/rest.js';
+import { depthLevelsFor } from '../engine/stock.js';
 import { loopArea } from '../geom/clipper.js';
-import { makeBox, makeMushroom, makeTube, makeTwoPockets } from './fixtures.js';
+import {
+  makeBox, makeIslandPocket, makeMushroom, makeTube, makeTwoPockets,
+} from './fixtures.js';
 import { cutsOf } from './cuts.js';
 
 const FLAT = {
@@ -233,6 +237,33 @@ test('an enclosed pocket is still ramped into and never plunged', () => {
   }
   assert.ok(ramps > 0, 'there is a ramp');
   assert.ok((steepest * 180) / Math.PI < 10, `at ${((steepest * 180) / Math.PI).toFixed(1)}°`);
+});
+
+test('a rest pass cuts a straight wall that starts and ends on cleared ground', () => {
+  // The big cutter's allowance and corners are left round this pocket. Along one
+  // wall what it cleared comes up to both ends of the side and nowhere between,
+  // and read off the two ends the whole side was cleared: it stood full height.
+  const { mesh } = makeIslandPocket();
+  const { min, max } = computeBounds(mesh.positions);
+  const stock = { kind: 'box', min: [min[0] - 4, min[1] - 4, min[2]], max: [max[0] + 4, max[1] + 4, max[2] + 1] };
+  const big = { ...FLAT, diameter: 12 };
+  const small = { ...FLAT, diameter: 4 };
+  const params = { ...PARAMS, topZ: stock.max[2], bottomZ: 0, clearanceHeight: 30 };
+  const rough = generateToolpath({ type: 'clear2d', name: 'r', tool: big, mesh, stock, params: { ...params, stepdown: 6 } });
+  const fine = { ...params, stepdown: 2, restMachining: true };
+  const cleared = clearedStack([{ cl: rough, tool: big }], depthLevelsFor(fine, mesh, small), { tolerance: 0.01, stock });
+  const rest = generateToolpath({
+    type: 'clear2d', name: 'x', tool: small, mesh, stock, params: fine, regions: { include: [], avoid: [], cleared },
+  });
+  // the same ground with nothing cleared before it is what the pair should leave
+  const alone = generateToolpath({ type: 'clear2d', name: 'a', tool: small, mesh, stock, params: { ...params, stepdown: 2 } });
+  const standing = (ops) => {
+    const { final, cellSize } = simulateRemoval({ stock, ops, maxCells: 120_000 });
+    return final.reduce((sum, z) => sum + z, 0) * cellSize * cellSize;
+  };
+  const left = standing([{ tool: big, cl: rough }, { tool: small, cl: rest }])
+    - standing([{ tool: small, cl: alone }]);
+  assert.ok(left < 30, `${left.toFixed(0)}mm³ more than the small cutter leaves on its own`);
 });
 
 /** How much of a program is cut at each height, in mm. */

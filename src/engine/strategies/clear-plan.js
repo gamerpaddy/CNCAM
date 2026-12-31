@@ -143,7 +143,8 @@ export function orderPieces(stages, nested, pieceOf) {
   const out = [];
   const visit = (row, parent) => {
     if (row >= rows.length) return;
-    const mine = (piece) => !parent || within(piece.loops, parent.loops);
+    const around = parent && offsetLoops(parent.loops, 0.01, 0.01);
+    const mine = (piece) => !parent || within(piece.loops, around);
     for (const piece of rows[row].whole) {
       if (piece.taken || !mine(piece)) continue;
       piece.taken = true;
@@ -240,6 +241,17 @@ export function thinRims(pieces, {
 /** The width of the rim of billet a piece stands for, or Infinity where it is anything else. */
 function rimWidth(piece, billet, step, radius, tolerance) {
   const { keepout } = piece.level;
+  // Twice the area over the length of the edge is the width of a band, and near
+  // enough of anything else to say no to most of what is asked.
+  let area = 0;
+  let edge = 0;
+  for (const loop of piece.loops) {
+    area += loopArea(loop);
+    for (let i = 0, k = loop.length - 2; i < loop.length; k = i, i += 2) {
+      edge += Math.hypot(loop[i] - loop[k], loop[i + 1] - loop[k + 1]);
+    }
+  }
+  if (2 * area > step * edge) return Infinity;
   // one pass along the wall is the whole of it
   const metal = intersectLoops(offsetLoops(piece.loops, radius, tolerance), billet);
   if (metal.length === 0) return Infinity;
@@ -282,13 +294,13 @@ function hasInsideCorner(loops, keepout) {
 }
 
 /**
- * Does the piece drawn by `loops` lie inside the one drawn by `around`? Pieces
+ * Does the piece drawn by `loops` lie inside the one drawn, a hair larger, by
+ * `grown`? Pieces
  * of two levels either nest or are apart, so a few points answer it, and more
  * than one is asked because a wall that goes straight down puts the edge of one
  * exactly on the edge of the other.
  */
-function within(loops, around) {
-  const grown = offsetLoops(around, 0.01, 0.002);
+function within(loops, grown) {
   const [outer] = loops;
   const n = outer.length / 2;
   const stride = Math.max(1, Math.floor(n / 5));
