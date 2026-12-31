@@ -194,7 +194,13 @@ Which side of a boundary the tool runs is not asked, because it is not a choice:
 the outline is chamfered from outside it and a hole from inside it. Top Z is the
 *edge being broken*, so one operation breaks one edge plane; a stepped part
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
-slightly wider chamfer than the last.
+slightly wider chamfer than the last. A chamfer that is already drawn on the part is
+cut where it is drawn: the cone is placed off the wall under it, not off what it has
+left of the top face, and a width or an angle that is not the drawn one is said so
+(`src/engine/edge-breaks.js` reads which edges have one). Where a wall stands on the
+line there is no edge, and the pass stops as far short of it as the cone is wide; where
+a ledge under the edge is higher than the tip would go, the edge is left and the note
+says how much of it.
 
 **Z-level clearing and pocketing cut their levels with the same code**
 (`strategies/clear-levels.js` `cutLevels`): each hands over its levels — a depth,

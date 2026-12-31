@@ -678,3 +678,37 @@ function trapezoids(loops) {
   }
   return out;
 }
+
+/**
+ * A plate with a chamfer drawn all round its top edge, and with `pocket` a square
+ * pocket whose rim has the same one: 45 degrees, `width` across seen from above.
+ */
+export function makeChamfered(w, d, h, width, { pocket = false, depth = 6 } = {}) {
+  const soup = [];
+  const quad = (a, b, c, e) => soup.push(...a, ...b, ...c, ...a, ...c, ...e);
+  const ring = (x0, y0, x1, y1, z) => [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+  const band = (lo, hi, inward = false) => {
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      if (inward) quad(lo[j], lo[i], hi[i], hi[j]); else quad(lo[i], lo[j], hi[j], hi[i]);
+    }
+  };
+  const base = ring(0, 0, w, d, 0);
+  const wall = ring(0, 0, w, d, h - width);
+  const top = ring(width, width, w - width, d - width, h);
+  quad(base[3], base[2], base[1], base[0]);
+  band(base, wall);
+  band(wall, top);
+  if (!pocket) quad(...top);
+  else {
+    const [x0, y0, x1, y1] = [w * 0.3, d * 0.3, w * 0.7, d * 0.7];
+    const floor = ring(x0, y0, x1, y1, h - depth);
+    const rim = ring(x0, y0, x1, y1, h - width);
+    const mouth = ring(x0 - width, y0 - width, x1 + width, y1 + width, h);
+    quad(...floor);
+    band(floor, rim, true);
+    band(rim, mouth, true);
+    band(top, mouth);
+  }
+  return meshFromSoup(new Float32Array(soup));
+}
