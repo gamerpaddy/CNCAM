@@ -10,6 +10,7 @@ import {
 import { computeNormals } from '../geom/mesh.js';
 import { activeMachine } from './machines.js';
 import { machineChuckPatch } from '../engine/fixtures.js';
+import { DEFAULT_PATH_TOLERANCE } from '../engine/motion.js';
 import { postsFor, defaultPostFor } from '../post/index.js';
 
 /**
@@ -531,11 +532,21 @@ export class Document extends EventTarget {
    * machine, editable in the manager and printed in the panel, and read by
    * nothing — every retract was clocked at the XY rate, which under-estimated
    * the sample program's rapids by 19% on the mill and 39% on the router.
+   *
+   * With them goes how the machine gets up to those rates and how it takes a
+   * corner: everything engine/motion.js needs to know to say how long a move is.
    */
   rapidFeed() {
     const machine = this.machineRecord();
     const xy = machine?.rapidFeed ?? this.project.simulation?.rapidFeed ?? 3000;
-    return { xy, z: machine?.rapidFeedZ ?? xy };
+    const accel = machine?.acceleration ?? 0;
+    return {
+      xy,
+      z: machine?.rapidFeedZ ?? xy,
+      accel,
+      accelZ: machine?.accelerationZ || accel,
+      tolerance: machine?.pathTolerance || DEFAULT_PATH_TOLERANCE,
+    };
   }
 
   addMachine(machine) {

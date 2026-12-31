@@ -1515,6 +1515,9 @@ export function makeProgramActions(ctx, space) {
       // and one with no changer gets a stop where the M6 would go, rather than
       // a comment the controller reads straight past — see post/grbl.js
       toolChanger: machine?.toolChanger ?? 'auto',
+      // how far off a corner the control may pass to keep moving — written where
+      // the dialect has a word for it, see post/linuxcnc.js blending
+      pathTolerance: machine?.pathTolerance ?? 0,
       ...(doc.project.postOptions ?? {}),
       // After the project's options, not before: whether this controller gets
       // G2/G3 is the machine's answer, and an old file still carrying the

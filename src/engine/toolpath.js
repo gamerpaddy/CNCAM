@@ -2,9 +2,9 @@
 // thread (tests) and inside job-worker.js (app).
 
 import {
-  CLBuilder, MOVE_STRIDE, OP, FEED, eachMove, syncTrack, rapidRates, rapidSeconds, feedRate,
-  descentOf,
+  CLBuilder, OP, FEED, eachMove,
 } from './cl.js';
+import { estimateSeconds, TYPICAL_MACHINE } from './motion.js';
 import { fixtureTop } from './fixtures.js';
 import { clampParams, nonNumeric } from './param-limits.js';
 import { generateCommand } from './strategies/command.js';
@@ -29,6 +29,10 @@ import {
   generateTurnFace, generateTurnRough, generateTurnFinish, generateTurnPart,
   generateTurnGroove, generateTurnThread, generateTurnDrill, generateTurnBore,
 } from './strategies/turning.js';
+
+// The clock itself is engine/motion.js; it is asked for here with everything else
+// a finished toolpath can be asked.
+export { estimateSeconds };
 
 const strategies = {
   // Not a strategy at all — a block of G-code you typed, placed in the running
@@ -482,7 +486,7 @@ export function generateToolpath(given) {
  * viewport. Cut distance separates "no passes at all" from "passes that are all
  * rapids", and the warnings say which it is and usually why.
  */
-export function toolpathStats(cl, rapidFeed = 3000) {
+export function toolpathStats(cl, machine = 3000) {
   let cuts = 0;
   let rapids = 0;
   let drills = 0;
@@ -519,13 +523,24 @@ export function toolpathStats(cl, rapidFeed = 3000) {
     cutLength,
     rapidLength,
     deepest,
-    seconds: estimateSeconds(cl, rapidFeed),
+    seconds: estimateSeconds(cl, machine),
     notes,
     warnings: notes.filter((n) => n.level === 'warn'),
     // a program with no cutting moves and no holes has not machined anything,
     // whatever else it emitted
     empty: cuts === 0 && drills === 0,
   };
+}
+
+/**
+ * Whether the machine gets through `a` before it gets through `b`.
+ *
+ * Asked of a machine with weight, because that is the whole question: two
+ * programs for the same ground are usually much the same length, and the one
+ * that starts and stops three hundred times is the slow one.
+ */
+function quicker(a, b) {
+  return estimateSeconds(a, TYPICAL_MACHINE) < estimateSeconds(b, TYPICAL_MACHINE);
 }
 
 /**
@@ -544,7 +559,7 @@ function generateContourFaster(args) {
   if (!Array.isArray(args.regions?.cleared) || args.regions.cleared.length === 0) return skipping;
   if (skipping.count === 0) return skipping;
   const plain = generateContour({ ...args, regions: { ...args.regions, cleared: [] } });
-  if (plain.count === 0 || !(estimateSeconds(plain) < estimateSeconds(skipping))) return skipping;
+  if (plain.count === 0 || !quicker(plain, skipping)) return skipping;
   plain.notes = [...(plain.notes ?? []), {
     level: 'info',
     text: 'skipping what the passes before cleared would have taken longer — leads, retracts '
@@ -578,7 +593,7 @@ function skippingWhenFaster(generate) {
     const stack = args.regions?.cleared;
     if (!Array.isArray(stack) || !stack[0]?.loops || skipping.count === 0) return skipping;
     const whole = generate({ ...args, regions: { ...args.regions, cleared: [] } });
-    if (whole.count === 0 || !(estimateSeconds(whole) < estimateSeconds(skipping))) return skipping;
+    if (whole.count === 0 || !quicker(whole, skipping)) return skipping;
     whole.notes = [...(whole.notes ?? []), {
       level: 'info',
       text: 'leaving out what the passes before this one finished would have taken longer — '
@@ -587,61 +602,4 @@ function skippingWhenFaster(generate) {
     }];
     return whole;
   };
-}
-
-/**
- * Estimated machining time in seconds.
- *
- * `rapidFeed` is either one rate or `{ xy, z }` — see rapidRates.
- */
-export function estimateSeconds(cl, rapidFeed = 3000) {
-  const rapid = rapidRates(rapidFeed);
-  let feeds = { cut: 600, plunge: 200 };
-  const feedEvents = cl.events.filter((e) => e.type === 'feeds');
-  feedEvents.sort((a, b) => a.index - b.index);
-  // events come out in move order, so a cursor beats re-scanning the list on
-  // every move — which made this quadratic, on a function the panels call for
-  // every operation on every render
-  let feedCursor = 0;
-  let seconds = 0;
-  let prev = null;
-  const d = cl.moves;
-  // A threading pass runs at pitch × rpm and at no other speed — see cl.js.
-  const sync = syncTrack(cl);
-  for (let n = 0; n < cl.count; n++) {
-    const o = n * MOVE_STRIDE;
-    while (feedCursor < feedEvents.length && feedEvents[feedCursor].index <= n) {
-      feeds = feedEvents[feedCursor++];
-    }
-    const synced = sync.at(n);
-    if (d[o] === OP.DRILL) {
-      // the approach to the hole's R plane, at rapid — the simulator counts the
-      // same move (see simulate.js), and the two clocks have to agree
-      if (prev) {
-        seconds += rapidSeconds(Math.hypot(d[o + 1] - prev[0], d[o + 2] - prev[1]),
-          d[o + 4] - prev[2], rapid);
-      }
-      // plunge down + rapid back up; pecking retracts are ignored (estimate)
-      const depth = Math.max(0, d[o + 4] - d[o + 3]);
-      seconds += (depth / feeds.plunge) * 60 + rapidSeconds(0, depth, rapid);
-      prev = [d[o + 1], d[o + 2], d[o + 4]];
-      continue;
-    }
-    const p = [d[o + 1], d[o + 2], d[o + 3]];
-    if (prev) {
-      const feedClass = d[o + 7];
-      if (feedClass === FEED.RAPID) {
-        seconds += rapidSeconds(Math.hypot(p[0] - prev[0], p[1] - prev[1]), p[2] - prev[2], rapid);
-      } else {
-        const dist = Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]);
-        // A ramp's speed depends on how steeply it descends — see cl.js feedRate.
-        // The estimate has to ask the same question the post answers, or the
-        // minutes on screen are not the minutes the machine takes.
-        const mmPerMin = synced > 0 ? synced : feedRate(feedClass, feeds, descentOf(prev, p));
-        seconds += (dist / mmPerMin) * 60;
-      }
-    }
-    prev = p;
-  }
-  return seconds;
 }

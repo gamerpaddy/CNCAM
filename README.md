@@ -158,11 +158,12 @@ browser, and the whole library imports and exports as JSON.
 ### Machines
 
 A machine is a record you can edit, not just a G-code flavour: travel limits,
-rapid rates, spindle range and tool change time. Those numbers do work. The
-cycle time estimate uses the machine's real rapid rate and its real tool change
-time, and a program that will not fit in the envelope, or that asks for more rpm
-than the spindle has, tells you in the setup panel instead of as an alarm
-halfway through the job.
+rapid rates, acceleration, spindle range and tool change time. Those numbers do
+work. The cycle time estimate plans the motion the way the control will, with the
+machine's real rapids, its acceleration and how it takes a corner, and adds its
+real tool change time. A program that will not fit in the envelope, or that asks
+for more rpm than the spindle has, tells you in the setup panel instead of as an
+alarm halfway through the job.
 
 A milling machine can also carry **rotary axes**, and they do two different
 jobs. Set a setup to **Wrapped** and give it a bar diameter, and the program you

@@ -13,6 +13,9 @@
 //
 // Columns
 //   gen    seconds to generate the toolpath
+//   time   minutes on a real machine: acceleration, corners and rapids included
+//          (engine/motion.js). The one to make smaller; the next two are what it
+//          is made of, at distance over feed
 //   cut    minutes at cutting feeds     (cut + lead + ramp + plunge)
 //   rapid  minutes travelling at rapid  (rapidFeed below)
 //   air    share of the cutting distance that removed < 0.02mm of material
@@ -27,6 +30,7 @@
 import { generateToolpath, MILLING_OPS } from '../../src/engine/toolpath.js';
 import { defaultParamsFor } from '../../src/engine/op-defaults.js';
 import { eachMove, OP, FEED } from '../../src/engine/cl.js';
+import { TYPICAL_MACHINE } from '../../src/engine/motion.js';
 import { clearanceProfile, cuttingRadiusOf } from '../../src/engine/tool-geometry.js';
 import { readFileSync } from 'node:fs';
 import { parseSTL } from '../../src/io/stl.js';
@@ -36,6 +40,8 @@ import { resolveSetup } from '../../src/engine/setup.js';
 import { computeStock } from '../../src/engine/stock.js';
 
 export const RAPID_FEED = 5000;
+/** The machine `time` is worked out on: engine/motion.js's own typical mill. */
+export const MACHINE = TYPICAL_MACHINE;
 export const TOOLS = {
   flat: { number: 1, type: 'flat', diameter: 6, fluteLength: 24, flutes: 3, spindleRpm: 9000, feedCut: 800, feedPlunge: 300 },
   ball: { number: 2, type: 'ball', diameter: 6, fluteLength: 24, flutes: 2, spindleRpm: 9000, feedCut: 800, feedPlunge: 300 },

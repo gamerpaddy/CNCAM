@@ -7,6 +7,7 @@ import './stl.test.js';
 import './obj.test.js';
 import './dxf.test.js';
 import './cl.test.js';
+import './motion.test.js';
 import './doc.test.js';
 import './shading.test.js';
 import './tool-library.test.js';

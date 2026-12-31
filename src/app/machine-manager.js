@@ -59,6 +59,24 @@ const FIELDS = [
       + 'gravity, or a heavy quill.',
   },
   {
+    key: 'acceleration', label: 'Acceleration (mm/s²)', type: 'number', min: 0,
+    hint: 'How quickly the axes get up to speed — it decides how long a path full of '
+      + 'corners really takes. LinuxCNC: MAX_ACCELERATION in the INI file. GRBL: $120 and '
+      + '$121. If you do not know it, 200–300 is a gentle hobby machine and 500 a solid '
+      + 'one. 0 leaves it out of the estimate.',
+  },
+  {
+    key: 'accelerationZ', label: 'Acceleration in Z (mm/s²)', type: 'number', min: 0,
+    hint: 'Usually a little lower than the table. GRBL: $122.',
+  },
+  {
+    key: 'pathTolerance', label: 'Corner tolerance (mm)', type: 'number', min: 0, step: 0.005,
+    hint: 'How far off a sharp corner the control may pass to keep moving. LinuxCNC gets it '
+      + 'in the program as G64 P — left out, it rounds corners by as much as the feed asks '
+      + 'for. On GRBL it is $11, set on the board. Larger is faster, smaller is truer; 0 '
+      + 'leaves the word out.',
+  },
+  {
     key: 'maxFeed', label: 'Fastest cutting feed (mm/min)', type: 'number', min: 1,
     hint: 'An operation asking for more than this is flagged before you post it.',
   },

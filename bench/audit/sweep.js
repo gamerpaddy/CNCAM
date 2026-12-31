@@ -14,6 +14,9 @@
 //
 // Columns
 //   gen    seconds to generate the toolpath
+//   time   minutes on a real machine: acceleration, corners and rapids included
+//          (engine/motion.js). The one to make smaller; the next two are what it
+//          is made of, at distance over feed
 //   cut    minutes at cutting feeds     (cut + lead + ramp + plunge)
 //   rapid  minutes travelling at rapid  (rapidFeed below)
 //   air    share of the cutting distance that removed < 0.02mm of material
@@ -28,7 +31,10 @@
 import { defaultParamsFor } from '../../src/engine/op-defaults.js';
 import { MILLING_OPS } from '../../src/engine/toolpath.js';
 import { cuttingRadiusOf } from '../../src/engine/tool-geometry.js';
-import { TOOLS, FOR, PARTS, Material, measure, loadPart, generate } from './lib.js';
+import { estimateSeconds } from '../../src/engine/motion.js';
+import {
+  TOOLS, FOR, PARTS, MACHINE, Material, measure, loadPart, generate,
+} from './lib.js';
 
 // --raw: nothing roughed ahead of a finishing pass — the billet as it comes
 const FINISHERS = new Set(process.argv.includes('--raw') ? []
@@ -46,6 +52,7 @@ for (const a of args.filter((x) => x.startsWith('--set='))) { const [k, v] = a.s
 function report(label, gen, cl, r) {
   console.log(
     `${label.padEnd(44)} gen ${gen.toFixed(2).padStart(6)}s  moves ${String(cl.count).padStart(6)}`
+    + `  time ${(estimateSeconds(cl, MACHINE) / 60).toFixed(2).padStart(6)}m`
     + `  cut ${r.cutMin.toFixed(2).padStart(6)}m  rapid ${r.rapidMin.toFixed(2).padStart(5)}m`
     + `  air ${(100 * r.airLen / Math.max(1e-9, r.cutLen)).toFixed(0).padStart(3)}%`
     + `  w95 ${r.w95.toFixed(2)}  wMax ${r.wMax.toFixed(2)}  deep ${r.deep.toFixed(1)}`

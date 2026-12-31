@@ -6,6 +6,7 @@
 // the properties panel can put in front of them.
 
 import { toolpathStats, READS_EARLIER } from '../engine/toolpath.js';
+import { machineKey } from '../engine/motion.js';
 import { deductedBefore } from '../engine/rest.js';
 import {
   roughingLeftover as leftoverAfter, suggestedEntryGap, stepsTooTallFor, DEFAULT_ENTRY_GAP,
@@ -279,9 +280,8 @@ function statsOf(cl, rapidFeed) {
     byFeed = new Map();
     statsCache.set(cl, byFeed);
   }
-  // by value: the machine's rates come back as a new { xy, z } on every ask
-  const key = typeof rapidFeed === 'object' && rapidFeed
-    ? `${rapidFeed.xy}|${rapidFeed.z}` : String(rapidFeed);
+  // by value: the machine's rates come back as a new object on every ask
+  const key = machineKey(rapidFeed);
   let stats = byFeed.get(key);
   if (!stats) {
     stats = toolpathStats(cl, rapidFeed);

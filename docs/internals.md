@@ -21,8 +21,9 @@ or a fold line — none of them are features of the part.
 **A machine, not a post.** A post says how a move is *spelled*; a machine says
 how far the table goes, how fast a rapid really is, what the spindle will turn
 and how long a tool change takes. All four change what the app tells you: the
-cycle-time estimate is measured with the machine's own rapid rate and its
-tool-change time, and a program that will not fit the envelope, or that asks for
+cycle-time estimate is measured with the machine's own rapid rate, its
+acceleration (see *One clock*) and its tool-change time, and a program that will
+not fit the envelope, or that asks for
 more rpm than the spindle has, says so in the setup panel before it is posted
 rather than as a soft-limit alarm halfway through. Machines are editable records
 in the project, with the posts as presets to build one from.
@@ -635,6 +636,24 @@ finely the stock is gridded is a *preference* — how good do you want it to
 look, how long will you wait — so it is in Options with the rest of them. How
 fast a rapid actually travels is a *fact about the machine*, so it is on the
 machine record and travels with the file.
+
+**One clock.** How long a move takes is worked out in one place,
+`src/engine/motion.js`, and read by three: the estimate on the panels, the
+timeline of the simulation, and the engine itself when two programs would cut the
+same ground and it wants the quicker (`toolpath.js` `quicker`). It plans the
+motion the way a controller does. Every move has a speed it would like, every
+corner a speed it can be taken at — by how far off it the control may pass
+(`pathTolerance`) or, on a curve written as chords, by the radius they are drawn
+on — and nothing changes speed faster than the axes accelerate; a pass backwards
+and one forwards settle what each corner is really taken at. Distance over feed
+is what it replaces, and that was short by up to a quarter on a scallop pass over
+a small part and by nothing worth mentioning on a long facing pass: which is to
+say it was wrong exactly when two paths were being compared. A plain number for a
+machine still means a weightless one, which is what most tests want.
+
+The corner tolerance is not only for the clock. The LinuxCNC posts write it as
+`G64 P`, because a control left in bare G64 keeps its speed "no matter how far
+away from the programmed point you end up".
 
 Cutting a height grid in place only ever runs forwards — scrubbing back would
 mean replaying from the start every frame. So `src/engine/simulate.js` records
