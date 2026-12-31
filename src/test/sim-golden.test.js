@@ -11,7 +11,11 @@ const GOLDEN = {
   // links, 466mm less rapid, nine seconds sooner. The simulated final surface is
   // the same to the last cell (0 of 60516 differ, checked against the previous
   // engine), and nothing is found and no rapid cuts into metal either way.
-  'mushroom roughing, flat': 'b4a82819',
+  // And once more, from 'b4a82819': the levels between two whole ones cut only
+  // what the lower of them leaves, and the passes of a level are joined at depth
+  // (strategies/clear-plan.js, clear-chain.js). 204 seconds against 315, with the
+  // final surface again the same to the last cell.
+  'mushroom roughing, flat': '6456bed9',
   // Re-frozen once, from 'f8ed20fb': the clock moved into engine/motion.js, which
   // times a move whole where this used to add up its pieces, and one total came
   // out different in its last digit (20.095488871114977 against ...11498). Every

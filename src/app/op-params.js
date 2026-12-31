@@ -365,8 +365,9 @@ export const OP_PARAM_GROUPS = [
         hint: 'How deep each pass cuts. The depth from Top Z to Bottom Z is shared out '
           + 'in equal passes no deeper than this.',
         hintFor: (op) => ({
-          bore: 'How far the spiral descends in one turn round the bore — the whole cut is '
-            + 'the entry, so this is what keeps the plunge gentle',
+          bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
+            + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
+            + 'turns come down further for the same chip',
           waterline: 'The Z spacing between contours — the cusp control on steep walls. '
             + 'Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '
@@ -376,6 +377,15 @@ export const OP_PARAM_GROUPS = [
             + 'takes off the diameter.',
           turnBore: 'How much each pass opens the bore by, on the radius.',
         })[op.type] ?? null,
+      },
+      {
+        key: 'deepLaps', label: 'Deep laps after roughing', type: 'checkbox',
+        ops: ['contour2d'],
+        when: (op) => (op.params.side ?? 'outside') === 'outside'
+          && (op.params.contourOutline ?? 'part') === 'part',
+        hint: 'Where a Z-level or adaptive clear before this one left only its allowance on '
+          + 'the wall, take the wall in as few laps as the flutes and the load allow, instead '
+          + 'of one lap every stepdown. Without a rough before it nothing changes.',
       },
       {
         key: 'flatPasses', label: 'Pass at every flat face', type: 'checkbox',

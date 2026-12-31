@@ -196,6 +196,24 @@ the outline is chamfered from outside it and a hole from inside it. Top Z is the
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
 slightly wider chamfer than the last.
 
+**Z-level clearing cuts each piece of ground once.** The depth is shared out
+evenly and every flat of the part gets a level of its own, and a level used to
+clear all of the ground it could reach whatever the levels beside it were about to
+do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
+them apart. As few levels as the stepdown allows are cut whole, chosen for the
+least area, and each one between two of those cuts only the ground the level below
+leaves standing, after it, as an island entered from its side. Every column still
+comes down in steps no deeper than the stepdown and ends at the level it ended at
+before, so the surface left is the same one. Where the regions do not nest (rest
+machining, where ground opens out on the way down) every level is cut whole.
+Within a level `clear-chain.js` keeps the tool down: a pass waits for the
+neighbours that have to go before it and is otherwise taken nearest first, stepped
+onto from the pass beside it or from the air beside the billet, and ramped into
+only where there is no open ground to come down through. What counts as open is
+asked of the ground (the billet's outside, what the level below cleared, what
+earlier passes and earlier operations cut), and the tool centre is held out of the
+part and the clamps for every such move.
+
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
 size rather than roughly where the drill wandered — is milled, and a milled
@@ -204,7 +222,10 @@ whatever pitch you allow, and the path that gets it to depth is the path that
 cuts. Holes come from the same recognition drilling uses, so an operation can be
 pointed at "every hole this cutter fits inside". Boring from solid steps out
 from a first pass that sweeps the centre; tell it what has already been drilled
-and it only opens the wall out.
+and it only opens the wall out. The pitch that is set is the first helix's, which
+runs in solid; the ones that open the hole out carry a narrower bite and come down
+further in a turn for the same chip (`bore.js` `pitchFor`), up to the cutter's
+width and a 5° helix.
 
 A slice cannot tell a hole from a recess in the *underside*, which is just as
 round. Recognition therefore asks how high the part comes inside each circle, and
@@ -275,6 +296,23 @@ which side of them to run: by default the *outer* profile only, which is what
 choice — it used to be the only behaviour, so a cut-out also sent the cutter
 down every bore on the part. Tool side (outside / inside / on) decides whether
 the pass leaves the profile standing, opens it up, or drives straight down it.
+
+**A wall that has been roughed is not a slot.** A contour steps down half a
+diameter at a time because an outline in a billet is cut full width. After an
+adaptive or Z-level rough there is a skin of 0.3 mm on the wall and air beside
+it, and seven laps with a ramp between each spent up to two thirds of their
+length cutting nothing. So with *Deep laps after roughing* on, which a new
+contour has, `contour.js` `roughedSkin` asks whether the rough can have left
+anything but its allowance — it went from this Top Z to this Bottom Z, was not
+held to a region, and its cutter fitted everywhere this one goes — and
+`skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
+quarter of the load of an unroughed pass allow, from as high as the wall itself
+stands. An inside corner meets the skin of the wall ahead square on, so a loop
+with one goes no deeper than makes that as heavy as the slot. Each lap comes down
+in the clear ground beside the wall and arcs in; there is nothing to ramp
+through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 and
+4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
+it is the program it always was, to the byte.
 
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter

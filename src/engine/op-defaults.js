@@ -42,6 +42,7 @@ export const STRATEGY_DEFAULTS = {
     rampAngle: 3,
     leadType: 'arc',
     leadRadius: 2,
+    deepLaps: true,         // where a rough has left only its allowance on the wall
     depth: 'stock',         // profile the whole billet, top to bottom
   },
   pocket: {
