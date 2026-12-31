@@ -16,6 +16,7 @@ import './slice.test.js';
 import './strategies.test.js';
 import './reach.test.js';
 import './setup-stock.test.js';
+import './drop-cutter.test.js';
 import './finishing.test.js';
 import './simulate.test.js';
 import './operations.test.js';
