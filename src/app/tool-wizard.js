@@ -34,7 +34,7 @@ import { materialOf } from '../doc/materials.js';
 import { toolLength, reachCheck, latheReachOf, fluteLengthOf } from '../engine/tool-geometry.js';
 import {
   isLatheTool, parseInsertCode, isPolygon,
-  INSERT_LETTERS, INSERT_SHAPE_LABELS, INSERT_HANDS, INSERT_HAND_LABELS, INSERT_NOTES,
+  INSERT_LETTERS, INSERT_SHAPE_LABELS, INSERT_HANDS, INSERT_HAND_LABELS, INSERT_NOTES, worksDownAHole,
 } from '../engine/insert.js';
 import { openShapeEditor } from './shape-editor.js';
 
@@ -231,13 +231,15 @@ const SPEED_KEYS = new Set(SPEED_FIELDS.map((f) => f.key));
  *   the speeds it suggests are for that (doc/materials.js)
  * @param limits the machine record the cutter is for, when the caller knows it:
  *   a suggestion stays inside what its spindle and axes will do
+ * @param bar on a lathe, the diameter of the bar in the setup, which is what the
+ *   speeds go by; 0 when there is none
  * @param onCreate (tool) => void
  * @param onSaveToLibrary optional (tool, catalogId) => void, for the "keep
  *   this" tick and the drawer it is kept in
  */
 export function openToolWizard({
   machine = 'mill', number = 1, tool: editing = null, material = null, limits = null,
-  onCreate, onSaveToLibrary,
+  bar = 0, onCreate, onSaveToLibrary,
 }) {
   // The working record. Held as a flat draft rather than a tool so the shank
   // and holder — which the user thinks of as two numbers — stay two numbers.
@@ -397,6 +399,10 @@ export function openToolWizard({
    * cutter is worse than no speed — it is a number that looks considered. The
    * name follows until it is typed in, and then it is theirs.
    */
+  // What is turning when it cuts: the bar, or, for a tool that goes down a hole, one
+  // half as wide again as the smallest it fits
+  const spinning = () => (worksDownAHole(draft) ? Math.round(1.5 * draft.minBore) : bar) || 30;
+
   function rederive() {
     // An ISO code is the authority on the geometry it encodes, so typing one
     // overwrites the three fields it names rather than sitting beside them
@@ -414,7 +420,7 @@ export function openToolWizard({
     const suggested = suggestCutting({
       type: draft.type, diameter: draft.diameter, flutes: draft.flutes,
       tipAngle: draft.tipAngle, pitch: draft.pitch, material: material ?? undefined,
-      machine: limits ?? undefined,
+      machine: limits ?? undefined, workDiameter: spinning(), noseRadius: draft.noseRadius,
     });
     draft.flutes = suggested.flutes;
     if (!draft.speedsEdited) {
@@ -710,14 +716,14 @@ export function openToolWizard({
     // The two numbers the speeds are actually judged by, kept next to the
     // fields they come out of. RPM and mm/min are what the control wants and
     // neither says whether the cut is sane — see cuttingReadout.
-    const { vc, load, loadLabel } = cuttingReadout(tool);
+    const { vc, load, loadLabel } = cuttingReadout(tool, { workDiameter: spinning() });
     speedNote.replaceChildren(
       el('div', { class: 'wiz-readout' }, [
         `${vc.toFixed(0)} m/min surface speed · ${load.toFixed(3)}mm ${loadLabel}`,
       ]),
       el('div', {}, [machineForType(draft.type) === 'turn'
-        ? `Computed for a ⌀30 bar in ${material ? materialOf(material).name : 'free-cutting steel'}. `
-          + 'Surface speed on a lathe is set by the work, so change these when the bar changes.'
+        ? `Computed for a ⌀${spinning()} ${worksDownAHole(draft) ? 'hole' : 'bar'} in ${material ? materialOf(material).name : 'free-cutting steel'}. `
+          + `Surface speed on a lathe is set by the work, so change these when the ${worksDownAHole(draft) ? 'hole' : 'bar'} changes.`
         : `Computed from ${draft.diameter}mm at a light chip load in ${material ? materialOf(material).name : 'aluminium'}. `
           + 'Conservative on purpose — a starting point, not a recommendation.']),
     );

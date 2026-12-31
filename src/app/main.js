@@ -288,10 +288,11 @@ function syncHint() {
   const drawings = doc.project.drawings ?? [];
   // Read off the part where there is one to read. A drawing on its own is a job
   // too, and the job is engraving it.
-  const milled = doc.machine !== 'turn' && doc.project.models.length > 0;
-  const first = milled ? {
+  const readable = doc.project.models.length > 0;
+  const first = readable ? {
     label: 'Propose the operations',
-    title: 'Reads the top, pockets, holes, slopes and outline, and offers an operation and a cutter for each',
+    title: `Reads ${doc.machine === 'turn' ? 'the end, the outside, the hole and the grooves'
+      : 'the top, pockets, holes, slopes and outline'}, and offers an operation and a cutter for each`,
     onclick: () => actions.proposeOperations(),
   } : doc.project.models.length === 0 && drawings.length > 0 ? {
     label: 'Engrave the drawing',
@@ -320,7 +321,7 @@ function syncHint() {
       // to check — and when there is not, the step makes one, rather than being
       // the one button in the list that did nothing. It stays pressable: a billet
       // is checked more than once.
-      done: !!setup || (drawings.length > 0 && !milled),
+      done: !!setup || (drawings.length > 0 && !readable),
       onclick: () => (setup ? doc.select('setup', setup.id) : actions.addSetup()),
       again: !!setup,
     },

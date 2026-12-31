@@ -147,14 +147,18 @@ above only, like the other 3D finishers.
 would only roll off an edge or go down a wall, holes are crossed or gone round,
 and the foot of each wall is run along once instead. New operations choose the
 raster angle themselves, along the slopes and with the fewest ends (*Choose the
-raster angle*; switch it off to type one).
+raster angle*; switch it off to type one). A flat or bull-nose cutter leaves no
+ridge on level ground, so after roughing it steps wider there (*Stepover on flats*).
 
 ### Turning operations
 
-Face the end, rough turn, finish turn, groove, thread, centre drill, bore, and
-part off. Turning tools are described the way ISO describes them, by shape
-letter, inscribed circle and nose radius, so typing `TNMG160408` fills in the
-geometry and the app draws the actual insert rather than a generic cone.
+Face the end, rough turn, finish turn, groove, thread, drill on the axis, bore, and
+part off. Boring ends with a pass along the bore itself, so a taper, a corner radius
+and a shoulder come out at their size, and a groove with sloping sides, a pulley or an
+undercut, is followed down each side. Turning tools are described the way ISO
+describes them, by shape letter, inscribed circle and nose radius, so typing
+`TNMG160408` fills in the geometry and the app draws the actual insert rather than a
+generic cone.
 
 ### Tools
 
@@ -226,10 +230,16 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
   from your tools if you have any in the project, and otherwise made up, with
   speeds for your material and your machine. An operation added by hand is given
   one the same way. A made-up cutter says that it is one until you say you have
-  it, and once there is a cutter of your own nothing is made up any more. A hole the size of a tapping drill offers the tap, switched
-  off: a 5 mm hole is as likely to be a 5 mm hole as an M6. A recess that only
-  opens on the underside is named rather than offered: it needs a second setup.
-  Nothing is added until you say, and what you tick goes in as one undo step.
+  it, and once there is a cutter of your own nothing is made up any more. A hole
+  the size of a tapping drill offers the tap, switched off: a 5 mm hole is as
+  likely to be a 5 mm hole as an M6. A recess that only opens on the underside is
+  named rather than offered: it needs a second setup. Nothing is added until you
+  say, and what you tick goes in as one undo step.
+* **…and from a turned one.** On a lathe it reads the outside and the bore, and
+  offers what a turner would do about them: face, centre and drill, rough, bore,
+  grooves inside and out, finish, part off, and a thread, switched off, where a
+  metric diameter runs out into a relief. What the jaws cover, what gets smaller
+  toward the chuck and what is not round is said instead of proposed.
 * **Toolpaths that follow the edit.** Change a stepover and its path is redrawn a
   moment later, in the background, with what the change did to the cycle time next
   to the total. Only the operations the edit touches are computed, one being

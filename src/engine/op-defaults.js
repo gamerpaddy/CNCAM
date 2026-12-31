@@ -24,8 +24,7 @@ import { tipLengthOf } from './tool-geometry.js';
  * Strategy-specific parameter defaults.
  *
  * `stepdownD` is a multiple of the tool diameter, resolved against the assigned
- * tool; `stepdown` (mm) wins where a strategy wants an absolute number — a
- * waterline's Z spacing is a cusp-height decision, not a cutter-width one.
+ * tool; `stepdown` (mm) wins where a strategy wants an absolute number.
  */
 export const STRATEGY_DEFAULTS = {
   face: {
@@ -207,6 +206,7 @@ export const STRATEGY_DEFAULTS = {
     tolerance: 0.01,
     pattern: 'zigzag',
     angleAuto: true,        // the quickest way over the surface; off, angleDeg
+    stepoverFlat: 0.4,      // on level ground, for a cutter with a flat end
     stockToLeave: 0,
     // How far the tool may drive across a break in the surface rather than
     // retract out of it. Null means "three tool diameters", which is the width
@@ -284,7 +284,8 @@ export const STRATEGY_DEFAULTS = {
   },
   turnBore: {
     stepdown: 0.8,          // radial depth of cut, working outward
-    stockToLeave: 0.2,
+    stockToLeave: 0.2,      // what the finishing pass along the bore takes
+    finishPasses: 1,
     depth: 'bar-hole',
   },
   turnPart: {
@@ -292,7 +293,11 @@ export const STRATEGY_DEFAULTS = {
     depth: 'bar-far',
   },
   waterline: {
-    stepdown: 0.25,         // absolute: this is the cusp on a vertical wall
+    // The most between two laps, which is what a wall gets: there it is a load and
+    // not a cusp, a skin that deep, so it goes with the cutter. On a slope the cusp
+    // decides.
+    stepdownD: 1 / 6,
+    cuspHeight: 0.01,       // what the steps down a slope may leave standing
     tolerance: 0.01,
     stockToLeave: 0,
     direction: 'climb',

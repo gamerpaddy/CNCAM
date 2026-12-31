@@ -273,10 +273,10 @@ neighbours everywhere, and dropping all of them is a chord.
 **Lathe turning.** A setup is milled or turned, and a turned one machines a
 *profile* rather than a solid: the largest radius at each point along the
 spindle axis, taken as the envelope of the part so a hex bar or a part with a
-flat on it still turns to the shape that contains it. Four operations — face the
-end, rough down to the profile at a constant depth of cut, one finishing pass
-offset by the insert's nose radius, and part off with pecks. The **Lathe post**
-writes `G18 G7`: X words are **diameters**.
+flat on it still turns to the shape that contains it. The outside takes four
+operations — face the end, rough down to the profile at a constant depth of cut, one
+finishing pass offset by the insert's nose radius, and part off with pecks. The
+**Lathe post** writes `G18 G7`: X words are **diameters**.
 
 That last point is the whole design. Everything inside CNCAM holds X as a
 radius, because that is what the geometry is; exactly one function doubles it,
@@ -291,10 +291,30 @@ straight down the profile cuts every face a nose radius short and every diameter
 a nose radius deep. The profile is offset along its own normal before the pass
 is emitted, and the operation says which of the two it did.
 
+**Boring** is the same two jobs from the inside: passes parallel to the axis at one
+radius each, and then one along the bore's own wall with the nose offset inward
+(`cutAlongBore`). The passes alone leave the allowance on a straight wall and a
+staircase in a taper or a corner radius, and for a long time they were all there was:
+every bore came out 0.2 mm under size with no other operation that goes inside a hole.
+A through bore runs its nose out past the far face, where the drill ahead of it went
+far enough to let it, and says how much deeper the drill has to go where it did not.
+
+**A groove whose sides are not square** is the part's own shape and is cut to it
+(`bitesDownTheSides` in `strategies/turning.js`). How deep the blade gets, centred on
+each Z, is the highest of the part under its width. Plunges go where the most is still
+standing until no more than a stair is left, the deepest first and each with one side in
+the slot before it; then the blade goes down each side once, along that same curve. A
+floor deeper than anything the part has there is a groove that is not in the model, and
+is cut square, as typed. Every plunge starts from the metal that is over it
+(`metalOver`): the bar where nothing ahead has turned the outside, or as far out as a
+roughing could get behind the widest thing it passed.
+
 Material simulation is not the milling one with different words either: a Z-up
 height grid cannot describe a spinning bar. A turned part is a *radius for every
 Z*, because every angle sees the same tool, so it gets its own model — an outer
-radius and a bore, in the same event log and the same timeline.
+radius and a bore, in the same event log and the same timeline. A drill in it has its
+point: a hole is full size only behind that, and a bar sent in as deep as the drill's
+tip is cutting solid for the last third of a diameter.
 
 **Which outline a contour follows.** The silhouette at a depth is the shadow of
 everything *above* it, so on any part whose footprint is not constant the
@@ -331,6 +351,49 @@ in the clear ground beside the wall and arcs in; there is nothing to ramp
 through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 and
 4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
 it is the program it always was, to the byte.
+
+**Where a waterline's loops are.** Along the line where the cutter itself would
+stand exactly that high on the triangles (`geom/level-contours.js`): marching
+squares over a grid of exact drop-cutter heights says which loops there are, and
+every place one crosses a grid line is closed in on by asking the drop cutter
+again. It was a silhouette offset crossed with a raster drop cutter, and a raster
+errs high by a cell times the slope: the 27° face of the slope sample came out 0.05
+to 0.07 mm proud, at any stepdown. It is 0.007 now, which is the cusp. Down a wall
+the line is in the same place at every level, so the last answer still brackets the
+next and nothing is asked; that is most of a part and most of the time.
+
+**Which heights a waterline cuts at.** One even stepdown is five times too fine for a
+wall, where 0.25 mm leaves 0.003 of cusp, or too coarse for a slope. So the *cusp* is
+the setting (`cuspHeight`) and the stepdown a limit. `planLevels` puts a full lap at
+each floor and shares the depth between two of them out in the number of laps that
+suits the slopes there are; between those it halves the step for the ground that needs
+it, and `stretches` cuts the halves only along that ground. What a stretch needs is
+judged by how far the *touch* moves from one pass to the next, not by the slope the
+cutter is held at: over the sharp top edge of a wall a ball goes through every slope
+there is and touches nothing but the edge. Counting those as slopes made four fifths of
+the clamp part's program air. Ground under 10° gets 0.25 mm steps and no better: that
+is a raster's. After a rough, minutes and median mm left on the ground it finishes:
+
+| | step-plate | hole-plate | slope | clamp1 |
+|---|---|---|---|---|
+| ball ⌀6, before | 40.7 | 30.3 | 48.4, 0.073 | 26.9 |
+| ball ⌀6, now | 11.5 | 7.3 | 32.1, 0.007 | 9.9 |
+| bull ⌀8, before | 42.7 | 31.8 | 56.4, 0.078 | 31.1 |
+| bull ⌀8, now | 9.1 | 6.1 | 47.1, 0.004 | 11.3 |
+
+A lap a sixth of the diameter deep is light because the roughing left a skin there. So
+`standingBeside` stands the roughing cutter against the wall at the same place: where it
+did not fit, or left stairs, the laps are held to 0.05 of the diameter, and the heaviest
+stretches of the four parts are as long as they were and no heavier. With nothing roughed
+at all that is everywhere, and no rapid goes below the top of the billet. A pass without a
+`cuspHeight` — any project saved before there was one — is stepped evenly, as it was.
+
+**In what order.** The keepout only grows on the way down, so which ring is under
+which is a question of nesting and not of whose middle is nearest (`columnsOf`). A
+column runs from where a feature begins to where it ends, runs into another or comes
+apart, and what comes of that waits until the columns above it are cut. Within one the
+tool stays down: along the surface on a slope, by a short ramp along the wall where
+there is none, and every such step is asked of the exact drop cutter first.
 
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
@@ -1257,6 +1320,18 @@ against its own idea of the answer.
   triangles, by slicing — the same way the strategies find holes, so a
   proposal is never a feature the generator cannot see. It sets no picks: an
   empty include list means "machine everything", which is what is wanted.
+- **Recognition of a turned part** (`engine/turned-features.js`). From the two
+  profiles the strategies plan from (`turningProfile`, `boreProfile`), and with
+  `enclosedRecesses` from turning itself for the grooves, for the same reason. A
+  profile is a sample every couple of hundredths, dilated by one so that no pass
+  cuts into the part, which is right for a path and wrong for a number on a drawing: a
+  3 mm groove read 2.96 wide has no 3 mm blade that fits it. So sizes are read back
+  off the mesh's own corners (`drawnSizes`). The order is a turner's: the hole is
+  drilled while the bar is stiff, roughing before boring, grooves before the finishing
+  pass that has to cross them, parting off last. An operation added by hand to a program
+  that parts off goes in front of that. One blade does the grooves and the parting where
+  one fits, because every other blade is a tool change. `turned-features.test.js` makes
+  every plan and lays the simulated bar against the part.
 - **Pencil and scallop** (`strategies/pencil.js`, `scallop.js`, on
   `prepareFinish` in `parallel3d.js`). The residue a ball leaves is the *lowest*
   its underside reaches over every position that covers a cell (a minimum, not a
@@ -1283,7 +1358,10 @@ against its own idea of the answer.
   left on it, and laps come to it at a slant, because meeting 0.3 mm on a 10 mm
   wall head-on is 26 mm² of chip. `angleAuto` picks the raster's angle from a
   coarse survey (`quickestAngle`); extra rows on steep ground were tried and
-  dropped (1.3% more of test-slope within 0.02 mm for 22% more time).
+  dropped (1.3% more of test-slope within 0.02 mm for 22% more time). A cutter
+  with a flat end leaves no cusp on level ground, so behind a roughing pass it
+  takes that in rows `stepoverFlat` apart (`spareRows`): a third of the time on
+  test-step-plate for the same surface.
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the

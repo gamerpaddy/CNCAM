@@ -398,6 +398,9 @@ export function createOperation(type = 'contour2d') {
       // parallel3d: work the angle out instead (surface-passes.js quickestAngle).
       // Off here, so that an older project keeps the angle it was saved with.
       angleAuto: false,
+      // parallel3d: the stepover of a flat-ended cutter on level ground behind a
+      // roughing pass, where it leaves no cusp to be spaced for (0 = the same)
+      stepoverFlat: 0,
       // 5-axis finishing (beta): how the cutter leans from the surface. Lead is
       // back along the feed, tilt to the side of it, both measured from the
       // surface normal ('normal') or from vertical ('fixed'); the lean never

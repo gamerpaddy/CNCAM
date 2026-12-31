@@ -528,12 +528,16 @@ export function coarsePitch(diameter) {
  *
  * @param workDiameter for lathe tools, the diameter of the bar being cut, which
  *   is what sets the surface speed. Ignored for milling.
+ * @param noseRadius for a turning insert, what its feed goes by: a big nose stands
+ *   a coarse feed and leaves it smooth, a small one does neither. A quarter of it a
+ *   turn is what the library's own roughers and finishers run at. Without it the
+ *   feed is the table's one figure for them all.
  * @param machine the machine the cutter goes in, when there is one: a suggestion
  *   is never for a speed its spindle does not have — see fitToMachine.
  */
 export function suggestCutting({
   type = 'flat', diameter = 6, flutes, tipAngle = 0, workDiameter = 30, pitch = 0,
-  material, radialEngagement, machine,
+  material, radialEngagement, machine, noseRadius = 0,
 }) {
   // A spot drill is its own family now, but projects saved before it was still
   // hold theirs as short, blunt drills — and those are spot drills whatever
@@ -564,7 +568,8 @@ export function suggestCutting({
     // offering to break the tap.
     ? Math.round(rpm * (pitch > 0 ? pitch : coarsePitch(diameter)))
     : lathe
-      ? clampRound(rpm * spec.fz, 10, 600, 5)
+      ? clampRound(rpm * (family === 'turning' && noseRadius > 0
+        ? Math.min(0.3, Math.max(0.05, noseRadius / 4)) : spec.fz), 10, 600, 5)
       : clampRound(rpm * teeth * spec.fz * chipFactor * thinning * diameter, 20, 6000, 10);
   const suggestion = {
     flutes: teeth,
@@ -901,7 +906,8 @@ export function suggestName(tool) {
         ? `⌀${d} bar · ${stem}${hand}`
         : `${stem}${hand}`;
     }
-    case 'parting': return `${trim(tool.bladeWidth || tool.diameter)}mm parting blade`;
+    // …and one with a smallest bore goes down a hole, which is another drawer
+    case 'parting': return `${trim(tool.bladeWidth || tool.diameter)}mm ${tool.minBore > 0 ? 'internal grooving' : 'parting blade'}`;
     case 'threading': return `${trim(tool.bladeWidth || 1.5)}mm threading tool`;
     default: return `${d}mm flat ${tool.flutes ?? 2}FL`;
   }

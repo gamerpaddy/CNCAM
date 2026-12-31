@@ -46,10 +46,13 @@ function medialDepth(loops, step, tolerance) {
   // handful of simple loops where the original may have thousands of vertices.
   // Measured on the sloped part's step-up levels, the probes were the largest
   // single cost of generating the program (1.5s of 4.2s).
+  // And coarsely drawn, for the same reason: the answer is wanted to a sixty-fourth
+  // of a stepover, and it is a question about the middle of the region.
+  const coarse = Math.max(tolerance, Math.min(0.03, step / 64));
   let base = loops;                 // the region eroded by `lo`
   let lo = 0;                       // known to leave something
   const leaves = (d) => {
-    const ring = offsetNormalized(base, -(d - lo), tolerance);
+    const ring = cleanLoops(offsetNormalized(base, -(d - lo), coarse), coarse);
     if (!leavesBand(ring)) return false;
     base = ring;
     lo = d;
@@ -140,7 +143,8 @@ export function concentricRings(loops, step, tolerance, radius = 0) {
  * @param rings from concentricRings, `spacing` apart
  * @returns [k] => loops to be cut between ring k and ring k + 1, mostly none
  */
-export function spinesOf(rings, radius, tolerance) {
+export function spinesOf(rings, radius, fine) {
+  const tolerance = Math.max(fine, 0.02);        // of stock, not of the part
   return rings.map((ring, k) => {
     let core = offsetNormalized(ring, -(radius - 2 * tolerance), tolerance);
     if (core.length === 0) return [];

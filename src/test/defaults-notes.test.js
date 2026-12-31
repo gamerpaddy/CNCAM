@@ -1354,6 +1354,36 @@ test('a rest-machining pass goes out of date when the pass it follows does', () 
     'a pass above is not affected by the one below it');
 });
 
+test('a contour goes out of date with the roughing ahead of it, and not with the drill', () => {
+  // It takes only what the roughing left on the wall (engine/strategies/contour.js
+  // roughedSkin): laps as deep as that allows, in ground the roughing cleared. A
+  // roughing that is switched off, or told to keep to one corner, is a wall with the
+  // billet still on it.
+  const doc = new Document();
+  const setup = createSetup();
+  doc.addSetup(setup);
+  const rough = createOperation('adaptive');
+  doc.addOperation(setup, rough);
+  const drill = createOperation('drill');
+  doc.addOperation(setup, drill);
+  const contour = createOperation('contour2d');
+  doc.addOperation(setup, contour);
+  const fp = () => opFingerprint(doc, contour, setup);
+  const before = fp();
+  for (const [what, item, patch] of [
+    ['its allowance', rough.params, { stockToLeave: 0.7 }],
+    ['switched off', rough, { enabled: false }],
+    ['held to a region', rough.regions, { include: [{ kind: 'point', x: 1, y: 2 }] }],
+  ]) {
+    doc.updateItem(item, patch, what);
+    assert.ok(fp() !== before, what);
+    doc.undo();
+    assert.eq(fp(), before, `${what}, undone`);
+  }
+  doc.updateItem(drill.params, { peck: 1.5 }, 'peck');
+  assert.eq(fp(), before, 'the drill has nothing to do with the wall');
+});
+
 test('a bore goes out of date when the drill ahead of it changes', () => {
   // Boring starts from the hole the drill before it made (see
   // engine/strategies/turning.js drilledHole), so a bigger drill changes the

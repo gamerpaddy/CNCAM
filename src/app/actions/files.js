@@ -16,6 +16,7 @@ import {
   meshFromSoup, computeNormals, dropDegenerate, mergeMeshes,
 } from '../../geom/mesh.js';
 import { createFixture, placeFixtureMesh } from '../../engine/fixtures.js';
+import { barDiameter } from '../../engine/stock.js';
 import { clearSaved } from '../../doc/autosave.js';
 import { invalidateFaces } from '../regions-ui.js';
 import { openToolPicker } from '../tool-picker.js';
@@ -490,6 +491,7 @@ export function makeFileActions(ctx, program, space = null) {
       machine: doc.machine,
       material: doc.activeSetup()?.material,
       limits: doc.machineRecord(),
+      bar: barDiameter(doc.activeSetup()?.stock),
       number: nextToolNumber(),
       onCreate: (tool) => {
         doc.addTool(tool);
@@ -515,6 +517,7 @@ export function makeFileActions(ctx, program, space = null) {
       machine: doc.machine,
       material: doc.activeSetup()?.material,
       limits: doc.machineRecord(),
+      bar: barDiameter(doc.activeSetup()?.stock),
       number: tool.number,
       tool,
       onCreate: (next) => {

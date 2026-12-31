@@ -368,8 +368,9 @@ export const OP_PARAM_GROUPS = [
           bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
             + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
             + 'turns come down further for the same chip',
-          waterline: 'The Z spacing between contours — the cusp control on steep walls. '
-            + 'Shallow areas are what a parallel pass is for.',
+          waterline: 'The most Z between two contours. With a cusp height set, a wall is '
+            + 'stepped down by this and a slope as finely as its cusp asks; without one every '
+            + 'level is this far apart. Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '
             + 'to Bottom Z, shared out in equal passes no deeper than this.',
           turnFace: 'How much each facing pass takes off the end of the bar.',
@@ -430,6 +431,13 @@ export const OP_PARAM_GROUPS = [
           || (op.params.slotWidth ?? 0) > 0,
       },
       {
+        key: 'stepoverFlat', label: 'Stepover on flats (×D)', step: 0.05, min: 0, max: 0.8, ops: ['parallel3d'],
+        hint: 'For a flat or bull-nose cutter: on level ground it leaves no ridge between '
+          + 'its passes, so they can be much further apart there than on a slope. Used '
+          + 'where a roughing pass before this one has left the flats nearly to size, and '
+          + 'never wider than the flat of the cutter allows. 0 steps the same everywhere.',
+      },
+      {
         key: 'engagement', label: 'Radial bite (×D)', step: 0.05, min: 0.01, max: 1, ops: ['adaptive'],
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
       },
@@ -485,8 +493,12 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'finishPasses', label: 'Finish passes', step: 1, min: 0, max: 20,
-        ops: ['contour2d', 'clear2d', 'pocket', 'bore'],
+        ops: ['contour2d', 'clear2d', 'pocket', 'bore', 'turnBore'],
         hint: 'Extra wall passes at final depth, each taking off a share of the stock to leave',
+        hintFor: (op) => (op.type === 'turnBore'
+          ? 'Passes that follow the bore itself at its finished size, tapers and corner radii '
+            + 'included, and take off the stock to leave. A second one is a spring pass. 0 leaves it on'
+          : null),
         // Hidden when there is nothing for them to take off — but *not* when
         // some are still asked for. Taking the stock to leave back to zero used
         // to hide the field with a live value behind it, and the strategy then
@@ -778,6 +790,13 @@ export const OP_PARAM_GROUPS = [
         ops: ['scallop'],
         hint: 'The height of the ridge left between two passes. The spacing follows from it and '
           + 'the cutter, and is measured along the surface, so it is the same on a wall as on a floor.',
+      },
+      {
+        key: 'cuspHeight', label: 'Cusp height (mm)', min: 0, max: 2, step: 0.005,
+        ops: ['waterline'],
+        hint: 'The height of the ridge the steps may leave on a slope. Levels are put in where a '
+          + 'slope needs them and cut only there, so the walls beside it are not cut again. '
+          + '0 spaces every level by the stepdown.',
       },
       {
         key: 'pencilRefDiameter', label: 'Cutter that left it (⌀ mm)', min: 0, max: 200, step: 0.5,

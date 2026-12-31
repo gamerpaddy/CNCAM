@@ -148,10 +148,10 @@ function jobSummarySection(doc, setup, app) {
   const ops = setup.operations.filter((op) => op.enabled);
   if (setup.operations.length === 0) {
     // The step that follows setting the part up, where the setting up was done
-    const readable = milling(setup) && doc.project.models.length > 0;
+    const readable = doc.project.models.length > 0;
     rows.push(el('div', { class: 'prop-note' }, [readable
-      ? 'No operations yet. The part can be read for the ones it needs: its top, pockets, holes, '
-        + 'slopes and outline.'
+      ? `No operations yet. The part can be read for the ones it needs: its ${milling(setup)
+        ? 'top, pockets, holes, slopes and outline' : 'end, outside, hole and grooves'}.`
       : 'No operations yet.']));
     rows.push(el('div', { class: 'prop-actions' }, [
       ...(readable ? [el('button', {

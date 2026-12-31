@@ -326,6 +326,11 @@ export function isLatheTool(type) {
   return LATHE_TOOL_TYPES.includes(type);
 }
 
+/** A lathe tool that works inside a hole, so what spins past it is the hole and not the bar. */
+export function worksDownAHole(tool) {
+  return tool?.type === 'boring' || (isLatheTool(tool?.type) && tool.minBore > 0);
+}
+
 /**
  * The corner angle of the insert on a tool — the letter's, or the tool's own
  * `insertAngle` when it is the custom shape.
