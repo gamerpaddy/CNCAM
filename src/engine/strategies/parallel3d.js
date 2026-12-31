@@ -390,6 +390,10 @@ export function prepareFinish({
     probeStep: Math.max(Math.min(step / 8, r / 8, 0.3), tolerance * 2),
     tolerance,
     entryGap: entryGapOf(params),
+    // What a hop has to go over besides the part. Where nothing was roughed the
+    // billet is still standing beside the ground this pass has cut, and a hop a gap
+    // above the part is a rapid through it: 22mm deep on clamp1.
+    standing: clear.leftover > 0 || !Number.isFinite(stock?.max?.[2]) ? -Infinity : Math.min(stock.max[2], params.topZ),
     /**
      * How far a link may cut into the surface on the way across before it
      * stops counting as clear of it.
@@ -1170,7 +1174,7 @@ function planLink(from, to, link, clearance) {
     if (points) return { kind: 'ride', points };
   }
 
-  const z = peak + link.entryGap;
+  const z = Math.max(peak, link.standing ?? -Infinity) + link.entryGap;
   // above clearance there is nothing to be gained: that *is* the retract
   return z < clearance - 1e-9 ? { kind: 'hop', z } : null;
 }
