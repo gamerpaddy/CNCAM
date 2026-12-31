@@ -378,9 +378,16 @@ test('flow passes stay about a stepover apart', () => {
     },
   });
   // the ramp falls along X, so passes run along X and are spaced in Y
-  const ys = [...new Set(cutPoints(cl)
-    .filter(([x]) => x > 15 && x < 25)
-    .map(([, y]) => Math.round(y * 4) / 4))].sort((a, b) => a - b);
+  // where the *path* crosses the middle, not where it has a point: a pass down a
+  // plane is one move from end to end
+  const path = cutPoints(cl);
+  const crossed = [];
+  for (let n = 1; n < path.length; n++) {
+    const [a, b] = [path[n - 1], path[n]];
+    if ((a[0] - 20) * (b[0] - 20) > 0 || a[0] === b[0]) continue;
+    crossed.push(a[1] + ((b[1] - a[1]) * (20 - a[0])) / (b[0] - a[0]));
+  }
+  const ys = [...new Set(crossed.map((y) => Math.round(y * 4) / 4))].sort((a, b) => a - b);
   assert.ok(ys.length > 5, 'several passes crossed the middle');
 
   const gaps = [];

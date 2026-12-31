@@ -120,7 +120,7 @@ the clamp sample in one of ⌀1165 — a disc of air for every operation to roug
 belong to. Milling: facing; **Z-level** and **adaptive** roughing; 2D **contour** and
 **pocketing**; **drilling** with automatic circular-hole recognition and
 **helical boring**; **chamfering** and **engraving**; **3D parallel finishing**
-(drop-cutter over a rasterised heightmap, so ball and bull noses ride real
+(an exact drop-cutter on the triangles, so ball and bull noses ride real
 curved surfaces) and **waterline finishing** (level contours, the complement of
 a raster: best where a raster is worst). Settings cover ramp entries,
 **lead-in/out** (arc or tangent), climb vs conventional, raster pattern and
@@ -1142,8 +1142,29 @@ against its own idea of the answer.
   `prepareFinish` in `parallel3d.js`). The residue a ball leaves is the *lowest*
   its underside reaches over every position that covers a cell (a minimum, not a
   maximum: a first version took the envelope and traced the outside of the
-  part). Scallop's distance field is over the *part's* surface, not the tool's
-  path, 16-neighbour Dijkstra, contours by marching squares for every level in one sweep.
+  part). The crease is the middle of the band that residue makes, thinned to a
+  line; on a line square to it the pencil sits where the cutter's height bends
+  upward most sharply, which is where it touches both faces. Scallop's distance
+  field is measured over the *part's* surface (over the geometric mean of that and
+  the tool's own path where the surface curves away), by 16-neighbour shortest
+  paths from an edge closed in on by the drop cutter; contours by marching squares
+  for every level in one sweep, and a line down the middle where the last two
+  leave more than a spacing between them.
+- **Surface finishing** (`geom/drop-cutter.js`, `strategies/surface-passes.js`).
+  The drop cutter is exact: a cutter is a convex height above its tip, so over a
+  triangle the contact is where the flank is parallel to it or on an edge, and
+  both have closed forms (a bull nose on an edge is the root of a quartic, closed
+  in on). Tiles of the plan that know their highest point keep it to 1–3 µs a
+  question on 300 triangles or 130,000. It also says *what* it touched, and that
+  is what plans the pass: resting on a face the cutter is finishing; on the head
+  of a wall with nothing under its axis it is only passing, and the rows stop.
+  They fall into fields, each worked from one side to the other, and the foot of
+  every wall is run along once, a radius off (`wallFeet`), instead of going up and
+  down the wall a stepover apart. Rows stop short of a wall by what the roughing
+  left on it, and laps come to it at a slant, because meeting 0.3 mm on a 10 mm
+  wall head-on is 26 mm² of chip. `angleAuto` picks the raster's angle from a
+  coarse survey (`quickestAngle`); extra rows on steep ground were tried and
+  dropped (1.3% more of test-slope within 0.02 mm for 22% more time).
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the
@@ -1162,8 +1183,9 @@ its cross-sections at and above the current depth — not against the bare slice
 at that depth. A vertical cutter is blocked by everything above its tip, so
 under an overhang the slice is small while the real obstruction is large;
 planning from the slice alone puts cuts where the tool can never reach. See
-`src/geom/silhouette.js`. The 3D strategies enforce the same thing through the
-drop-cutter in `src/geom/heightmap.js`, whose heightmap is deliberately
+`src/geom/silhouette.js`. The 3D strategies enforce the same thing through a
+drop cutter: the finishers' is exact, on the triangles (`src/geom/drop-cutter.js`),
+and the raster one in `src/geom/heightmap.js` works on a heightmap deliberately
 conservative (dilated by one cell) so rasterisation can never invite the cutter
 into the part.
 
@@ -1215,7 +1237,7 @@ src/
   doc/    project schema, document model, undo stack, machines (travel, rapids,
           spindle range and dialect — the thing the program actually runs on)
   geom/   vector math, mesh utilities, slicing, clipper wrapper, silhouette
-          (reachability), heightmap + drop cutter, coverage raster, crease
+          (reachability), heightmap, exact drop cutter, coverage raster, crease
           shading (display normals + edges), face grouping — UI-independent
   engine/ five/ (the 5-axis beta: kinematics, the tilted-cutter solve and sweep,
           clamp collisions, setup checks, the assistant), CL data (canonical

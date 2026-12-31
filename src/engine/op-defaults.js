@@ -199,6 +199,7 @@ export const STRATEGY_DEFAULTS = {
     stepover: 0.08,         // finishing: cusp height, not material removal
     tolerance: 0.01,
     pattern: 'zigzag',
+    angleAuto: true,        // the quickest way over the surface; off, angleDeg
     stockToLeave: 0,
     // How far the tool may drive across a break in the surface rather than
     // retract out of it. Null means "three tool diameters", which is the width

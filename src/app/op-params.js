@@ -576,10 +576,21 @@ export const OP_PARAM_GROUPS = [
         hint: 'Setup coordinates. Leave empty to use the centre of the machining boundary.',
       })),
       {
+        key: 'angleAuto', label: 'Choose the raster angle', type: 'checkbox',
+        ops: ['parallel3d'],
+        hint: 'Runs the rows whichever way is quickest over this surface: along the '
+          + 'slopes rather than across them, where the cusp between two rows is no '
+          + 'taller than on a floor, and with as few ends as the outline allows. '
+          + 'The angle it came to is in the operation\'s notes. Off, the rows run at '
+          + 'the angle typed below.',
+        when: (op) => (op.params.pattern ?? 'zigzag') !== 'flow',
+      },
+      {
         key: 'angleDeg', label: 'Raster angle (°)', min: -360, max: 360,
         ops: ['face', 'parallel3d', 'finish5'],
         hint: 'Direction the raster lines run, measured from +X',
-        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag'),
+        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag')
+          && !(op.type === 'parallel3d' && op.params.angleAuto),
       },
       {
         key: 'linkDistance', label: 'Stay down across (mm)', min: 0, step: 1,

@@ -16,7 +16,11 @@ const GOLDEN = {
   // times a move whole where this used to add up its pieces, and one total came
   // out different in its last digit (20.095488871114977 against ...11498). Every
   // other field of every run, `times` among them, is the same to the byte.
-  'mushroom raster finish, ball': 'e9294e45',
+  // Re-frozen again, from 'e9294e45': another program. The raster asks the triangles
+  // and not a raster of them, stops where the cutter would only be rolling off an
+  // edge or down a wall, and runs along the foot of the wall instead: 17.5 seconds
+  // against 20.1 over the same part.
+  'mushroom raster finish, ball': '49d9cefd',
   // Re-frozen once, from '18d52fbc': the slot now comes in through the top of the
   // billet (toolpath.js ENTERS_AT_STOCK_TOP), so its entry ramp starts 2mm higher.
   // The simulated final surface is the same to the last cell before and after

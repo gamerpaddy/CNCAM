@@ -82,6 +82,7 @@ import './feed-opt.test.js';
 import './order.test.js';
 import './features.test.js';
 import './finishing-extra.test.js';
+import './surface-passes.test.js';
 import './vcarve.test.js';
 import './instances.test.js';
 import './placement.test.js';
