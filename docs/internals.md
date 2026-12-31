@@ -276,6 +276,23 @@ choice — it used to be the only behaviour, so a cut-out also sent the cutter
 down every bore on the part. Tool side (outside / inside / on) decides whether
 the pass leaves the profile standing, opens it up, or drives straight down it.
 
+**A wall that has been roughed is not a slot.** A contour steps down half a
+diameter at a time because an outline in a billet is cut full width. After an
+adaptive or Z-level rough there is a skin of 0.3 mm on the wall and air beside
+it, and seven laps with a ramp between each spent up to two thirds of their
+length cutting nothing. So with *Deep laps after roughing* on, which a new
+contour has, `contour.js` `roughedSkin` asks whether the rough can have left
+anything but its allowance — it went from this Top Z to this Bottom Z, was not
+held to a region, and its cutter fitted everywhere this one goes — and
+`skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
+quarter of the load of an unroughed pass allow, from as high as the wall itself
+stands. An inside corner meets the skin of the wall ahead square on, so a loop
+with one goes no deeper than makes that as heavy as the slot. Each lap comes down
+in the clear ground beside the wall and arcs in; there is nothing to ramp
+through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 and
+4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
+it is the program it always was, to the byte.
+
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
 removes material for a radius either side of its centre — lifting over exactly

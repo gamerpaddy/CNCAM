@@ -378,6 +378,15 @@ export const OP_PARAM_GROUPS = [
         })[op.type] ?? null,
       },
       {
+        key: 'deepLaps', label: 'Deep laps after roughing', type: 'checkbox',
+        ops: ['contour2d'],
+        when: (op) => (op.params.side ?? 'outside') === 'outside'
+          && (op.params.contourOutline ?? 'part') === 'part',
+        hint: 'Where a Z-level or adaptive clear before this one left only its allowance on '
+          + 'the wall, take the wall in as few laps as the flutes and the load allow, instead '
+          + 'of one lap every stepdown. Without a rough before it nothing changes.',
+      },
+      {
         key: 'flatPasses', label: 'Pass at every flat face', type: 'checkbox',
         ops: ['pocket', 'clear2d', 'adaptive'],
         hint: 'The stepdown shares the depth out evenly and knows nothing about '

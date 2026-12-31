@@ -48,6 +48,7 @@ import './workflow.test.js';
 import './consistency.test.js';
 import './speed.test.js';
 import './efficiency.test.js';
+import './roughed-wall.test.js';
 import './sanity.test.js';
 import './robustness.test.js';
 import './mill-air.test.js';
