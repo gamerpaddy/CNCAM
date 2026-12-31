@@ -32,8 +32,20 @@
 
 import { cuttingPoints, cuttingRadiusOf } from '../engine/tool-geometry.js';
 
-/** What a contact is. A cliff is an edge the part drops away from on one side. */
+/**
+ * What a contact is. A cliff is an edge the part drops away from on one side, or
+ * the wall below it: the cutter resting there is on its way past the surface
+ * rather than on it.
+ */
 export const TOUCH = { NONE: 0, FACE: 1, RIDGE: 2, CLIFF: 3 };
+/**
+ * How steep, as rise over run, a face is before it is a wall (89 degrees), and
+ * before the edge at its head is a cliff (79). A vertical wall from CAD leans by
+ * a few hundredths of a degree either way — clamp1's outside walls do — and is a
+ * wall all the same.
+ */
+const WALL = 57;
+const HEAD = 5;
 
 /** Tangent to a wall is clear of it: the cutter is taken this much narrower, mm. */
 const HAIR = 2e-5;
@@ -210,7 +222,15 @@ export function createDropCutter(mesh, tool) {
       const j = cj + ringDj[n];
       if (i < 0 || j < 0 || i >= cols || j >= rows) continue;
       const at = j * cols + i;
-      const low = ringLow[n];
+      let low = ringLow[n];
+      if (tileMax[at] - low <= best) continue;
+      // it might: ask again with how near the tile really is
+      const left = x0 + i * tile; const below = y0 + j * tile;
+      const ex = x < left ? left - x : x > left + tile ? x - left - tile : 0;
+      const ey = y < below ? below - y : y > below + tile ? y - below - tile : 0;
+      const away = Math.sqrt(ex * ex + ey * ey);
+      if (away > r) continue;
+      low = clearance(away);
       if (tileMax[at] - low <= best) continue;
       for (let k = tileStart[at], end = tileStart[at + 1]; k < end; k++) {
         if (tileTops[k] - low <= best) break;     // highest first, so the rest are no better
@@ -219,8 +239,8 @@ export function createDropCutter(mesh, tool) {
       }
     }
     if (item >= 0) last = item;
-    drop.touch = item < 0 ? TOUCH.NONE : item < faceCount ? TOUCH.FACE
-      : cliff[item - faceCount] ? TOUCH.CLIFF : TOUCH.RIDGE;
+    drop.touch = item < 0 ? TOUCH.NONE : cliff[item] ? TOUCH.CLIFF
+      : item < faceCount ? TOUCH.FACE : TOUCH.RIDGE;
     return best;
   };
   drop.touch = TOUCH.NONE;
@@ -241,6 +261,7 @@ function readMesh(mesh, form, clearance) {
   const count = Math.floor(indices.length / 3);
   const faces = [];
   const faceTri = [];
+  const cliff = [];           // by item, faces first: whether touching it is TOUCH.CLIFF
   // Every edge once: the triangle that brought it, or −1 when it is settled. The
   // mesh is welded, so two triangles share an edge exactly when they share its
   // ends; one that is not has each edge twice, which costs time and no accuracy.
@@ -267,7 +288,11 @@ function readMesh(mesh, form, clearance) {
     if (steep > 1e-9) {
       if (form.corner > 0) out = form.flat + form.corner * (steep / Math.sqrt(1 + steep * steep));
       else if (form.flank > 0 && steep < form.flank) out = form.flat;
-      else out = form.radius;
+      // The rim, the same hair narrower as everywhere else. At the full radius
+      // there were two hundredths of a micron beside the head of a slope where the
+      // face said "past me" and the edge "not yet", and the cutter fell through
+      // between them: 30mm, on a row that happened to have a point there.
+      else out = form.radius - HAIR;
     }
     const ox = steep > 1e-9 ? (gx / steep) * out : 0;
     const oy = steep > 1e-9 ? (gy / steep) * out : 0;
@@ -282,10 +307,10 @@ function readMesh(mesh, form, clearance) {
       Math.max(p[a + 2], p[b + 2], p[c + 2]));
     side(a, b); side(b, c); side(c, a);
     faceTri.push(t);
+    cliff.push(steep > WALL ? 1 : 0);
   }
 
   const edges = [];
-  const cliff = [];
   const addEdge = (va, vb, isCliff) => {
     const a = va * 3; const b = vb * 3;
     const dx = p[b] - p[a]; const dy = p[b + 1] - p[a + 1]; const dz = p[b + 2] - p[a + 2];
@@ -337,14 +362,16 @@ function readMesh(mesh, form, clearance) {
       if ((st > 0) === (so > 0)) { addEdge(lo, hi, true); continue; }
       const over = p[a + 2] + plan[t * 3] * (p[co] - p[a]) + plan[t * 3 + 1] * (p[co + 1] - p[a + 1]);
       if (p[co + 2] >= over) continue;    // a valley, or no edge at all
-      addEdge(lo, hi, false);
+      const steepest = Math.max(Math.hypot(plan[t * 3], plan[t * 3 + 1]),
+        Math.hypot(plan[other * 3], plan[other * 3 + 1]));
+      addEdge(lo, hi, steepest > HEAD);
     }
   }
   // the edges only one triangle has: the rim of a sheet
   seen.each((key) => addEdge(Math.floor(key / verts), key % verts, true));
 
   const faceCount = faceTri.length;
-  const edgeCount = cliff.length;
+  const edgeCount = cliff.length - faceCount;
 
   // --- the tiles ---
   const min = [Infinity, Infinity];

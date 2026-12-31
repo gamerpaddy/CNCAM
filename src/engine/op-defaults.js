@@ -24,8 +24,7 @@ import { tipLengthOf } from './tool-geometry.js';
  * Strategy-specific parameter defaults.
  *
  * `stepdownD` is a multiple of the tool diameter, resolved against the assigned
- * tool; `stepdown` (mm) wins where a strategy wants an absolute number — a
- * waterline's Z spacing is a cusp-height decision, not a cutter-width one.
+ * tool; `stepdown` (mm) wins where a strategy wants an absolute number.
  */
 export const STRATEGY_DEFAULTS = {
   face: {
@@ -69,15 +68,21 @@ export const STRATEGY_DEFAULTS = {
     stepover: 0.5,
     stockToLeave: 0.3,      // roughing leaves something for the finish pass
     rampAngle: 3,
+    evenLoad: true,         // thin cuts taken deeper or wider, for the same chip
     depth: 'stock',
   },
   adaptive: {
     // the trade the strategy exists to make: a narrow radial bite, taken deep
     stepdownD: 2,
     engagement: 0.15,
-    // …and then back up the slopes a quarter of a diameter at a time, so a deep
-    // pass does not leave a staircase for the finishing cutter — see
-    // strategies/adaptive.js stepUpPasses
+    // …widened, up to this, where a level is too shallow to need it narrow — see
+    // strategies/adaptive-plan.js biteAt
+    widestBite: 0.45,
+    // …and fed faster where the bite is narrow enough to thin the chip
+    chipThinning: true,
+    // back up the slopes a quarter of a diameter at a time, so a deep level does
+    // not leave a staircase for the finishing cutter — see strategies/adaptive.js
+    // stepUpLevels
     stepUp: 0.25,
     stockToLeave: 0.3,
     rampAngle: 2,
@@ -200,6 +205,8 @@ export const STRATEGY_DEFAULTS = {
     stepover: 0.08,         // finishing: cusp height, not material removal
     tolerance: 0.01,
     pattern: 'zigzag',
+    angleAuto: true,        // the quickest way over the surface; off, angleDeg
+    stepoverFlat: 0.4,      // on level ground, for a cutter with a flat end
     stockToLeave: 0,
     // How far the tool may drive across a break in the surface rather than
     // retract out of it. Null means "three tool diameters", which is the width
@@ -286,7 +293,11 @@ export const STRATEGY_DEFAULTS = {
     depth: 'bar-far',
   },
   waterline: {
-    stepdown: 0.25,         // absolute: this is the cusp on a vertical wall
+    // The most between two laps, which is what a wall gets: there it is a load and
+    // not a cusp, a skin that deep, so it goes with the cutter. On a slope the cusp
+    // decides.
+    stepdownD: 1 / 6,
+    cuspHeight: 0.01,       // what the steps down a slope may leave standing
     tolerance: 0.01,
     stockToLeave: 0,
     direction: 'climb',

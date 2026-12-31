@@ -217,7 +217,9 @@ test('on a 45 degree plane the passes are the designed distance apart along the 
   const tool = ball(6);
   const cl = run('scallop', makeRamp(40, 40, 40), RAMP_STOCK, tool, { scallopHeight: 0.05 });
   assert.ok(cuts(cl).length > 200, 'passes were made');
-  const design = scallopSpacing(3, 0.05) * 0.95;
+  // the textbook spacing itself: the field can only err towards closer passes, so
+  // nothing is taken off for it
+  const design = scallopSpacing(3, 0.05);
   const gaps = neighbourGaps(cl, inside);
   assert.ok(gaps.count > 500, `${gaps.count} points measured`);
   assert.close(gaps.median, design, design * 0.03, `median ${gaps.median.toFixed(3)} against a design of ${design.toFixed(3)}`);
@@ -227,11 +229,11 @@ test('on a 45 degree plane the passes are the designed distance apart along the 
 test('a raster of the same plan step is 41 per cent too wide on that plane, which is what scallop corrects', () => {
   const tool = ball(6);
   const s = scallopSpacing(3, 0.05);
-  const raster = run('parallel3d', makeRamp(40, 40, 40), RAMP_STOCK, tool, { stepover: s / 6, pattern: 'zigzag', angleDeg: 90 });
+  const raster = run('parallel3d', makeRamp(40, 40, 40), RAMP_STOCK, tool, { stepover: s / 6, pattern: 'zigzag', angleDeg: 90, angleAuto: false });
   const gaps = neighbourGaps(raster, inside);
   assert.close(gaps.median, s * Math.SQRT2, 0.02, `the raster is ${gaps.median.toFixed(3)} apart on the surface, ${s.toFixed(3)} in plan`);
   const scallop = neighbourGaps(run('scallop', makeRamp(40, 40, 40), RAMP_STOCK, tool, { scallopHeight: 0.05 }), inside);
-  assert.ok(Math.abs(scallop.median - s * 0.95) < Math.abs(gaps.median - s * 0.95) / 5, 'scallop is far nearer the design');
+  assert.ok(Math.abs(scallop.median - s) < Math.abs(gaps.median - s) / 5, 'scallop is far nearer the design');
 });
 
 test('a smaller scallop height asks for closer passes, in the proportion the formula says', () => {

@@ -4,6 +4,7 @@ import { eachMove, OP, FEED, MOVE_STRIDE } from '../engine/cl.js';
 import { orientLoop, leadInPoints } from '../engine/leads.js';
 import { loopArea } from '../geom/clipper.js';
 import { buildHeightmap, buildToolKernel, dropCutter, clearanceProfile } from '../geom/heightmap.js';
+import { createDropCutter } from '../geom/drop-cutter.js';
 import { buildFaces, faceFootprint } from '../geom/faces.js';
 import { pointInLoops } from '../geom/inside.js';
 import { makeBox, makeMushroom, makePocketBlock, makeStepped, makeRamp } from './fixtures.js';
@@ -753,8 +754,10 @@ test('waterline reads the cutter shape, not just its diameter', () => {
       // the level's own cut, not the way down to it: an entry is vertical over
       // the pass's start and ends wherever the tool was told to get to — an
       // entry gap above the level, off the end of the part — so reading its
-      // end as a point of the level measured a slope that is not there
-      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE) return;
+      // end as a point of the level measured a slope that is not there. The same
+      // for a ramp down from the level above, which runs round the end of the
+      // wedge beside it; every move is held to the part itself in waterline.test.js
+      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE || feed === FEED.RAMP) return;
       const level = Math.round(z * 1000) / 1000;
       if (!(nearest.get(level) <= x)) nearest.set(level, x);
     });
@@ -865,20 +868,30 @@ test('a one-way raster does not cut its way back across the part', () => {
     type: 'parallel3d', tool: BALL, mesh, stock, params: { ...params, pattern },
   });
 
-  // The ramp rises along x, so a row runs up it and the return runs back down.
-  // Anything cutting across more than half the part in one move is that return.
-  const longCuts = (cl) => {
-    let n = 0;
+  // The ramp rises along x. A row up it is one straight cut from end to end — that
+  // is what a plane is — and the return is one that comes back the other way, or
+  // that leaves the surface between its ends.
+  const surface = createDropCutter(mesh, BALL);
+  const long = (cl) => {
+    let back = 0;
+    let buried = 0;
+    let rows = 0;
     let prev = null;
     eachMove(cl, (op, x, y, z, i, j, k, feed) => {
-      if (prev && op === OP.LINE && feed !== FEED.RAPID
-        && Math.hypot(x - prev[0], y - prev[1]) > 20) n++;
+      if (prev && op === OP.LINE && feed !== FEED.RAPID && Math.hypot(x - prev[0], y - prev[1]) > 20) {
+        rows++;
+        if (x < prev[0]) back++;
+        if (surface((x + prev[0]) / 2, (y + prev[1]) / 2) - (z + prev[2]) / 2 > 0.05) buried++;
+      }
       prev = [x, y, z];
     });
-    return n;
+    return { back, buried, rows };
   };
-  assert.eq(longCuts(run('oneway')), 0, 'the return is a link, not a cut');
-  assert.eq(longCuts(run('zigzag')), 0, 'and a zig-zag never had one');
+  const oneway = long(run('oneway'));
+  assert.ok(oneway.rows > 10, 'the rows are cut');
+  assert.eq(oneway.back, 0, 'the return is a link, not a cut');
+  assert.eq(oneway.buried, 0, 'and nothing long leaves the surface');
+  assert.eq(long(run('zigzag')).buried, 0, 'nor in a zig-zag');
 });
 
 test('a milling pass with no model in the project says so instead of throwing', () => {

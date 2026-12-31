@@ -104,11 +104,11 @@ export function generatePocket({
    * crossing plane, because a pocketing pass has no idea what is standing
    * outside its own pockets.
    */
-  const linkFor = (level, a, b) => {
-    if (!a || !level.clearedAbove?.length) return ceiling;
-    return spanInside(level.clearedAbove, a, b, Math.max(r / 2, tolerance * 4, 0.05))
-      && flownOver(level.clearedBy?.swath, a, b, r)
-      ? Math.min(ceiling, level.zEntry + gap)
+  const linkFor = (over, a, b) => {
+    if (!a || !over?.area?.length) return ceiling;
+    return spanInside(over.area, a, b, Math.max(r / 2, tolerance * 4, 0.05))
+      && flownOver(over.swath, a, b, r)
+      ? Math.min(ceiling, over.z + gap)
       : ceiling;
   };
 
@@ -136,11 +136,10 @@ export function generatePocket({
    * One pocket's rings at `z`, entered from `above` — how high the pocket's
    * own metal stands, which the loop below asks the ground.
    *
-   * @param onLevel whether `z` is the level itself, rather than a step down to
-   *   it: only the level's own floor is ground the level above cleared, and so
-   *   only there may a link fly low over it
+   * @param over `{ area, swath, z }` — what was cut down to `z` before this, and
+   *   so may be flown low over; null where nothing is known to have been
    */
-  const planPocket = (level, found, above, z, onLevel) => {
+  const planPocket = (level, found, above, z, over) => {
     const { area, shadow } = level;
     const group = entryRings(found, {
       depth: above - z, rampAngle: params.rampAngle ?? 0, radius: r, tolerance, area,
@@ -198,8 +197,8 @@ export function generatePocket({
         lead: passLead,
         atDepth,
         runIn,
-        link: atDepth ? null : onLevel ? linkFor(level, from, entry) : ceiling,
-        level,
+        link: atDepth ? null : linkFor(over, from, entry),
+        over,
         room: hasLead(passLead) ? roomOf(level) : null,
       });
       from = loopExitPoint(ready, passLead);
@@ -219,35 +218,60 @@ export function generatePocket({
   // the other one's floor, rapiding down into its own uncut metal. So each
   // pocket asks how high its own metal stands, and steps down from there.
   const ground = new Ground({ stock, topZ: entryTop });
-  for (const level of levels) {
-    const { z, area } = level;
-    if (area.length === 0) continue;
-
-    // Concentric passes inward from the pocket wall, spaced to divide the
-    // pocket rather than stepped off its wall — a fixed step leaves the last
-    // pass taking whatever the division left over. See engine/rings.js.
-    const rings = concentricRings(area, step, tolerance, r);
-
-    // One pocket at a time, innermost ring first.
-    //
-    // The rings used to be emitted a *ring index* at a time — every pocket's
-    // innermost ring, then every pocket's next one out — so a part with two
-    // pockets had the tool crossing between them on every single step, climbing
-    // to the crossing plane and back down for each crossing. Nine changes of
-    // pocket to cut six rings, on a two-pocket test part. Grouping the rings by
-    // the pocket that contains them costs nothing and the tool finishes what it
-    // is in before it goes anywhere.
-    for (const found of pocketGroups(rings, area, from)) {
-      const swept = unionLoops(found.flatMap(({ loop }) => sweptBy(loop, r, true)));
-      let above = Math.max(z, Math.min(entryTop, ground.topIn(swept)));
-      for (const zz of depthPasses(above, z, params.stepdown)) {
-        planPocket(level, found, above, zz, zz <= z + 1e-9);
-        if (zz <= z + 1e-9) level.swath.push(...swept);
-        ground.cut(swept, zz);
-        above = zz;
-      }
+  // Concentric passes inward from the pocket wall, spaced to divide the
+  // pocket rather than stepped off its wall — a fixed step leaves the last
+  // pass taking whatever the division left over. See engine/rings.js.
+  //
+  // One pocket at a time, innermost ring first.
+  //
+  // The rings used to be emitted a *ring index* at a time — every pocket's
+  // innermost ring, then every pocket's next one out — so a part with two
+  // pockets had the tool crossing between them on every single step, climbing
+  // to the crossing plane and back down for each crossing. Nine changes of
+  // pocket to cut six rings, on a two-pocket test part. Grouping the rings by
+  // the pocket that contains them costs nothing and the tool finishes what it
+  // is in before it goes anywhere.
+  //
+  // And it finishes it to the bottom: the levels were the outer loop, so a plate
+  // of seven holes was seven crossings a level. A pocket goes on down through
+  // the ones inside it before the next is started.
+  const pockets = levels.filter((level) => level.area.length > 0).map((level) => (
+    pocketGroups(concentricRings(level.area, step, tolerance, r), level.area)
+      .map((group) => ({ ...group, level }))));
+  const cutPocket = ({ level, rings: found }) => {
+    const { z } = level;
+    const swept = unionLoops(found.flatMap(({ loop }) => sweptBy(loop, r, true)));
+    let above = Math.max(z, Math.min(entryTop, ground.topIn(swept)));
+    // Over the first of the steps down to this level stands whatever the level
+    // above left; over the rest, what the step before took it down to. A pocket
+    // that only closes round itself at the bottom of a deep hole is all steps,
+    // and used to climb out over the billet for each of them.
+    let over = null;
+    for (const zz of depthPasses(above, z, params.stepdown)) {
+      const last = zz <= z + 1e-9;
+      if (last && !over) over = { area: level.clearedAbove, swath: level.clearedBy?.swath, z: level.zEntry };
+      planPocket(level, found, above, zz, over);
+      over = { area: level.area, swath: swept, z: zz };
+      if (last) level.swath.push(...swept);
+      ground.cut(swept, zz);
+      above = zz;
     }
-  }
+  };
+  pockets.forEach((group, depth) => {
+    for (const pocket of group) pocket.inside = around(pocket, pockets[depth - 1] ?? []);
+  });
+  /** Those of `group` still to cut, nearest first and each to the bottom of what is under it. */
+  const cutAll = (group, depth) => {
+    const left = group.filter((pocket) => !pocket.cut);
+    while (left.length) {
+      const pocket = left.splice(nearestPocket(left, from), 1)[0];
+      pocket.cut = true;
+      cutPocket(pocket);
+      cutAll((pockets[depth + 1] ?? []).filter((other) => other.inside === pocket), depth + 1);
+    }
+  };
+  // a pocket that opens under another's floor, or under none, starts where it opens
+  pockets.forEach(cutAll);
 
   for (let i = 0; i < passes.length; i++) {
     const p = passes[i];
@@ -266,7 +290,7 @@ export function generatePocket({
     if (p.link != null && p.link < ceiling - 1e-9 && cl.count > 0) {
       const at = lastXY(cl);
       const ready = orderLoopForEntry(p.loop, direction, p.lead, at, p.runIn);
-      const safe = linkFor(p.level, at, loopEntryPoint(ready, p.lead));
+      const safe = linkFor(p.over, at, loopEntryPoint(ready, p.lead));
       if (safe > p.link + 1e-9) {
         cl.rapid(at[0], at[1], safe);
         arriveAt = safe;
@@ -399,7 +423,7 @@ function pocketFloors(levels) {
 
 /**
  * This level's rings sorted into the pockets that contain them, each group
- * innermost ring first, and the groups themselves in travel order.
+ * innermost ring first.
  *
  * A ring index is not a place: two pockets contribute a loop each to every ring,
  * and a part with an island contributes several. Emitting by ring index visits
@@ -407,8 +431,11 @@ function pocketFloors(levels) {
  *
  * The pockets are the outer boundaries of the level's area — a hole in it is an
  * island standing inside a pocket, and its rings belong to the pocket around it.
+ *
+ * @returns [{ outer, box, rings }] — the pocket's outline, and its rings as
+ *   [{ loop, isWall }]
  */
-function pocketGroups(rings, area, from) {
+function pocketGroups(rings, area) {
   // Matched on the ring's *extent*, not on a point.
   //
   // The obvious test — is the ring's first vertex inside this pocket — is false
@@ -418,7 +445,8 @@ function pocketGroups(rings, area, from) {
   // outermost pass in the middle of the other pocket's group and left the tool
   // crossing the part to cut it. Two disjoint pockets cannot overlap, so the box
   // a ring lives in answers the question without ever standing on a boundary.
-  const outers = area.filter((loop) => loopArea(loop) > 0).map(boxOf);
+  const loops = area.filter((loop) => loopArea(loop) > 0);
+  const outers = loops.map(boxOf);
   const groups = new Map();
   // Innermost first, which leaves the wall pass clean and last — and makes the
   // *first* pass of every level the shortest of the full-width ones.
@@ -433,32 +461,44 @@ function pocketGroups(rings, area, from) {
   for (let k = rings.length - 1; k >= 0; k--) {
     for (const loop of rings[k]) {
       const box = boxOf(loop);
-      let key = outers.findIndex((outer) => boxWithin(box, outer));
+      // the smallest that holds it: a pocket can stand inside the boss that
+      // stands inside another, and the outer one's box holds both
+      let key = -1;
+      outers.forEach((outer, i) => {
+        if (boxWithin(box, outer) && (key < 0 || boxWithin(outer, outers[key]))) key = i;
+      });
       if (key < 0) key = 0;             // no pocket claims it: one pocket, or an oddity
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push({ loop, isWall: k === 0 });
     }
   }
-  // nearest first, so two pockets are done in the order the tool reaches them
-  const out = [...groups.values()];
-  if (out.length < 2) return out;
-  const ordered = [];
-  let at = from;
-  while (out.length) {
-    let best = 0;
-    if (at) {
-      let nearest = Infinity;
-      out.forEach((group, i) => {
-        const d = Math.hypot(group[0].loop[0] - at[0], group[0].loop[1] - at[1]);
-        if (d < nearest) { nearest = d; best = i; }
-      });
-    }
-    const group = out.splice(best, 1)[0];
-    ordered.push(group);
-    const last = group[group.length - 1].loop;
-    at = [last[0], last[1]];
+  return [...groups].map(([key, group]) => {
+    const outer = loops[key] ?? group[group.length - 1].loop;
+    return { outer, box: boxOf(outer), rings: group };
+  });
+}
+
+/** The pocket of the level above that `pocket` goes on down from, or null. */
+function around(pocket, above) {
+  const [x, y] = pocket.outer;
+  let best = null;
+  for (const other of above) {
+    if (!boxWithin(pocket.box, other.box) || (best && !boxWithin(other.box, best.box))) continue;
+    if (pointInLoops(offsetLoops([other.outer], 1e-3, 1e-3), x, y)) best = other;
   }
-  return ordered;
+  return best;
+}
+
+/** Which of the pockets starts nearest to where the tool is. */
+function nearestPocket(pockets, at) {
+  if (!at) return 0;
+  let best = 0;
+  let nearest = Infinity;
+  pockets.forEach(({ rings }, i) => {
+    const d = Math.hypot(rings[0].loop[0] - at[0], rings[0].loop[1] - at[1]);
+    if (d < nearest) { nearest = d; best = i; }
+  });
+  return best;
 }
 
 /**

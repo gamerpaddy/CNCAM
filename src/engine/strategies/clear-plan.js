@@ -24,7 +24,8 @@
 import {
   offsetLoops, diffLoops, intersectLoops, loopArea, unionWithHoles,
 } from '../../geom/clipper.js';
-import { pointInLoops } from '../../geom/inside.js';
+import { pointInLoops, distanceToLoops } from '../../geom/inside.js';
+import { stockOutline } from '../stock.js';
 
 /** The thinnest wall of standing metal worth a pass, in mm: less is two drawings of one line. */
 const FILM = 0.02;
@@ -166,6 +167,118 @@ export function orderPieces(stages, nested, pieceOf) {
     }
   }
   return out;
+}
+
+/** The sharpest an inside corner of a rim may turn, in degrees, and still not count as one. */
+const RIM_CORNER = 20;
+
+/**
+ * The pieces that need no pass of their own because the one under them can take
+ * their metal with its own, in one pass as deep as the two together.
+ *
+ * Below the last of a part's steps all that is left of the billet is its margin:
+ * a rim a millimetre wide round the outside, which every level down to the table
+ * walked round with a fifth of its cutter's load on. Three to five laps, a tenth
+ * to a sixth of the whole operation on three of the four sample parts. What a
+ * stepdown limits is the chip, and a chip is as wide as it is deep: a rim a
+ * quarter of a stepover wide takes four levels for the load of one.
+ *
+ * So as deep as that comes to, and not deeper than two diameters (what adaptive
+ * takes at such a bite) or the flutes. And only where the rim is all there is:
+ * the metal nowhere wider than the bite, open to the air on its outside, the
+ * same ground at each of the levels (a sloping wall is what the levels between
+ * are for), and with no inside corner in it, where the cutter would meet the rim
+ * ahead of it square on with the whole of its width.
+ *
+ * @param pieces from orderPieces, nested
+ * @param options.top how high the metal stands over a piece with no parent
+ * @param options.chip the most a pass may take, width times depth, in mm²
+ * @param options.deepest the most it may take in depth, in mm
+ * @returns the pieces to leave out, as a Set
+ */
+export function thinRims(pieces, {
+  top, radius, step, tolerance, stock, chip, deepest,
+}) {
+  const out = new Set();
+  const billet = stockOutline(stock, 0);
+  const under = new Map();
+  for (const piece of pieces) {
+    if (!piece.parent) continue;
+    if (!under.has(piece.parent)) under.set(piece.parent, []);
+    under.get(piece.parent).push(piece);
+  }
+  const width = new Map();
+  /** How wide the rim is, or Infinity where the piece is not one. */
+  const widthOf = (piece) => {
+    if (!width.has(piece)) width.set(piece, piece.metal ? Infinity : rimWidth(piece, billet, step, radius, tolerance));
+    return width.get(piece);
+  };
+  const same = (a, b) => {
+    const film = Math.max(FILM, 2 * tolerance);
+    return offsetLoops(diffLoops(a.loops, b.loops), -film / 2, tolerance).length === 0;
+  };
+  for (const piece of pieces) {
+    if (out.has(piece) || !Number.isFinite(widthOf(piece))) continue;
+    const above = piece.parent ? piece.parent.level.z : top;
+    // as far down from here as one pass goes
+    const run = [piece];
+    for (;;) {
+      const next = under.get(run[run.length - 1]) ?? [];
+      if (next.length !== 1 || !Number.isFinite(widthOf(next[0])) || !same(run[run.length - 1], next[0])) break;
+      const depth = above - next[0].level.z;
+      if (depth > deepest + 1e-6 || depth * widthOf(next[0]) > chip + 1e-6) break;
+      run.push(next[0]);
+    }
+    for (const one of run.slice(0, -1)) {
+      out.add(one);
+    }
+    run[run.length - 1].parent = piece.parent;
+  }
+  return out;
+}
+
+/** The width of the rim of billet a piece stands for, or Infinity where it is anything else. */
+function rimWidth(piece, billet, step, radius, tolerance) {
+  const { keepout } = piece.level;
+  // one pass along the wall is the whole of it
+  const metal = intersectLoops(offsetLoops(piece.loops, radius, tolerance), billet);
+  if (metal.length === 0) return Infinity;
+  if (offsetLoops(metal, -step / 2, tolerance).length > 0) return Infinity;
+  // the air has to be beside all of it: every point of the wall within the rim's
+  // width of the billet's edge — a groove between two walls is as thin and is a slot
+  for (const loop of piece.loops) {
+    if (distanceToLoops(billet, loop[0], loop[1]) > radius + step) return Infinity;
+  }
+  if (hasInsideCorner(piece.loops, keepout)) return Infinity;
+  let lo = 0;
+  let hi = step;
+  for (let i = 0; i < 6; i++) {
+    const mid = (lo + hi) / 2;
+    if (offsetLoops(metal, -mid / 2, tolerance).length > 0) lo = mid; else hi = mid;
+  }
+  return hi;
+}
+
+/**
+ * Does the wall in `loops` turn a corner the cutter runs into? The line of a tool
+ * centre round a part is rounded wherever the part sticks out and sharp wherever
+ * it goes in, so a sharp vertex on the wall that turns toward the metal is one.
+ */
+function hasInsideCorner(loops, keepout) {
+  for (const loop of loops) {
+    const n = loop.length / 2;
+    for (let i = 0; i < n; i++) {
+      const [px, py] = [loop[((i + n - 1) % n) * 2], loop[((i + n - 1) % n) * 2 + 1]];
+      const [x, y] = [loop[i * 2], loop[i * 2 + 1]];
+      const [qx, qy] = [loop[((i + 1) % n) * 2], loop[((i + 1) % n) * 2 + 1]];
+      const cross = (x - px) * (qy - y) - (y - py) * (qx - x);
+      const dot = (x - px) * (qx - x) + (y - py) * (qy - y);
+      // positive: the region is on the outside of the bend — away from the part
+      if ((Math.atan2(cross, dot) * 180) / Math.PI > RIM_CORNER
+        && distanceToLoops(keepout, x, y) < 1e-3) return true;
+    }
+  }
+  return false;
 }
 
 /**

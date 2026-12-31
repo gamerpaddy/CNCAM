@@ -368,8 +368,9 @@ export const OP_PARAM_GROUPS = [
           bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
             + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
             + 'turns come down further for the same chip',
-          waterline: 'The Z spacing between contours — the cusp control on steep walls. '
-            + 'Shallow areas are what a parallel pass is for.',
+          waterline: 'The most Z between two contours. With a cusp height set, a wall is '
+            + 'stepped down by this and a slope as finely as its cusp asks; without one every '
+            + 'level is this far apart. Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '
             + 'to Bottom Z, shared out in equal passes no deeper than this.',
           turnFace: 'How much each facing pass takes off the end of the bar.',
@@ -377,6 +378,14 @@ export const OP_PARAM_GROUPS = [
             + 'takes off the diameter.',
           turnBore: 'How much each pass opens the bore by, on the radius.',
         })[op.type] ?? null,
+      },
+      {
+        key: 'evenLoad', label: 'Even out the load', type: 'checkbox',
+        ops: ['clear2d'],
+        hint: 'Stepdown and stepover are set for a full cut. Where there is less to take — a '
+          + 'skim off the top, the thin rim of billet round the outside — go deeper or wider '
+          + 'for the same chip: a rim to two diameters deep, a skim to three quarters of the '
+          + 'cutter wide.',
       },
       {
         key: 'deepLaps', label: 'Deep laps after roughing', type: 'checkbox',
@@ -422,8 +431,27 @@ export const OP_PARAM_GROUPS = [
           || (op.params.slotWidth ?? 0) > 0,
       },
       {
+        key: 'stepoverFlat', label: 'Stepover on flats (×D)', step: 0.05, min: 0, max: 0.8, ops: ['parallel3d'],
+        hint: 'For a flat or bull-nose cutter: on level ground it leaves no ridge between '
+          + 'its passes, so they can be much further apart there than on a slope. Used '
+          + 'where a roughing pass before this one has left the flats nearly to size, and '
+          + 'never wider than the flat of the cutter allows. 0 steps the same everywhere.',
+      },
+      {
         key: 'engagement', label: 'Radial bite (×D)', step: 0.05, min: 0.01, max: 1, ops: ['adaptive'],
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
+      },
+      {
+        key: 'widestBite', label: 'Widest bite, shallow cuts (×D)', step: 0.05, min: 0, max: 0.6, ops: ['adaptive'],
+        hint: 'Where a level is shallower than the stepdown the bite is widened to keep the same '
+          + 'load on the cutter — depth times width — up to this. 0 holds the radial bite at every depth.',
+      },
+      {
+        key: 'chipThinning', label: 'Feed up for thin chips', type: 'checkbox', ops: ['adaptive'],
+        hint: 'A bite under half the cutter\'s width makes a chip thinner than the feed per tooth. '
+          + 'This raises the feed until it is as thick as the table means it to be: 1.4 times at a '
+          + '0.15×D bite, 1.5 at most. Entries keep the table feed. An operation with a feed of '
+          + 'its own is left at it.',
       },
       {
         key: 'stepUp', label: 'Intermediate levels (×D)', step: 0.05, min: 0, max: 2, ops: ['adaptive'],
@@ -590,10 +618,21 @@ export const OP_PARAM_GROUPS = [
         hint: 'Setup coordinates. Leave empty to use the centre of the machining boundary.',
       })),
       {
+        key: 'angleAuto', label: 'Choose the raster angle', type: 'checkbox',
+        ops: ['parallel3d'],
+        hint: 'Runs the rows whichever way is quickest over this surface: along the '
+          + 'slopes rather than across them, where the cusp between two rows is no '
+          + 'taller than on a floor, and with as few ends as the outline allows. '
+          + 'The angle it came to is in the operation\'s notes. Off, the rows run at '
+          + 'the angle typed below.',
+        when: (op) => (op.params.pattern ?? 'zigzag') !== 'flow',
+      },
+      {
         key: 'angleDeg', label: 'Raster angle (°)', min: -360, max: 360,
         ops: ['face', 'parallel3d', 'finish5'],
         hint: 'Direction the raster lines run, measured from +X',
-        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag'),
+        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag')
+          && !(op.type === 'parallel3d' && op.params.angleAuto),
       },
       {
         key: 'linkDistance', label: 'Stay down across (mm)', min: 0, step: 1,
@@ -751,6 +790,13 @@ export const OP_PARAM_GROUPS = [
         ops: ['scallop'],
         hint: 'The height of the ridge left between two passes. The spacing follows from it and '
           + 'the cutter, and is measured along the surface, so it is the same on a wall as on a floor.',
+      },
+      {
+        key: 'cuspHeight', label: 'Cusp height (mm)', min: 0, max: 2, step: 0.005,
+        ops: ['waterline'],
+        hint: 'The height of the ridge the steps may leave on a slope. Levels are put in where a '
+          + 'slope needs them and cut only there, so the walls beside it are not cut again. '
+          + '0 spaces every level by the stepdown.',
       },
       {
         key: 'pencilRefDiameter', label: 'Cutter that left it (⌀ mm)', min: 0, max: 200, step: 0.5,
