@@ -260,7 +260,7 @@ export function generateContour({
     centreLoops = closed;
     const leadRoom = lead.type !== 'none' && closed.length ? roomFor(raw) : null;
     // What a roughing pass ahead of this one left on the wall, where one did.
-    const skin = side === 'outside'
+    const skin = side === 'outside' && params.deepLaps
       ? roughedSkin({ shadow: profiles, params, tool, stock, earlier, tolerance }) : null;
     if (skin) ground.cut(skin.clear, params.bottomZ);
     // Each closed loop is one continuous descent.
@@ -370,9 +370,15 @@ export function generateContour({
   // every level; on three of the twelve real parts this was measured on, a
   // quarter to a third of the pass was one, at half a diameter a pass — twice
   // what the slot operation takes of the same cutter.
-  if (cutAnything && side === 'outside' && centreLoops?.length && stock && !(deepened > 0)
+  if (cutAnything && side === 'outside' && centreLoops?.length && stock
     && params.stepdown > SLOT_STEPDOWN_D * tool.diameter + 1e-9) {
-    const share = fullWidthShare(centreLoops, stock, r);
+    // …unless a rough ahead of this one has been round it: then the billet is not
+    // there any more, whether or not this pass goes deeper for it
+    const roughed = finalShadow && roughedSkin({
+      shadow: selectProfiles(finalShadow, params.profile ?? 'outer'), params, tool, stock, earlier, tolerance,
+    });
+    const slots = roughed ? centreLoops.filter((loop) => !roughCameBy(loop, roughed, r)) : centreLoops;
+    const share = fullWidthShare(slots, stock, r);
     if (share >= SLOT_SHARE_WORTH_SAYING) {
       cl.warn(`${Math.round(share * 100)}% of this contour is a full-width slot — the billet stands on `
         + `both sides of the ⌀${tool.diameter} cutter — cut ${params.stepdown.toFixed(1)}mm a pass `
@@ -425,7 +431,7 @@ const SKIN_SLACK = 0.15;
  *   it; and where the roughing cutter did not fit, so that more stands there
  */
 function roughedSkin({ shadow, params, tool, stock, earlier, tolerance }) {
-  if (!params.deepLaps || !stock || !(params.stepdown > 0)) return null;
+  if (!stock || !(params.stepdown > 0)) return null;
   let rough = null;
   for (const op of earlier ?? []) {
     const q = op.params ?? {};
@@ -459,6 +465,13 @@ function roughedSkin({ shadow, params, tool, stock, earlier, tolerance }) {
     corners: diffLoops(reached, skin),
     clear: diffLoops(diffLoops([frame], reached), skin),
   };
+}
+
+/** Whether the roughing cutter fitted everywhere round this loop. */
+function roughCameBy(loop, skin, r) {
+  if (!skin.corners.length) return true;
+  const uncut = intersectLoops(skin.corners, sweptBy(loop, r, true));
+  return !(uncut.length && offsetLoops(uncut, -GRAZE / 2, 0.001).length);
 }
 
 /** The widest skin that is still a finishing cut, in cutter diameters. */
@@ -510,9 +523,8 @@ function skinLaps(loop, skin, { mesh, tool, params, tolerance }) {
   // a hole's boundary: whether the rough opened it at all is not known
   if (!(loopArea(loop) > 0)) return null;
   const r = tool.diameter / 2;
+  if (!roughCameBy(loop, skin, r)) return null;
   const band = sweptBy(loop, r, true);
-  const uncut = skin.corners.length ? intersectLoops(skin.corners, band) : [];
-  if (uncut.length && offsetLoops(uncut, -GRAZE / 2, 0.001).length) return null;
 
   const width = skin.width + SKIN_SLACK;
   const most = Math.min(0.9 * fluteLengthOf(tool), DEEP_LAP_D * tool.diameter,
