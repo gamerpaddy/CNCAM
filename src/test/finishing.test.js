@@ -754,8 +754,10 @@ test('waterline reads the cutter shape, not just its diameter', () => {
       // the level's own cut, not the way down to it: an entry is vertical over
       // the pass's start and ends wherever the tool was told to get to — an
       // entry gap above the level, off the end of the part — so reading its
-      // end as a point of the level measured a slope that is not there
-      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE) return;
+      // end as a point of the level measured a slope that is not there. The same
+      // for a ramp down from the level above, which runs round the end of the
+      // wedge beside it; every move is held to the part itself in waterline.test.js
+      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE || feed === FEED.RAMP) return;
       const level = Math.round(z * 1000) / 1000;
       if (!(nearest.get(level) <= x)) nearest.set(level, x);
     });

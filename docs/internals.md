@@ -332,6 +332,49 @@ through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 a
 4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
 it is the program it always was, to the byte.
 
+**Where a waterline's loops are.** Along the line where the cutter itself would
+stand exactly that high on the triangles (`geom/level-contours.js`): marching
+squares over a grid of exact drop-cutter heights says which loops there are, and
+every place one crosses a grid line is closed in on by asking the drop cutter
+again. It was a silhouette offset crossed with a raster drop cutter, and a raster
+errs high by a cell times the slope: the 27° face of the slope sample came out 0.05
+to 0.07 mm proud, at any stepdown. It is 0.007 now, which is the cusp. Down a wall
+the line is in the same place at every level, so the last answer still brackets the
+next and nothing is asked; that is most of a part and most of the time.
+
+**Which heights a waterline cuts at.** One even stepdown is five times too fine for a
+wall, where 0.25 mm leaves 0.003 of cusp, or too coarse for a slope. So the *cusp* is
+the setting (`cuspHeight`) and the stepdown a limit. `planLevels` puts a full lap at
+each floor and shares the depth between two of them out in the number of laps that
+suits the slopes there are; between those it halves the step for the ground that needs
+it, and `stretches` cuts the halves only along that ground. What a stretch needs is
+judged by how far the *touch* moves from one pass to the next, not by the slope the
+cutter is held at: over the sharp top edge of a wall a ball goes through every slope
+there is and touches nothing but the edge. Counting those as slopes made four fifths of
+the clamp part's program air. Ground under 10° gets 0.25 mm steps and no better: that
+is a raster's. After a rough, minutes and median mm left on the ground it finishes:
+
+| | step-plate | hole-plate | slope | clamp1 |
+|---|---|---|---|---|
+| ball ⌀6, before | 40.7 | 30.3 | 48.4, 0.073 | 26.9 |
+| ball ⌀6, now | 11.5 | 7.3 | 32.1, 0.007 | 9.9 |
+| bull ⌀8, before | 42.7 | 31.8 | 56.4, 0.078 | 31.1 |
+| bull ⌀8, now | 9.1 | 6.1 | 47.1, 0.004 | 11.3 |
+
+A lap a sixth of the diameter deep is light because the roughing left a skin there. So
+`standingBeside` stands the roughing cutter against the wall at the same place: where it
+did not fit, or left stairs, the laps are held to 0.05 of the diameter, and the heaviest
+stretches of the four parts are as long as they were and no heavier. With nothing roughed
+at all that is everywhere, and no rapid goes below the top of the billet. A pass without a
+`cuspHeight` — any project saved before there was one — is stepped evenly, as it was.
+
+**In what order.** The keepout only grows on the way down, so which ring is under
+which is a question of nesting and not of whose middle is nearest (`columnsOf`). A
+column runs from where a feature begins to where it ends, runs into another or comes
+apart, and what comes of that waits until the columns above it are cut. Within one the
+tool stays down: along the surface on a slope, by a short ramp along the wall where
+there is none, and every such step is asked of the exact drop cutter first.
+
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
 removes material for a radius either side of its centre — lifting over exactly
