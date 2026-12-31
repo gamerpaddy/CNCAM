@@ -196,6 +196,24 @@ the outline is chamfered from outside it and a hole from inside it. Top Z is the
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
 slightly wider chamfer than the last.
 
+**Z-level clearing cuts each piece of ground once.** The depth is shared out
+evenly and every flat of the part gets a level of its own, and a level used to
+clear all of the ground it could reach whatever the levels beside it were about to
+do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
+them apart. As few levels as the stepdown allows are cut whole, chosen for the
+least area, and each one between two of those cuts only the ground the level below
+leaves standing, after it, as an island entered from its side. Every column still
+comes down in steps no deeper than the stepdown and ends at the level it ended at
+before, so the surface left is the same one. Where the regions do not nest (rest
+machining, where ground opens out on the way down) every level is cut whole.
+Within a level `clear-chain.js` keeps the tool down: a pass waits for the
+neighbours that have to go before it and is otherwise taken nearest first, stepped
+onto from the pass beside it or from the air beside the billet, and ramped into
+only where there is no open ground to come down through. What counts as open is
+asked of the ground (the billet's outside, what the level below cleared, what
+earlier passes and earlier operations cut), and the tool centre is held out of the
+part and the clamps for every such move.
+
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
 size rather than roughly where the drill wandered — is milled, and a milled
@@ -204,7 +222,10 @@ whatever pitch you allow, and the path that gets it to depth is the path that
 cuts. Holes come from the same recognition drilling uses, so an operation can be
 pointed at "every hole this cutter fits inside". Boring from solid steps out
 from a first pass that sweeps the centre; tell it what has already been drilled
-and it only opens the wall out.
+and it only opens the wall out. The pitch that is set is the first helix's, which
+runs in solid; the ones that open the hole out carry a narrower bite and come down
+further in a turn for the same chip (`bore.js` `pitchFor`), up to the cutter's
+width and a 5° helix.
 
 A slice cannot tell a hole from a recess in the *underside*, which is just as
 round. Recognition therefore asks how high the part comes inside each circle, and

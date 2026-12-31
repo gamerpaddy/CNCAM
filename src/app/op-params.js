@@ -365,8 +365,9 @@ export const OP_PARAM_GROUPS = [
         hint: 'How deep each pass cuts. The depth from Top Z to Bottom Z is shared out '
           + 'in equal passes no deeper than this.',
         hintFor: (op) => ({
-          bore: 'How far the spiral descends in one turn round the bore — the whole cut is '
-            + 'the entry, so this is what keeps the plunge gentle',
+          bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
+            + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
+            + 'turns come down further for the same chip',
           waterline: 'The Z spacing between contours — the cusp control on steep walls. '
             + 'Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '

@@ -21,7 +21,9 @@
 // more than the stepover asked for and the two families meet in the middle
 // instead of overlapping by whatever was left over.
 
-import { offsetNormalized, loopArea, unionWithHoles } from '../geom/clipper.js';
+import {
+  offsetNormalized, cleanLoops, loopArea, unionWithHoles,
+} from '../geom/clipper.js';
 import { pointInLoops, distanceToLoops } from '../geom/inside.js';
 import { rampSlopeFor } from './linking.js';
 
@@ -99,14 +101,21 @@ function leavesBand(ring) {
  */
 export function concentricRings(loops, step, tolerance, radius = 0) {
   if (loops.length === 0) return [];
-  const depth = medialDepth(loops, step, tolerance);
+  // Everything inside the region's own edge is worked out from a plainer drawing
+  // of it. The edge is chorded to the finishing tolerance — it is a wall — and
+  // carries a point every few hundredths round each corner of the part, every
+  // one of which is offset, compared and intersected again for each ring. The
+  // rings inside it cut stock: a line's width either way is nothing to them,
+  // and they are what most of the generation time went on.
+  const plain = cleanLoops(loops, tolerance);
+  const depth = medialDepth(plain, step, tolerance);
   // A region no wider than one pass is one pass: eroding it at all empties it.
   if (!(depth > 1e-6) || depth <= radius + 1e-9) return [loops];
   const n = Math.min(MAX_RINGS, Math.max(1, Math.ceil(depth / step - 1e-9)));
   const spacing = depth / n;
   const rings = [loops];
   for (let k = 1; k <= n; k++) {
-    const ring = offsetNormalized(loops, -k * spacing, tolerance);
+    const ring = cleanLoops(offsetNormalized(plain, -k * spacing, tolerance), tolerance);
     // The last one lands *on* the medial axis, where the region is a curve
     // rather than an area, so an empty answer there is the shape running out
     // and not an error.
