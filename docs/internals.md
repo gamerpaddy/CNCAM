@@ -1266,7 +1266,10 @@ against its own idea of the answer.
   left on it, and laps come to it at a slant, because meeting 0.3 mm on a 10 mm
   wall head-on is 26 mm² of chip. `angleAuto` picks the raster's angle from a
   coarse survey (`quickestAngle`); extra rows on steep ground were tried and
-  dropped (1.3% more of test-slope within 0.02 mm for 22% more time).
+  dropped (1.3% more of test-slope within 0.02 mm for 22% more time). A cutter
+  with a flat end leaves no cusp on level ground, so behind a roughing pass it
+  takes that in rows `stepoverFlat` apart (`spareRows`): a third of the time on
+  test-step-plate for the same surface.
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the

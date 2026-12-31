@@ -122,6 +122,20 @@ test('tangent to a wall is clear of it, and it says what stopped it', () => {
   assert.eq(drop.touch, TOUCH.CLIFF);
 });
 
+test('coming off the head of a slope there is no gap between the face and its edge', () => {
+  const ramp = makeRamp(40, 40, 30);       // climbs along x to a cliff at 40
+  for (const tool of [FLAT, BALL, BULL, VEE]) {
+    const drop = createDropCutter(ramp, tool);
+    const r = tool.diameter / 2;
+    let before = drop(40 - r - 1, 20);
+    for (let n = -2000; n <= 2000; n++) {
+      const z = drop(40 - r + n * 1e-6, 20);
+      assert.ok(z > before - 1, `${tool.type} falls to ${z} at ${n} millionths from tangent`);
+      before = z;
+    }
+  }
+});
+
 test('a cutter whose silhouette is not convex is not answered for', () => {
   assert.eq(createDropCutter(makeBox(10, 10, 10), {
     type: 'threadmill', diameter: 8, pitch: 1.5, fluteLength: 12,

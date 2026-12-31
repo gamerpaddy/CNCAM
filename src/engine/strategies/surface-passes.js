@@ -177,6 +177,79 @@ export function marginOf(survey, reach) {
 }
 
 /**
+ * Which rows of the raster a level floor can do without, for a cutter with a flat
+ * end: it leaves no cusp there, so rows as far apart as its flat is wide, less a
+ * lap, finish the floor as well as rows a stepover apart.
+ *
+ * Every `every`th row is kept, and the one half way between two of those where the
+ * floor ends before the next: from the edge of the floor to the nearest kept row is
+ * then never more than half of `every`, which the flat covers.
+ *
+ * @param levelAt (x, y, z) => whether the cutter there stands on the floor itself —
+ *   the height being the same all round is not enough: resting its rim on the edge
+ *   of a plateau a cutter is level too, and what is under it is the slope
+ * @returns (x, y, line) => true where this row may be left out
+ */
+export function spareRows({ survey, slopes, levelAt, step, every, heading }) {
+  const { nx, ny, h, x0, y0, z, doing } = survey;
+  const flat = new Uint8Array(nx * ny);
+  for (let j = 1; j < ny - 1; j++) {
+    for (let i = 1; i < nx - 1; i++) {
+      const k = j * nx + i;
+      if (doing[k] !== DOING.FINISHING || Math.abs(slopes.gx[k]) + Math.abs(slopes.gy[k]) > 1e-4) continue;
+      let same = true;
+      for (const d of [1, -1, nx, -nx]) if (doing[k + d] === DOING.FINISHING && Math.abs(z[k + d] - z[k]) > 1e-4) same = false;
+      if (same && levelAt(x0 + i * h, y0 + j * h, z[k])) flat[k] = 1;
+    }
+  }
+  // …and the rim of it: the nodes beside it at its own height, which are cut with it
+  // and would otherwise keep a crumb of every row at both ends
+  const rings = Math.max(2, Math.ceil(step / h));
+  for (let ring = 0; ring < rings; ring++) {
+    const more = [];
+    for (let j = 1; j < ny - 1; j++) {
+      for (let i = 1; i < nx - 1; i++) {
+        const k = j * nx + i;
+        if (flat[k] || doing[k] === DOING.NOTHING) continue;
+        for (const d of [1, -1, nx, -nx]) {
+          if (flat[k + d] && Math.abs(z[k + d] - z[k]) < 1e-3) { more.push(k); break; }
+        }
+      }
+    }
+    if (!more.length) break;
+    for (const k of more) flat[k] = 1;
+  }
+  const nodeAt = (x, y) => {
+    const i = Math.round((x - x0) / h);
+    const j = Math.round((y - y0) / h);
+    return i < 0 || j < 0 || i >= nx || j >= ny ? -1 : j * nx + i;
+  };
+  const vx = -Math.sin(heading) * step;
+  const vy = Math.cos(heading) * step;
+  /** Is it one floor all the way from here to `rows` rows over? */
+  const reaches = (x, y, k, rows) => {
+    const way = Math.sign(rows);
+    for (let n = 1; n <= Math.abs(rows); n++) {
+      const m = nodeAt(x + vx * n * way, y + vy * n * way);
+      if (m < 0 || !flat[m] || Math.abs(z[m] - z[k]) > 1e-3) return false;
+    }
+    return true;
+  };
+  const half = every / 2;
+  return (x, y, line) => {
+    const past = ((line % every) + every) % every;
+    if (past === 0) return false;
+    const k = nodeAt(x, y);
+    if (k < 0 || !flat[k]) return false;
+    if (past === half) return reaches(x, y, k, half) && reaches(x, y, k, -half);
+    // between two half ways: the nearer kept row, and the half-way one past it, must
+    // be on this same floor, or this one is what is left at its edge
+    const back = past < half ? past : past - half;
+    return reaches(x, y, k, -back) || reaches(x, y, k, half - back);
+  };
+}
+
+/**
  * Where the cutter hangs over a hole or a slot too narrow to let it in, and the
  * height to go over it at: NaN everywhere else.
  *
@@ -619,9 +692,10 @@ export function straightened(line, tolerance) {
  * @param rows [{ line, path }] — `line` the row's number, `path` its points in the
  *   direction of the raster
  * @param reach how far the next row may start from the end of this one
+ * @param skip how many rows on the next one may be, where some are left out
  * @returns the paths in order, turned round where that is the way they are cut
  */
-export function inFields(rows, { reach, oneWay = false, along }) {
+export function inFields(rows, { reach, skip = 1, oneWay = false, along }) {
   const lines = new Map();
   for (const row of rows) {
     const p = row.path;
@@ -630,8 +704,15 @@ export function inFields(rows, { reach, oneWay = false, along }) {
     if (!lines.has(row.line)) lines.set(row.line, []);
     lines.get(row.line).push(row);
   }
-  const beside = (row, side) => (lines.get(row.line + side) ?? [])
-    .filter((other) => !other.done && other.from <= row.to && other.to >= row.from);
+  const beside = (row, side) => {
+    for (let n = 1; n <= skip; n++) {
+      const there = (lines.get(row.line + side * n) ?? [])
+        .filter((other) => other.from <= row.to && other.to >= row.from);
+      // the first row met is the next one, cut already or not
+      if (there.length) return there.filter((other) => !other.done);
+    }
+    return [];
+  };
   const away = (row, at) => {
     const head = row.path[0];
     const tail = row.path[row.path.length - 1];

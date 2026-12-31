@@ -24,7 +24,7 @@ import {
 } from '../../geom/heightmap.js';
 import { createDropCutter, TOUCH } from '../../geom/drop-cutter.js';
 import {
-  DOING, walkLine, surveySurface, marginOf, bridgesOf, slopesOf, edgesOf, quickestAngle, wallFeet, inFields, laidOver, straightened,
+  DOING, walkLine, surveySurface, marginOf, bridgesOf, slopesOf, edgesOf, quickestAngle, spareRows, wallFeet, inFields, laidOver, straightened,
 } from './surface-passes.js';
 import { stockOutline } from '../stock.js';
 import {
@@ -467,7 +467,7 @@ export function generateParallel3d({
   });
   if (prepared.empty) return prepared.cl.finish();
   const {
-    cl, params, r, step, tolerance, clearance, feedPlane, box, visit, link, leftOut,
+    cl, clear, params, r, step, tolerance, clearance, feedPlane, box, visit, link, leftOut,
   } = prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
@@ -511,6 +511,7 @@ export function generateParallel3d({
     return wrapUp('follow-slope finishing');
   }
 
+  const slopes = slopesOf(survey);
   let degrees = params.angleDeg ?? 0;
   if (params.angleAuto) {
     // A round corner leaves a cusp as tall as the rows are far apart *along the
@@ -525,20 +526,33 @@ export function generateParallel3d({
       return wide <= most ? 1 : wide <= 2 * most ? 2 : wide <= 4 * most ? 4 : 8;
     };
     degrees = quickestAngle({
-      survey, slopes: slopesOf(survey), edges, step, rowsFor, feedCut: tool.feedCut, feedPlunge: tool.feedPlunge,
+      survey, slopes, edges, step, rowsFor, feedCut: tool.feedCut, feedPlunge: tool.feedPlunge,
     });
   }
   const heading = (degrees * Math.PI) / 180;
 
   const clearOfWall = Math.min(step, prepared.clearOfWall);
+
+  // How many rows a level floor can go without. Only behind a roughing pass that
+  // left it no deeper than this cutter's radius (heights.js stepsTooTallFor says
+  // what comes of more): what is wide is also what is heavy.
+  const flat = prepared.drop.form?.flat ?? 0;
+  const wide = Math.min((params.stepoverFlat ?? 0) * tool.diameter, 1.6 * flat);
+  const roughed = clear.leftover > 0 && clear.leftover <= r;
+  const every = roughed ? 2 * Math.floor(wide / step / 2 + 1e-9) : 0;
+  const under = every >= 2 ? surfaceProbe(mesh) : null;
+  const spare = under ? spareRows({
+    survey, slopes, step, every, heading,
+    levelAt: (x, y, z) => Math.abs(under(x, y) + prepared.stockToLeave - z) < 1e-3,
+  }) : null;
   const rows = rasterRows({
     survey, visit, link, step, heading, r, tolerance, clearOfWall,
-    round: !((prepared.drop.form?.flat ?? r) > r / 2),
+    round: !((prepared.drop.form?.flat ?? r) > r / 2), spare,
   });
   const cos = Math.cos(heading); const sin = Math.sin(heading);
   const paths = inFields(rows, {
     // to the row beside this one, not to the far end of it
-    reach: Math.max(r, 4 * step), oneWay, along: (p) => p[0] * cos + p[1] * sin,
+    reach: Math.max(r, 4 * step, 1.5 * every * step), skip: Math.max(1, every), oneWay, along: (p) => p[0] * cos + p[1] * sin,
   });
   if (params.angleAuto && paths.length) cl.info(`the raster runs at ${degrees}\u00b0: the quickest way over this surface`);
   const state = { cutting: false, at: null, gap: false };
@@ -580,7 +594,7 @@ function rowSpacing(radius, h) {
  *   0.3mm left: 26mm² of chip against the 1mm² of the row. The lap along the foot
  *   takes the same metal from the side.
  */
-function rasterRows({ survey, visit, link, step, heading, r, tolerance, clearOfWall, round }) {
+function rasterRows({ survey, visit, link, step, heading, r, tolerance, clearOfWall, round, spare }) {
   const { nx, ny, x0, y0, h, doing } = survey;
   const cos = Math.cos(heading); const sin = Math.sin(heading);
   const margin = marginOf(survey, Math.max(h, step / 2));
@@ -630,8 +644,9 @@ function rasterRows({ survey, visit, link, step, heading, r, tolerance, clearOfW
       const p = visit(x, y);
       if (p[2] === null) return p;
       const k = nodeAt(x, y);
-      if (visit.doing === DOING.FINISHING) return p;
-      if (k >= 0 && Math.abs(p[2] - margin[k]) <= step / 2) return p;
+      if (visit.doing === DOING.FINISHING || (k >= 0 && Math.abs(p[2] - margin[k]) <= step / 2)) {
+        return spare?.(x, y, line) ? [x, y, null, false] : p;
+      }
       if (k >= 0 && line % bridgeEvery === 0 && bridges?.[k] >= p[2] - step) return [x, y, Math.max(p[2], bridges[k]), false];
       return [x, y, null, false, p[2]];     // the height of what it has run into
     };
