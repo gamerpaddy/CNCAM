@@ -34,9 +34,11 @@ import { silhouetteAbove } from '../../geom/silhouette.js';
 import {
   orientLoop, leadInPoints, leadOutPoints, emitLeadOut, leadFits, roomOutside,
 } from '../leads.js';
-import { cutPerimeter, orderByProximity } from '../linking.js';
+import { cutPerimeter, orderByProximity, startNearest } from '../linking.js';
 import { applyRegionsToPaths, regionsActive } from '../regions.js';
-import { approach, entryPlane, holeSurfaceZ } from '../heights.js';
+import {
+  approach, crossingPlane, entryPlane, goHome, holeSurfaceZ,
+} from '../heights.js';
 import { applyCutting } from '../cutting.js';
 import { tipAngleOf } from '../tool-geometry.js';
 import { buildHeightmap } from '../../geom/heightmap.js';
@@ -118,9 +120,13 @@ export function chamferRegionReach(tool, params) {
 }
 
 export function generateChamfer({
-  mesh, tool, params, regions, stock = null,
+  mesh, tool, params, regions, stock = null, fixtures = null,
 }) {
   const clearanceZ = params.clearanceHeight;
+  // From one lap to the next over the billet and the clamps, not all the way home:
+  // on a plate of holes the climbs were a tenth of the program. Without a billet
+  // nothing says how high the part stands beside the edge.
+  const crossZ = stock ? crossingPlane(params, stock, fixtures) ?? clearanceZ : clearanceZ;
   const tolerance = params.tolerance ?? 0.01;
   const direction = params.direction ?? 'climb';
   const lead = { type: params.leadType ?? 'none', radius: params.leadRadius ?? 0 };
@@ -272,15 +278,16 @@ export function generateChamfer({
     // there is only ever one lap to order and the holes ran in the mesh's order.
     for (const path of orderByProximity(laps, cl.count > 0 ? lastXY(cl) : null)) {
       if (cutChamferLoop(cl, path, z, {
-        clearanceZ, direction, isHole: holeLaps.has(path), lead, feedPlane, leadRoom,
+        clearanceZ: crossZ, direction, isHole: holeLaps.has(path), lead, feedPlane, leadRoom,
       })) cutAnything = true;
     }
     // What survives a region filter is an open span, not a loop — picking one
     // face of a top breaks the outline into the part of it that face owns.
     for (const path of orderByProximity(spans, cl.count > 0 ? lastXY(cl) : null, { open: true })) {
-      if (cutChamferSpan(cl, path, z, { clearanceZ, feedPlane })) cutAnything = true;
+      if (cutChamferSpan(cl, path, z, { clearanceZ: crossZ, feedPlane })) cutAnything = true;
     }
   }
+  goHome(cl, clearanceZ);
 
   if (!cutAnything) {
     cl.warn(regionsActive(regions)
@@ -495,10 +502,12 @@ function cutChamferLoop(cl, rawLoop, z, {
   clearanceZ, direction, isHole, lead, feedPlane, leadRoom = null,
 }) {
   if (rawLoop.length / 2 < 3) return false;
-  const loop = orientLoop(rawLoop, direction, isHole);
+  let loop = orientLoop(rawLoop, direction, isHole);
   const leadAt = { ...lead, materialOutside: isHole };
   let inPts = leadInPoints(loop, leadAt);
   if (inPts.length && !leadFits(leadRoom, [...inPts.flat(), loop[0], loop[1]])) inPts = [];
+  // with no lead to place, the lap begins where the tool is nearest it
+  if (!lead || lead.type === 'none' || !(lead.radius > 0)) loop = startNearest(loop, cl.count > 0 ? lastXY(cl) : null);
   const [sx, sy] = inPts.length ? inPts[0] : [loop[0], loop[1]];
   approach(cl, sx, sy, z, { clearance: clearanceZ, feedPlane });
   for (let i = 1; i < inPts.length; i++) cl.cut(inPts[i][0], inPts[i][1], z, FEED.LEAD);
