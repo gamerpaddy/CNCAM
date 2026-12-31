@@ -539,7 +539,10 @@ export function opPreflight(doc, op) {
       notes.push('The cutter is offset from the line, so the mark will not land on it.');
     }
   }
-  if ((op.type === 'parallel3d' || op.type === 'pencil' || op.type === 'scallop' || op.type === 'waterline' || isFiveAxisOp(op.type)) && tool?.type === 'flat') {
+  // level ground is what a flat cutter is for
+  const levelOnly = op.type === 'parallel3d' && p.levelOnly === true;
+  if ((op.type === 'parallel3d' || op.type === 'pencil' || op.type === 'scallop' || op.type === 'waterline' || isFiveAxisOp(op.type))
+    && tool?.type === 'flat' && !levelOnly) {
     notes.push('A flat cutter leaves steps on curved surfaces — a ball or bull nose '
       + 'follows the form.');
   }
@@ -561,7 +564,7 @@ export function opPreflight(doc, op) {
         + 'more to say so here.');
     }
     // and meets each step whole where a slope is shallow — see heights.js
-    const tall = stepsTooTallFor(leftover, tool);
+    const tall = levelOnly ? null : stepsTooTallFor(leftover, tool);
     if (tall) notes.push(tall[0].toUpperCase() + tall.slice(1));
   }
   if (setup) {

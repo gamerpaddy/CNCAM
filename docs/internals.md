@@ -1378,7 +1378,10 @@ against its own idea of the answer.
   dropped (1.3% more of test-slope within 0.02 mm for 22% more time). A cutter
   with a flat end leaves no cusp on level ground, so behind a roughing pass it
   takes that in rows `stepoverFlat` apart (`spareRows`): a third of the time on
-  test-step-plate for the same surface.
+  test-step-plate for the same surface. `levelOnly` keeps it to that ground
+  (`onlyLevel`): elsewhere the cutter counts as passing, so rows and laps end at the
+  foot of a slope as they do at a wall, and a ball with rest machining on follows
+  with the slopes alone.
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the

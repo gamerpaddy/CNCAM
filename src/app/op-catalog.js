@@ -567,9 +567,13 @@ export function describeIntent(op, tool) {
       const inlay = p.inlay === 'female' ? ' — the recess of an inlay' : p.inlay === 'male' ? ' — the plug of an inlay' : '';
       return `Fills the drawn shapes with ${cutter}, down to ${mm(p.vcarveDepth ?? 1)} where they are wide enough${inlay}.`;
     }
-    case 'parallel3d':
-      return `Finishes the surface with ${cutter} in ${(p.pattern ?? 'zigzag') === 'flow' ? 'streamlines of the steepest slope' : `${p.angleDeg ?? 0}° passes`}, `
+    case 'parallel3d': {
+      if (p.levelOnly) return `Finishes the level floors and shelves with ${cutter}, and the walls along them.`;
+      const how = p.pattern === 'flow' ? 'streamlines of the steepest slope'
+        : p.angleAuto ? 'straight passes at the quickest angle' : `${p.angleDeg ?? 0}° passes`;
+      return `Finishes the surface with ${cutter} in ${how}, `
         + `stepping ${mm((p.stepover ?? 0.08) * (tool?.diameter ?? 6))} between them.`;
+    }
     case 'pencil':
       return `Traces the creases a ⌀${p.pencilRefDiameter > 0 ? p.pencilRefDiameter : (tool?.diameter ?? 3) * 2} cutter `
         + `leaves, with ${cutter} set into each of them.`;

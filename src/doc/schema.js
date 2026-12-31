@@ -401,6 +401,9 @@ export function createOperation(type = 'contour2d') {
       // parallel3d: the stepover of a flat-ended cutter on level ground behind a
       // roughing pass, where it leaves no cusp to be spaced for (0 = the same)
       stepoverFlat: 0,
+      // parallel3d: finish the level ground alone, and the walls standing on it,
+      // and leave the slopes to a cutter that suits them
+      levelOnly: false,
       // 5-axis finishing (beta): how the cutter leans from the surface. Lead is
       // back along the feed, tilt to the side of it, both measured from the
       // surface normal ('normal') or from vertical ('fixed'); the lean never

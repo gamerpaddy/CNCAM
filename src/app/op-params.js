@@ -438,6 +438,12 @@ export const OP_PARAM_GROUPS = [
           + 'never wider than the flat of the cutter allows. 0 steps the same everywhere.',
       },
       {
+        key: 'levelOnly', label: 'Level ground only', type: 'checkbox', ops: ['parallel3d'],
+        hint: 'Finish the floors and shelves, and the walls where they meet them, and go no '
+          + 'further up a slope. A big flat cutter does them in a fraction of the time a ball '
+          + 'takes; a ball with Rest machining on then has only the slopes left.',
+      },
+      {
         key: 'engagement', label: 'Radial bite (×D)', step: 0.05, min: 0.01, max: 1, ops: ['adaptive'],
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
       },

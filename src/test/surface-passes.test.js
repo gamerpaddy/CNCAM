@@ -8,7 +8,7 @@ import { createDropCutter } from '../geom/drop-cutter.js';
 import { surfaceProbe } from '../geom/heightmap.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import {
-  makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock,
+  makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock, makeRevolved,
 } from './fixtures.js';
 import { walkLine } from '../engine/strategies/surface-passes.js';
 
@@ -56,7 +56,8 @@ test('nothing a finisher does, cutting or travelling, is a hundredth inside the 
   const parts = { rounded: makeRoundedPocketBlock(), bore: makeSteppedBore(), boss: makeBoss(), ramp: makeRamp(40, 40, 30) };
   for (const [name, made] of Object.entries(parts)) {
     for (const tool of [BALL, FLAT, BULL]) {
-      for (const [type, over] of [['parallel3d', {}], ['parallel3d', { pattern: 'flow', stepover: 0.15 }],
+      for (const [type, over] of [['parallel3d', {}], ['parallel3d', { levelOnly: true }],
+        ['parallel3d', { pattern: 'flow', stepover: 0.15 }],
         ['parallel3d', { pattern: 'oneway', angleAuto: false, angleDeg: 30 }], ['scallop', {}], ['pencil', {}]]) {
         if (type === 'scallop' && tool === FLAT) continue;
         const worst = deepest(finish(type, made, tool, over, { earlier: ROUGH }), tool);
@@ -217,4 +218,43 @@ test('behind a roughing pass a flat cutter takes level ground in wide rows, and 
     assert.ok(asked > 1000, `${asked} places asked`);
     assert.eq(missed, 0, `${tool.type}: places never cut`);
   }
+});
+
+test('level ground only: the floors and shelves are finished and the slopes are left alone', () => {
+  // a cone cut short, standing on a disc: level on top and all round it, 51° between
+  const made = makeRevolved([[0, 0], [30, 0], [30, 6], [18, 6], [10, 16], [0, 16]]);
+  const tool = { ...FLAT, diameter: 12 };
+  const run = finish('parallel3d', made, tool, { levelOnly: true }, { earlier: ROUGH });
+  const whole = finish('parallel3d', made, tool, {}, { earlier: ROUGH });
+  const length = ({ moves }) => moves.reduce((sum, { a, b, cut }) => sum + (cut ? Math.hypot(b[0] - a[0], b[1] - a[1]) : 0), 0);
+  assert.ok(length(run) < 0.7 * length(whole), `${length(run).toFixed(0)}mm against ${length(whole).toFixed(0)}mm over all of it`);
+  const flats = [6, 16];
+  const level = run.moves.filter(({ a, b, cut }) => cut && Math.abs(a[2] - b[2]) < 1e-6);
+  for (const { a } of level) assert.ok(flats.some((z) => Math.abs(a[2] - z) < 2e-3), `a pass at Z${a[2].toFixed(3)}, between the two floors`);
+  // a turn from one row to the next may brush the foot of the slope and no more
+  for (const { a, b, cut } of run.moves) {
+    if (!cut || Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6) continue;
+    assert.ok(flats.some((z) => b[2] > z - 2e-3 && b[2] < z + 0.5), `a cut at Z${b[2].toFixed(2)}, up the slope`);
+  }
+  // every place on the two floors the cutter fits over has been under it
+  for (const [z, from, to] of [[16, 0, 9.5], [6, 18.5, 29.5]]) {
+    const passes = level.filter(({ a }) => Math.abs(a[2] - z) < 2e-3);
+    for (let r = from; r <= to; r += 0.5) {
+      for (let k = 0; k < 24; k++) {
+        const x = r * Math.cos((k * Math.PI) / 12); const y = r * Math.sin((k * Math.PI) / 12);
+        const near = passes.some(({ a, b }) => {
+          const l2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2;
+          const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1])) / l2)) : 0;
+          return Math.hypot(a[0] + t * (b[0] - a[0]) - x, a[1] + t * (b[1] - a[1]) - y) < tool.diameter / 2 + 0.02;
+        });
+        assert.ok(near, `${r.toFixed(1)}mm out on the floor at Z${z} no pass went over it`);
+      }
+    }
+  }
+  // and what has none says that, and what to do, instead of "produced no passes"
+  const none = finish('parallel3d', makeRamp(40, 40, 20), FLAT, { levelOnly: true }, { earlier: ROUGH });
+  assert.eq(none.cl.count, 0);
+  assert.ok(none.cl.notes.some((note) => note.level === 'warn' && /no level ground/.test(note.text)),
+    none.cl.notes.map((note) => note.text).join(' / '));
+  assert.ok(!none.cl.notes.some((note) => /buried across its width/.test(note.text)), 'nor is it warned off steps it never meets');
 });

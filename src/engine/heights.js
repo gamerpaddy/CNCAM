@@ -212,7 +212,8 @@ export function clearOfRoughing(params, earlier) {
 
 /**
  * Say that the entry gap was raised, and why — see clearOfRoughing — and warn
- * when the steps are taller than `tool` may take at once (stepsTooTallFor).
+ * when the steps are taller than `tool` may take at once (stepsTooTallFor) —
+ * `tool` null for a pass that never cuts one.
  */
 export function roughingNote(cl, { params, leftover, raisedFrom }, tool) {
   if (raisedFrom != null) {

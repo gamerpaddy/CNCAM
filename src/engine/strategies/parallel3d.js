@@ -217,7 +217,7 @@ export function prepareFinish({
   const cl = new CLBuilder().simplify(mergeTolerance(tolerance));
   cl.toolChange(tool.number);
   applyCutting(cl, { params }, tool);
-  roughingNote(cl, clear, tool);
+  roughingNote(cl, clear, params.levelOnly ? null : tool);
 
   // The surface is asked of the triangles (geom/drop-cutter.js). It used to be a
   // raster of them, a cell of which is what a finishing pass left on a ramp, and
@@ -441,17 +441,18 @@ export function prepareFinish({
  * @param left what `prepareFinish` `leftOut()` returned
  * @param cutAnything whether the pass has any motion at all
  * @param what the pass's name, for the sentence: "parallel finishing"
+ * @param most how much of the surface has to be finished for that to be why the
+ *   pass cut nothing: most of it, not some of it. One that cut nothing for another
+ *   reason and happens to have skipped a corner is not out of work, it is broken
  * @returns true when it said the pass has nothing to do — the caller then has
  *   no other reason to give
  */
-export function noteLeftOut(cl, left, { cutAnything, what }) {
+export function noteLeftOut(cl, left, { cutAnything, what, most = 0.5 }) {
   if (!left) return false;
   const area = Math.round(left.area);
   const share = Math.round(left.share * 100);
   if (!cutAnything) {
-    // "most of it", not "some of it": a pass that cut nothing for another reason
-    // and happens to have skipped a corner is not out of work, it is broken
-    if (left.share < 0.5) return false;
+    if (left.share < most) return false;
     cl.warn(`${what} has nothing left to cut — the passes before it already leave `
       + `the surface it could reach (${area}mm²) at its finished height`);
     return true;
@@ -471,8 +472,17 @@ export function generateParallel3d({
   });
   if (prepared.empty) return prepared.cl.finish();
   const {
-    cl, clear, params, r, step, tolerance, clearance, feedPlane, box, visit, link, leftOut,
+    cl, clear, params, r, step, tolerance, clearance, feedPlane, box, leftOut,
   } = prepared;
+  // A pass over the floors alone, and the walls standing on them: the slopes are
+  // left to a cutter that suits them. See `onlyLevel`.
+  const levelOnly = params.levelOnly === true;
+  let ground = null;
+  const levelAt = (x, y, z) => {
+    ground ??= surfaceProbe(mesh);
+    return Math.abs(ground(x, y) + prepared.stockToLeave - z) < 1e-3;
+  };
+  const { visit, link } = levelOnly ? onlyLevel(prepared, levelAt) : prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
   const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;   // flow's, where the ground is level
@@ -483,12 +493,15 @@ export function generateParallel3d({
     const left = leftOut();
     if (cl.count > 0) {
       noteLeftOut(cl, left, { cutAnything: true, what });
-    } else if (!noteLeftOut(cl, left, { cutAnything: false, what })) {
+    } else if (!noteLeftOut(cl, left, { cutAnything: false, what, most: levelOnly ? 0.01 : 0.5 })) {
       // see engine/regions.js regionRefusal
       const why = regionRefusal(regions, r, tolerance);
-      cl.warn(why
-        ? `${what} produced no passes — ${why}`
-        : `${what} produced no passes — check Top Z and Bottom Z`);
+      if (why) cl.warn(`${what} produced no passes — ${why}`);
+      else if (levelOnly) {
+        cl.warn(`${what} found no level ground between Top Z and Bottom Z that a `
+          + `⌀${tool.diameter}mm cutter fits on — a smaller one may, and with Level ground only `
+          + 'off it finishes the slopes as well');
+      } else cl.warn(`${what} produced no passes — check Top Z and Bottom Z`);
     }
     return cl.finish();
   };
@@ -544,11 +557,7 @@ export function generateParallel3d({
   const wide = Math.min((params.stepoverFlat ?? 0) * tool.diameter, 1.6 * flat);
   const roughed = clear.leftover > 0 && clear.leftover <= r;
   const every = roughed ? 2 * Math.floor(wide / step / 2 + 1e-9) : 0;
-  const under = every >= 2 ? surfaceProbe(mesh) : null;
-  const spare = under ? spareRows({
-    survey, slopes, step, every, heading,
-    levelAt: (x, y, z) => Math.abs(under(x, y) + prepared.stockToLeave - z) < 1e-3,
-  }) : null;
+  const spare = every >= 2 ? spareRows({ survey, slopes, step, every, heading, levelAt }) : null;
   const rows = rasterRows({
     survey, visit, link, step, heading, r, tolerance, clearOfWall,
     round: !((prepared.drop.form?.flat ?? r) > r / 2), spare,
@@ -569,6 +578,32 @@ export function generateParallel3d({
   emitLaps(cl, feet, state, context, { visit, r });
   if (state.cutting) cl.rapid(...lastXY(cl), clearance);
   return wrapUp('parallel finishing');
+}
+
+/**
+ * The same surface with only its level ground in it: anywhere else the cutter is on
+ * its way past, so the rows end at the foot of a slope as they do at a wall, and the
+ * lap along the feet of the walls goes along the foot of the slope as well.
+ *
+ * Nor does a link ride over what is not level. What the roughing left on a slope is
+ * a staircase, and a flat cutter following the slope across a gap would plough
+ * through it: 12mm wide and 3mm deep behind the default rough.
+ */
+function onlyLevel({ visit: whole, link }, levelAt) {
+  const visit = (x, y) => {
+    const p = whole(x, y);
+    visit.doing = whole.doing;
+    if (visit.doing === DOING.FINISHING && !levelAt(x, y, p[2])) visit.doing = DOING.PASSING;
+    return p;
+  };
+  visit.doing = DOING.NOTHING;
+  return {
+    visit,
+    link: {
+      ...link,
+      cuttableAt: (x, y) => { const p = visit(x, y); return visit.doing === DOING.FINISHING ? p[2] : null; },
+    },
+  };
 }
 
 /** The cusp a cutter of rounding radius `radius` leaves between rows `s` apart. */
