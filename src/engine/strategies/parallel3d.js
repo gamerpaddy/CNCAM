@@ -1,12 +1,13 @@
-// 3D finishing: ride the tool over the surface, dropping it onto a heightmap so
+// 3D finishing: ride the tool over the surface, dropping it onto the triangles so
 // it follows whatever the model does — the strategy that actually finishes
 // curved and sloped faces, where the Z-level ops can only leave steps.
 //
 // Three patterns:
-//   zigzag / oneway — straight passes at a fixed angle. Simple and predictable,
-//     but a fixed direction meets every slope at a different angle, so the
-//     finish varies across the part and shallow faces get a wide effective
-//     stepover.
+//   zigzag / oneway — straight passes at one angle, typed or worked out. Simple
+//     and predictable, but one direction meets every slope at a different angle,
+//     so the finish varies across the part and faces crossed square to the slope
+//     get a wide effective stepover. Where the rows go, where they stop and in
+//     what order they are cut is surface-passes.js.
 //   flow            — passes follow the surface's steepest-descent direction.
 //     The tool runs down the slope rather than across it, which is how a slope
 //     wants to be cut: the cusp stays even and the scallops line up with the
@@ -19,8 +20,12 @@
 import { CLBuilder, FEED, lastXY } from '../cl.js';
 import { mergeTolerance } from '../simplify.js';
 import {
-  buildHeightmap, buildToolKernel, dropCutter, downhillAt,
+  buildHeightmap, buildToolKernel, dropCutter, downhillAt, surfaceProbe,
 } from '../../geom/heightmap.js';
+import { createDropCutter, TOUCH } from '../../geom/drop-cutter.js';
+import {
+  DOING, walkLine, surveySurface, marginOf, bridgesOf, slopesOf, edgesOf, quickestAngle, wallFeet, inFields, laidOver, straightened,
+} from './surface-passes.js';
 import { stockOutline } from '../stock.js';
 import {
   loopsBounds, offsetLoops, intersectLoops, unionWithHoles,
@@ -47,6 +52,10 @@ import {
  * @param options.heightAware the ground earlier passes cleared is *not* taken
  *   out of the window, because the caller asks about it point by point, at the
  *   height it is about to cut there — see `prepareFinish` `skipFinished`
+ * @param options.edgeKnown the caller's own surface already ends where the part
+ *   does: nothing is under the cutter past a radius from it, and what is under it
+ *   there lies below Bottom Z. The outline says nothing more, and on a dense mesh
+ *   working it out is most of the pass — 19 seconds of 24 on 131,000 triangles.
  * @returns null when no area is left after the region filter, else
  *   `{ area, boundary, limit, limited, box, insideArea, probeWith }` —
  *   `probeWith(surfaceAt)` is the `[x, y, z|null, offLimits]` probe over
@@ -54,7 +63,7 @@ import {
  *   strategy, the same for the 5-axis one)
  */
 export function finishingWindow({
-  mesh, stock, regions: given, params, radius: r, tolerance, heightAware = false,
+  mesh, stock, regions: given, params, radius: r, tolerance, heightAware = false, edgeKnown = false,
 }) {
   // What an earlier pass cleared is a fact about a *level*, and a window is flat.
   // Taken out of it as it stands, it asks the deepest level — the one that
@@ -89,7 +98,10 @@ export function finishingWindow({
   const boundary = params.parallelBoundary ?? 'part';
   const extra = Math.max(0, params.boundaryExtra ?? 0);
   let limit = null;
-  if (boundary !== 'stock' && mesh?.positions?.length) {
+  let extent = null;
+  if (boundary !== 'stock' && edgeKnown) {
+    extent = reachOver(mesh, params.bottomZ, r + extra);
+  } else if (boundary !== 'stock' && mesh?.positions?.length) {
     const shadow = silhouetteAbove(mesh, params.bottomZ, { tolerance });
     // The **outer** boundaries only, holes discarded. A pocket is a hole in the
     // shadow, and keeping it would exclude the pocket floor from the pass that
@@ -102,6 +114,12 @@ export function finishingWindow({
 
   const limited = regionsActive(regions);
   const box = loopsBounds(limit?.length ? intersectLoops(area, limit) : area);
+  if (extent) {
+    for (const k of [0, 1]) {
+      box.min[k] = Math.max(box.min[k], extent.min[k]);
+      box.max[k] = Math.min(box.max[k], extent.max[k]);
+    }
+  }
 
   /**
    * The same area, with its own edge counted as inside it.
@@ -201,28 +219,39 @@ export function prepareFinish({
   applyCutting(cl, { params }, tool);
   roughingNote(cl, clear, tool);
 
-  // grid fine enough that stepover and tolerance are both resolved, and the
-  // heightmap is padded by the tool radius so the kernel never runs off the edge
-  // The map errs high by about a cell on a slope (it is dilated by one so that it
-  // can never err low), so the cell is what a finishing pass leaves on a ramp:
-  // at a quarter of the stepover that was 0.054mm on a 27 degree face, five times
-  // the cusp the stepover was chosen for. An eighth halves it for half a second.
-  const cellSize = Math.max(tolerance, Math.min(step / 8, r / 8, 0.3));
-  const meshBox = boundsOf(mesh.positions);
-  const map = buildHeightmap(mesh, {
-    cellSize,
-    bounds: {
-      min: [meshBox.min[0] - r - cellSize, meshBox.min[1] - r - cellSize, meshBox.min[2]],
-      max: [meshBox.max[0] + r + cellSize, meshBox.max[1] + r + cellSize, meshBox.max[2]],
-    },
-    floor: -Infinity,
+  // The surface is asked of the triangles (geom/drop-cutter.js). It used to be a
+  // raster of them, a cell of which is what a finishing pass left on a ramp, and
+  // still is for the one silhouette that is not convex: a thread mill.
+  //
+  // `map` is a raster all the same, for the strategies that want the lie of the
+  // land rather than a height to cut at, and only built when one of them asks.
+  let raster = null;
+  const mapOf = () => {
+    if (raster) return raster;
+    const cellSize = Math.max(tolerance, Math.min(step / 8, r / 8, 0.3));
+    const meshBox = boundsOf(mesh.positions);
+    raster = buildHeightmap(mesh, {
+      cellSize,
+      bounds: {
+        min: [meshBox.min[0] - r - cellSize, meshBox.min[1] - r - cellSize, meshBox.min[2]],
+        max: [meshBox.max[0] + r + cellSize, meshBox.max[1] + r + cellSize, meshBox.max[2]],
+      },
+      floor: -Infinity,
+    });
+    return raster;
+  };
+  const exact = createDropCutter(mesh, tool);
+  let kernel = null;
+  const drop = exact ?? ((x, y) => {
+    const map = mapOf();
+    kernel ??= buildToolKernel(tool, map.cellSize, { segment: 17 });
+    return dropCutter(map, kernel, x, y);
   });
-  const kernel = buildToolKernel(tool, map.cellSize, { segment: 17 });
 
   // machining area: the stock footprint, narrowed by any picked regions, and the
   // part's own boundary — shared with the 5-axis finish, see finishingWindow
   const scope = finishingWindow({
-    mesh, stock, regions, params, radius: r, tolerance, heightAware: skipFinished,
+    mesh, stock, regions, params, radius: r, tolerance, heightAware: skipFinished, edgeKnown: !!exact,
   });
   if (!scope) {
     cl.warn(`${label} has nothing left to machine after the region filter`);
@@ -242,7 +271,7 @@ export function prepareFinish({
    * the empty ground either side of a part free to cross.
    */
   const surfaceAt = (x, y) => {
-    const z = dropCutter(map, kernel, x, y);
+    const z = drop(x, y);
     return Number.isFinite(z) ? z + stockToLeave : -Infinity;
   };
 
@@ -275,6 +304,36 @@ export function prepareFinish({
     }
     : probe;
 
+  /**
+   * `probeCut`, and what the cutter is doing there, left in `visit.doing`.
+   *
+   * On the head of a wall, or against the wall below it, with nothing of the part
+   * under its own axis for as far down as it could see, the cutter is passing the
+   * surface and not finishing it — see surface-passes.js.
+   */
+  let under = null;
+  const visitorOver = (ask) => {
+    const visit = (x, y) => {
+      visit.doing = DOING.NOTHING;
+      // the window's own bounds, which `ask` only knows of where a region is set
+      if (x < box.min[0] - 1e-6 || y < box.min[1] - 1e-6 || x > box.max[0] + 1e-6 || y > box.max[1] + 1e-6) return [x, y, null, false];
+      const p = ask(x, y);
+      if (p[2] === null) return p;
+      visit.doing = DOING.FINISHING;
+      if (exact && exact.touch === TOUCH.CLIFF) {
+        under ??= surfaceProbe(mesh);
+        const ground = Math.max(under(x, y) + stockToLeave, params.bottomZ);
+        if (p[2] - ground > 1e-3) visit.doing = DOING.PASSING;
+      }
+      return p;
+    };
+    visit.doing = DOING.NOTHING;
+    return visit;
+  };
+  const visit = visitorOver(probeCut);
+  // the same over the whole surface, what is finished already among it
+  const visitAll = finished ? visitorOver(probe) : visit;
+
   const sample = (x, y) => {
     const p = probeCut(x, y);
     return p[2] === null ? null : p;
@@ -294,7 +353,7 @@ export function prepareFinish({
     const width = box.max[0] - box.min[0];
     const depth = box.max[1] - box.min[1];
     // about ten thousand samples, whatever the size of the part
-    const pitch = Math.max(map.cellSize, Math.sqrt((width * depth) / 10_000));
+    const pitch = Math.max(0.05, Math.sqrt((width * depth) / 10_000));
     let reachable = 0;
     let done = 0;
     for (let y = box.min[1] + pitch / 2; y < box.max[1]; y += pitch) {
@@ -328,7 +387,8 @@ export function prepareFinish({
   const link = {
     surfaceAt,
     maxDistance: Math.max(0, params.linkDistance ?? tool.diameter * 3),
-    probeStep: Math.max(map.cellSize, tolerance * 2),
+    probeStep: Math.max(Math.min(step / 8, r / 8, 0.3), tolerance * 2),
+    tolerance,
     entryGap: entryGapOf(params),
     /**
      * How far a link may cut into the surface on the way across before it
@@ -344,7 +404,7 @@ export function prepareFinish({
      * It is a margin on the *straight* link, not a licence: anything that dips
      * further is not cut through but ridden over — see planLink.
      */
-    sag: tolerance,
+    sag: tolerance / 2,
     /**
      * The height this pass may cut at a place, or null where it may not cut at
      * all — the same question `probe` answers for the pass itself.
@@ -359,7 +419,8 @@ export function prepareFinish({
 
   return {
     cl, clear, params, r, step, tolerance, clearance, stockToLeave, feedPlane,
-    map, kernel, scope, area, boundary, limit, limited, box, insideArea,
+    get map() { return mapOf(); },
+    drop, visit, visitAll, scope, area, clearOfWall: allowanceOf(earlier), boundary, limit, limited, box, insideArea,
     surfaceAt, probe, probeCut, sample, link, leftOut,
   };
 }
@@ -406,11 +467,11 @@ export function generateParallel3d({
   });
   if (prepared.empty) return prepared.cl.finish();
   const {
-    cl, params, r, step, tolerance, clearance, feedPlane, map, box, probeCut, sample, link, leftOut,
+    cl, params, r, step, tolerance, clearance, feedPlane, box, visit, link, leftOut,
   } = prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
-  const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;
+  const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;   // flow's, where the ground is level
 
   // what to say once the passes are down: what was left out as already finished,
   // or why there are none
@@ -428,132 +489,310 @@ export function generateParallel3d({
     return cl.finish();
   };
 
+  const survey = surveySurface({ visit, box, step });
+  const edges = edgesOf(survey);
+  const feet = wallFeet({ visit, survey, radius: r, tolerance });
+  const context = { clearance, feedPlane, link };
+
   if (pattern === 'flow') {
+    const state = { cutting: false, at: null, gap: false };
     emitFlowPasses(cl, {
-      map, box, step, sample, clearance, feedPlane, link,
+      map: prepared.map, box, step, context, state,
+      walk: { coarse: Math.min(step, r / 2), fine: Math.max(0.02, tolerance), tolerance },
+      // where the cutter is finishing, and not on its way past: straight down a
+      // wall is the steepest way there is
+      sample: (x, y) => { const p = visit(x, y); return visit.doing === DOING.FINISHING ? p : null; },
       // where there is no slope there is nothing to follow, so flats fall back
       // to straight passes at the nominal raster angle
       flatHeading: [Math.cos(angle), Math.sin(angle)],
     });
+    emitLaps(cl, feet, state, context, { visit, r });
+    if (state.cutting) cl.rapid(...lastXY(cl), clearance);
     return wrapUp('follow-slope finishing');
   }
 
-  // sweep in a rotated frame so the raster angle is just a change of basis
-  const cos = Math.cos(angle), sin = Math.sin(angle);
-  const toWorld = (u, v) => [u * cos - v * sin, u * sin + v * cos];
-  const corners = [
-    [box.min[0], box.min[1]], [box.max[0], box.min[1]],
-    [box.max[0], box.max[1]], [box.min[0], box.max[1]],
-  ].map(([x, y]) => [x * cos + y * sin, -x * sin + y * cos]);
-  const uMin = Math.min(...corners.map((c) => c[0]));
-  const uMax = Math.max(...corners.map((c) => c[0]));
-  const vMin = Math.min(...corners.map((c) => c[1]));
-  const vMax = Math.max(...corners.map((c) => c[1]));
-
-  // The finest the pass is ever sampled — one heightmap cell, which is the
-  // finest the surface is known at.
-  const fine = Math.max(map.cellSize, tolerance * 2);
-  /**
-   * The stride the row is walked at before anything is looked at closely.
-   *
-   * Sampling every cell was most of the cost of a finishing pass and nearly all
-   * of it was thrown away: a ⌀3 ball at a 0.08 stepover takes 444,000 drops and
-   * the simplifier keeps 28,000 of them, because a floor sampled sixteen times
-   * per stepover is still a floor. So the row is walked coarsely and *refined*
-   * where the surface does something — which is the same rule the simplifier
-   * applies afterwards, applied before the work is done rather than after.
-   *
-   * Half a tool radius, at most a stepover: the drop-cutter surface cannot have
-   * a feature narrower than the cutter that made it, so a stride below that
-   * cannot step over one; and a sliver narrower than the stepover is missed by
-   * the next pass anyway.
-   */
-  const coarse = Math.max(fine, Math.min(step, r / 2));
-  let forward = true;
-  // One emitter across the whole raster, not one per line. The break the tool
-  // meets most often is the one at the *end* of a line, and a per-line emitter
-  // has to retract there because it does not know what comes next — so a part
-  // that needs no retracts at all still got one per pass, which on a finishing
-  // stepover is hundreds. In a zig-zag the next line starts a stepover away
-  // from where this one ended, which is the shortest link in the program.
-  const state = { cutting: false, at: null, gap: false };
-  const emit = (p) => emitPoint(cl, p, state, { clearance, feedPlane, link });
-
-  /**
-   * Everything between `p0` and `p1`, and then `p1`.
-   *
-   * Two ends that agree stand for the span between them; two that do not are
-   * split and asked again. What counts as agreeing is the same tolerance the
-   * path is chorded to — the midpoint has to sit on the straight line between
-   * them — plus the rule that a break has to be found, not interpolated: where
-   * one end is off-surface and the other is not, the edge between them is a
-   * real edge of the cut and is closed in on to `fine`.
-   */
-  const refine = (s0, p0, s1, p1, probeAt) => {
-    const z0 = p0[2];
-    const z1 = p1[2];
-    if (s1 - s0 <= fine * 1.5) { emit(p1); return; }
-    // flat, and both ends on the surface: nothing between them to find
-    if (z0 !== null && z1 !== null && Math.abs(z1 - z0) <= tolerance) { emit(p1); return; }
-    // both ends off the surface: so is the span, unless something narrower
-    // than the cutter is hiding in it, and nothing can be
-    if (z0 === null && z1 === null && p0[3] === p1[3] && s1 - s0 <= coarse + 1e-9) {
-      emit(p1);
-      return;
-    }
-    const sm = (s0 + s1) / 2;
-    const pm = probeAt(sm);
-    if (z0 !== null && z1 !== null && pm[2] !== null
-      && Math.abs(pm[2] - (z0 + z1) / 2) <= tolerance) {
-      // the midpoint sits on the chord, so the chord is the surface
-      emit(pm);
-      emit(p1);
-      return;
-    }
-    refine(s0, p0, sm, pm, probeAt);
-    refine(sm, pm, s1, p1, probeAt);
-  };
-
-  const length = uMax - uMin;
-  for (let v = vMin; v <= vMax + 1e-9; v += step) {
-    const u0 = forward ? uMin : uMax;
-    const dir = forward ? 1 : -1;
-    const probeAt = (s) => {
-      const [x, y] = toWorld(u0 + dir * s, v);
-      return probeCut(x, y);
+  let degrees = params.angleDeg ?? 0;
+  if (params.angleAuto) {
+    // A round corner leaves a cusp as tall as the rows are far apart *along the
+    // surface*, and a square one a stair as tall as the ground climbs between
+    // them. Either may be out by the tolerance; past that the row counts as two,
+    // four or eight, and steeper than that it is a wall.
+    const rounding = tool.type === 'ball' ? r : tool.type === 'bull' ? Math.min(tool.cornerRadius || 0, r) : 0;
+    const round = rounding > step / 2;
+    const most = round ? rowSpacing(rounding, cuspOf(rounding, step) + tolerance) : 2 * tolerance;
+    const rowsFor = (climb) => {
+      const wide = round ? step * Math.sqrt(1 + climb * climb) : step * climb;
+      return wide <= most ? 1 : wide <= 2 * most ? 2 : wide <= 4 * most ? 4 : 8;
     };
-    /**
-     * A one-way row does not carry on from where the last one ended.
-     *
-     * The emitter is deliberately carried across rows, because in a zig-zag the
-     * next row starts a stepover from where this one finished and cutting
-     * straight to it is the shortest link there is. One-way rows all start at
-     * the *same* side, so that link is the full width of the part — and with
-     * nothing marking it as a link it was emitted as a cutting move, in a
-     * straight line, with Z interpolated between two points ninety millimetres
-     * apart. On the test slope that is 366 moves and 22 metres of travel at
-     * cutting feed, and the deepest of them ran **17mm below the finished
-     * surface**: a diagonal groove ploughed through the part, once per row.
-     *
-     * Marking it as a gap is all it needs — `planLink` then answers it the way
-     * it answers every other break, and a return this long is a retract.
-     */
-    if (oneWay && state.cutting) state.gap = true;
-    let s0 = 0;
-    let p0 = probeAt(0);
-    emit(p0);
-    while (s0 < length - 1e-9) {
-      const s1 = Math.min(length, s0 + coarse);
-      const p1 = probeAt(s1);
-      refine(s0, p0, s1, p1, probeAt);
-      s0 = s1;
-      p0 = p1;
-    }
-    if (!oneWay) forward = !forward;
+    degrees = quickestAngle({
+      survey, slopes: slopesOf(survey), edges, step, rowsFor, feedCut: tool.feedCut, feedPlunge: tool.feedPlunge,
+    });
   }
+  const heading = (degrees * Math.PI) / 180;
 
+  const clearOfWall = Math.min(step, prepared.clearOfWall);
+  const rows = rasterRows({
+    survey, visit, link, step, heading, r, tolerance, clearOfWall,
+    round: !((prepared.drop.form?.flat ?? r) > r / 2),
+  });
+  const cos = Math.cos(heading); const sin = Math.sin(heading);
+  const paths = inFields(rows, {
+    // to the row beside this one, not to the far end of it
+    reach: Math.max(r, 4 * step), oneWay, along: (p) => p[0] * cos + p[1] * sin,
+  });
+  if (params.angleAuto && paths.length) cl.info(`the raster runs at ${degrees}\u00b0: the quickest way over this surface`);
+  const state = { cutting: false, at: null, gap: false };
+  for (const path of paths) {
+    // the first row of a field, where it starts beside a wall
+    const fresh = !state.at || Math.hypot(path[0][0] - state.at[0], path[0][1] - state.at[1]) > 1.5 * step;
+    const from = fresh ? besideWall(path, clearOfWall, context, visit, r) : null;
+    emitPath(cl, from ? [from, ...path] : path, state, context);
+  }
+  emitLaps(cl, feet, state, context, { visit, r });
   if (state.cutting) cl.rapid(...lastXY(cl), clearance);
   return wrapUp('parallel finishing');
+}
+
+/** The cusp a cutter of rounding radius `radius` leaves between rows `s` apart. */
+function cuspOf(radius, s) {
+  return radius - Math.sqrt(Math.max(0, radius * radius - (s * s) / 4));
+}
+
+/** …and the spacing that leaves a cusp of `h`. */
+function rowSpacing(radius, h) {
+  const k = Math.min(h, radius);
+  return 2 * Math.sqrt(2 * radius * k - k * k);
+}
+
+/**
+ * The rows of a raster over a surface, broken where there is nothing to finish.
+ *
+ * The stepover is a distance in plan, so where the rows cross a slope the cusp
+ * between them is taller than on a floor. Putting further rows between them there,
+ * so that no cusp came out taller than the one asked for, was tried: on test-slope
+ * it brought another 1.3% of the surface within 0.02mm for 22% more time. Turning
+ * the raster gets most of that for nothing (quickestAngle), and a pass that is to
+ * leave one cusp everywhere is what scallop.js is.
+ *
+ * @param clearOfWall how far short of a wall a row stops when it runs into one.
+ *   What the roughing left on the wall is as tall as the wall, and a row that runs
+ *   into it square takes it over 2.6mm of its width at once with a ⌀6 cutter and
+ *   0.3mm left: 26mm² of chip against the 1mm² of the row. The lap along the foot
+ *   takes the same metal from the side.
+ */
+function rasterRows({ survey, visit, link, step, heading, r, tolerance, clearOfWall, round }) {
+  const { nx, ny, x0, y0, h, doing } = survey;
+  const cos = Math.cos(heading); const sin = Math.sin(heading);
+  const margin = marginOf(survey, Math.max(h, step / 2));
+  // Holes too narrow to go into are gone over for the skin on them, and at the
+  // depth of a skin a round cutter is a good deal wider than a stepover.
+  const bridges = round ? bridgesOf(survey, r) : null;
+  const skin = Math.min(r, Math.max(0.1, clearOfWall));
+  const bridgeEvery = Math.max(1, Math.floor((1.6 * Math.sqrt(2 * r * skin - skin * skin)) / step));
+  const nodeAt = (x, y) => {
+    const i = Math.round((x - x0) / h);
+    const j = Math.round((y - y0) / h);
+    return i < 0 || j < 0 || i >= nx || j >= ny ? -1 : j * nx + i;
+  };
+
+  /**
+   * The stride a row is walked at before anything is looked at closely: half a
+   * radius, since the surface a cutter rides has no feature narrower than the
+   * cutter that made it, and at most a stepover, since a sliver narrower than that
+   * is missed by the next row anyway. `fine` is how closely an edge is closed in on.
+   */
+  const walk = { coarse: Math.min(step, r / 2), fine: Math.max(0.02, tolerance), tolerance };
+  // a gap this short in a row is driven over where the way is clear, rather than
+  // ending the row and starting a field on the far side of it
+  const across = Math.min(link.maxDistance, 2 * r);
+
+  // the raster turned, and only as wide as what there is to finish
+  let uMin = Infinity; let uMax = -Infinity; let vMin = Infinity; let vMax = -Infinity;
+  for (let k = 0; k < doing.length; k++) {
+    if (doing[k] !== DOING.FINISHING) continue;
+    const x = x0 + (k % nx) * h; const y = y0 + Math.floor(k / nx) * h;
+    const u = x * cos + y * sin; const v = -x * sin + y * cos;
+    if (u < uMin) uMin = u;
+    if (u > uMax) uMax = u;
+    if (v < vMin) vMin = v;
+    if (v > vMax) vMax = v;
+  }
+  if (!(uMax >= uMin)) return [];
+  // a node either way: the edge may be anywhere up to the next one
+  uMin -= h; uMax += h; vMin -= h; vMax += h;
+
+  const rows = [];
+  const row = (v, line) => {
+    const probeAt = (s) => {
+      const u = uMin + s;
+      const x = u * cos - v * sin;
+      const y = u * sin + v * cos;
+      const p = visit(x, y);
+      if (p[2] === null) return p;
+      const k = nodeAt(x, y);
+      if (visit.doing === DOING.FINISHING) return p;
+      if (k >= 0 && Math.abs(p[2] - margin[k]) <= step / 2) return p;
+      if (k >= 0 && line % bridgeEvery === 0 && bridges?.[k] >= p[2] - step) return [x, y, Math.max(p[2], bridges[k]), false];
+      return [x, y, null, false, p[2]];     // the height of what it has run into
+    };
+    const runs = [];
+    let run = [];
+    let barred = false;       // did the gap before this run hold ground nobody may cross
+    let before = null;        // the break just before it
+    const isWall = (gap, p) => clearOfWall > 0 && gap?.[4] > p[2] + 2 * clearOfWall;
+    const close = (after) => {
+      const path = shortened(run, isWall(before, run[0]) ? clearOfWall : 0,
+        isWall(after, run[run.length - 1]) ? clearOfWall : 0);
+      if (path.length > 1) { runs.push({ path, barred }); barred = false; }
+      run = [];
+    };
+    walkLine(probeAt, uMax - uMin, walk, (p) => {
+      if (p[2] !== null) { run.push(p); return; }
+      if (run.length) close(p);
+      if (p[3]) barred = true;
+      before = p;
+    });
+    if (run.length) close(null);
+    // over a hole or a slot straight on, where the straight line is clear of it all
+    let last = null;
+    for (const { path, barred: cutOff } of runs) {
+      if (last && !cutOff) {
+        const a = last.path[last.path.length - 1];
+        const b = path[0];
+        if (Math.hypot(b[0] - a[0], b[1] - a[1]) <= across && planLink(a, b, link, Infinity)?.kind === 'cut') {
+          last.path = last.path.concat(path);
+          continue;
+        }
+      }
+      last = { line, path };
+      rows.push(last);
+    }
+  };
+
+  const count = Math.max(0, Math.floor((vMax - vMin) / step + 1e-9));
+  // the slack split between the two sides
+  const first = vMin + (vMax - vMin - count * step) / 2;
+  for (let n = 0; n <= count; n++) row(first + n * step, n);
+  return rows;
+}
+
+/** A path less so much of it at each end; empty when nothing is left. */
+function shortened(path, atStart, atEnd) {
+  const trim = (points, by) => {
+    let left = by;
+    for (let n = 1; n < points.length; n++) {
+      const [ax, ay, az] = points[n - 1];
+      const [bx, by2, bz] = points[n];
+      const d = Math.hypot(bx - ax, by2 - ay);
+      if (d > left) {
+        const t = left / d;
+        return [[ax + (bx - ax) * t, ay + (by2 - ay) * t, az + (bz - az) * t], ...points.slice(n)];
+      }
+      left -= d;
+    }
+    return [];
+  };
+  let out = atStart > 0 ? trim(path, atStart) : path;
+  if (atEnd > 0 && out.length > 1) out = trim(out.slice().reverse(), atEnd).reverse();
+  return out;
+}
+
+const ROUGHING = new Set(['clear2d', 'adaptive', 'pocket']);
+
+/** What the last roughing pass before this one was told to leave on the walls, mm. */
+function allowanceOf(earlier) {
+  const roughs = (earlier ?? []).filter((e) => e.enabled !== false && ROUGHING.has(e.type));
+  const last = roughs[roughs.length - 1];
+  return last ? Math.max(0, last.params?.stockToLeave ?? 0) * 1.2 : 0;
+}
+
+/** One path after another, the way to each of them judged as a gap — see planLink. */
+export function emitPath(cl, path, state, context) {
+  if (state.cutting) state.gap = true;
+  for (const point of path) emitPoint(cl, point, state, context);
+}
+
+/**
+ * Where to come from, or go to, at a place `p` beside a wall: out on the floor and
+ * back along the wall, so that the cutter comes to it at a slant and what stands
+ * on it is met a little at a time. Straight at it, 0.3mm left on a 10mm wall is
+ * 26mm² of chip at once. Shorter where there is no room; null where there is none.
+ *
+ * @param a,b two points in the direction of travel, the wall on the right of them
+ * @param way 1 to come from, −1 to go to
+ */
+function slant(p, a, b, way, context, visit, r, side = 1) {
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+  const tx = (b[0] - a[0]) / len; const ty = (b[1] - a[1]) / len;
+  for (const back of [r, r / 2, r / 4, 0]) {
+    const x = p[0] - tx * back * way - ty * (r / 4) * side;
+    const y = p[1] - ty * back * way + tx * (r / 4) * side;
+    const q = visit(x, y);
+    if (q[2] === null || visit.doing !== DOING.FINISHING) continue;
+    if (planLink(q, p, context.link, Infinity)?.kind === 'cut') return q;
+  }
+  return null;
+}
+
+/** The slant a row wants when it starts with a wall close along one side of it. */
+function besideWall(path, close, context, visit, r) {
+  if (!(close > 0) || path.length < 2) return null;
+  const [p, q] = path;
+  const len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+  if (len < 1e-6) return null;
+  for (const side of [1, -1]) {
+    const w = visit(p[0] + ((q[1] - p[1]) / len) * close * side, p[1] - ((q[0] - p[0]) / len) * close * side);
+    if (w[2] !== null && visit.doing === DOING.PASSING && w[2] > p[2] + 2 * close) {
+      return slant(p, p, q, 1, context, visit, r, side);
+    }
+  }
+  return null;
+}
+
+/**
+ * Laps round the feet of the walls, nearest first, each come at from the floor.
+ *
+ * A closed lap may start anywhere, so it starts where the tool already is; and it
+ * is entered and left from a little way out on the floor, because coming down at
+ * its foot is a plunge against the whole height of the wall.
+ */
+export function emitLaps(cl, laps, state, context, { visit, r }) {
+  const left = laps.slice();
+  const off = (p, a, b, way) => slant(p, a, b, way, context, visit, r);
+  // where a lap may start: half way along a side with room for the slant, or at a
+  // corner where it has no such side
+  const starts = ({ points, closed }) => {
+    if (!closed) return [[points[0], 0, 0]];
+    const out = [];
+    for (const room of [2 * r, r / 2, 0]) {
+      for (let k = 1; k < points.length; k++) {
+        const [a, b] = [points[k - 1], points[k]];
+        if (Math.hypot(b[0] - a[0], b[1] - a[1]) < room) continue;
+        out.push([[(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], k, 1]);
+      }
+      if (out.length) break;
+    }
+    return out;
+  };
+  for (const lap of left) lap.starts = starts(lap);
+  while (left.length) {
+    let best = 0;
+    let start = null;
+    let nearest = Infinity;
+    left.forEach((lap, n) => {
+      for (const spot of lap.starts) {
+        const d = state.at ? Math.hypot(spot[0][0] - state.at[0], spot[0][1] - state.at[1]) : 0;
+        if (d < nearest) { nearest = d; best = n; start = spot; }
+      }
+    });
+    const [{ points, closed }] = left.splice(best, 1);
+    let path = points;
+    if (closed) path = [start[0], ...points.slice(start[1]), ...points.slice(1, start[1]), start[0]];
+    const n = path.length;
+    const from = off(path[0], path[0], path[1], 1);
+    const to = off(path[n - 1], path[n - 2], path[n - 1], -1);
+    emitPath(cl, [...(from ? [from] : []), ...path, ...(to ? [to] : [])], state, context);
+  }
 }
 
 /**
@@ -573,7 +812,7 @@ export function generateParallel3d({
  * where the lattice happened to fall.
  */
 function emitFlowPasses(cl, {
-  map, box, step, sample, clearance, feedPlane = null, link = null, flatHeading = [1, 0],
+  map, box, step, sample, walk, context, state, flatHeading = [1, 0],
 }) {
   const { cellSize } = map;
   const dSep = step;                       // target spacing between passes
@@ -647,7 +886,11 @@ function emitFlowPasses(cl, {
       + 'is not covered; a larger stepover or a smaller area will finish it');
   }
 
-  emitOrdered(cl, paths, { clearance, feedPlane, link });
+  const heightAt = (x, y) => sample(x, y) ?? [x, y, null, false];
+  // the field was followed a third of a stepover at a time, and between two of
+  // those the surface may do something
+  const draped = paths.flatMap((path) => laidOver(straightened(path, Math.min(0.02, step / 20)), heightAt, walk));
+  emitOrdered(cl, draped, context, state);
 
   function integrate(seed, sign) {
     const path = [];
@@ -709,10 +952,11 @@ function emitFlowPasses(cl, {
  * Reversing a pass to put its near end first is free: a finishing pass over a
  * form has no preferred direction, which is why the raster zig-zags.
  */
-export function emitOrdered(cl, paths, { clearance, feedPlane, link }) {
+export function emitOrdered(cl, paths, { clearance, feedPlane, link }, carried = null) {
   if (paths.length === 0) return;
   const used = new Uint8Array(paths.length);
-  const state = { cutting: false, at: null, gap: false };
+  // a caller with more to cut afterwards carries the state on itself
+  const state = carried ?? { cutting: false, at: null, gap: false };
   let at = null;
 
   for (let emitted = 0; emitted < paths.length; emitted++) {
@@ -733,13 +977,10 @@ export function emitOrdered(cl, paths, { clearance, feedPlane, link }) {
     if (best < 0) break;
     used[best] = 1;
     const path = flip ? [...paths[best]].reverse() : paths[best];
-    // the tool is somewhere else entirely, which is exactly what a gap in the
-    // raster is — `planLink` decides whether it may stay down for it
-    if (state.cutting) state.gap = true;
-    for (const point of path) emitPoint(cl, point, state, { clearance, feedPlane, link });
+    emitPath(cl, path, state, { clearance, feedPlane, link });
     at = path[path.length - 1];
   }
-  if (state.cutting) cl.rapid(...lastXY(cl), clearance);
+  if (!carried && state.cutting) cl.rapid(...lastXY(cl), clearance);
 }
 
 /** Coarse starting seeds, highest first so passes begin on ridges. */
@@ -762,7 +1003,7 @@ class PointIndex {
   }
 
   add(x, y) {
-    const key = `${Math.floor(x / this.cell)},${Math.floor(y / this.cell)}`;
+    const key = Math.floor(x / this.cell) * 2097152 + Math.floor(y / this.cell);
     let bucket = this.buckets.get(key);
     if (!bucket) { bucket = []; this.buckets.set(key, bucket); }
     bucket.push(x, y);
@@ -774,7 +1015,7 @@ class PointIndex {
     const limit = distance * distance;
     for (let dj = -1; dj <= 1; dj++) {
       for (let di = -1; di <= 1; di++) {
-        const bucket = this.buckets.get(`${gi + di},${gj + dj}`);
+        const bucket = this.buckets.get((gi + di) * 2097152 + gj + dj);
         if (!bucket) continue;
         for (let n = 0; n < bucket.length; n += 2) {
           const dx = bucket[n] - x;
@@ -895,7 +1136,8 @@ function planLink(from, to, link, clearance) {
   let clears = true;         // …and does the straight move stay above all of it
   // …to within what the path is chorded to anyway — see `sag` at the call site
   const sag = Math.max(1e-6, link.sag ?? 0);
-  const steps = Math.max(2, Math.ceil(distance / link.probeStep));
+  // as close together on the way down a wall as along a floor
+  const steps = Math.max(2, Math.ceil(distance / link.probeStep), Math.min(400, Math.ceil(Math.abs(dz) / 0.1)));
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
     const under = link.surfaceAt(from[0] + dx * t, from[1] + dy * t);
@@ -931,15 +1173,34 @@ function planLink(from, to, link, clearance) {
 function ridePath(from, to, link, steps) {
   if (!link.cuttableAt) return null;
   const points = [];
-  for (let i = 1; i < steps; i++) {
-    const t = i / steps;
-    const x = from[0] + (to[0] - from[0]) * t;
-    const y = from[1] + (to[1] - from[1]) * t;
-    const z = link.cuttableAt(x, y);
-    if (z === null) return null;
-    points.push([x, y, z]);
+  let blocked = false;
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  const length = Math.hypot(dx, dy);
+  if (length < 1e-9) return points;
+  walkLine((s) => {
+    const x = from[0] + (dx * s) / length;
+    const y = from[1] + (dy * s) / length;
+    return [x, y, link.cuttableAt(x, y), false];
+  }, length, { coarse: Math.max(link.probeStep, length / steps), fine: Math.max(0.02, link.tolerance), tolerance: link.tolerance },
+  (p) => { if (p[2] === null) blocked = true; else points.push(p); });
+  // the two ends are the caller's own
+  return blocked ? null : points.slice(1, -1);
+}
+
+/** The plan bounds of every triangle that comes above `z`, grown by `by`. */
+function reachOver({ positions: p, indices }, z, by) {
+  const min = [Infinity, Infinity];
+  const max = [-Infinity, -Infinity];
+  for (let t = 0; t < indices.length; t += 3) {
+    const a = indices[t] * 3; const b = indices[t + 1] * 3; const c = indices[t + 2] * 3;
+    if (!(Math.max(p[a + 2], p[b + 2], p[c + 2]) > z)) continue;
+    for (let k = 0; k < 2; k++) {
+      min[k] = Math.min(min[k], p[a + k], p[b + k], p[c + k]);
+      max[k] = Math.max(max[k], p[a + k], p[b + k], p[c + k]);
+    }
   }
-  return points;
+  return { min: min.map((v) => v - by), max: max.map((v) => v + by) };
 }
 
 function boundsOf(positions) {

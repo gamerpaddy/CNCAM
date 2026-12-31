@@ -1182,6 +1182,26 @@ test('the pass count on screen is the pass count in the program', () => {
         && even.has(z.toFixed(2))) cut.add(z.toFixed(2));
       prev = [x, y, z];
     });
+    if (type === 'slot') {
+      // A ring is gone down without stopping at the levels (slot.js spiralDown),
+      // so its passes are the turns it makes: read where the first ring starts,
+      // each time round is one of them and that much deeper.
+      let start = null;
+      const heights = [];
+      eachMove(cl, (o, x, y, z, i, j, k, feed) => {
+        if (o !== OP.LINE || feed === FEED.RAPID) return;
+        start ??= [x, y];
+        if (Math.hypot(x - start[0], y - start[1]) < 1e-3
+          && !(heights.length && heights[heights.length - 1] - z < 1e-3)) heights.push(z);
+      });
+      assert.eq(heights.length - 1, Number(count), `slot goes round as often as it says: ${said}`);
+      for (let i = 1; i < heights.length; i++) {
+        // a shade more than it says where the billet stands over Top Z, and
+        // never more than the stepdown
+        assert.ok(heights[i - 1] - heights[i] <= 3 + 1e-3, `no turn deeper than the stepdown (${heights})`);
+      }
+      continue;
+    }
     if (upTo) {
       assert.ok(cut.size <= Number(count), `${type} cuts no more levels than it says: ${cut.size}`);
     } else {

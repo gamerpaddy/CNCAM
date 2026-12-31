@@ -141,7 +141,13 @@ for on a steep wall as well as on a floor (a raster at the same plan step is 41%
 too wide on a 45° face). **Pencil finishing** finds the creases a larger cutter
 left — inside corners, valleys narrower than its ball — from the size of the
 cutter that left them, and runs a small one down them. Both see the part from
-above only, like the other heightmap finishers.
+above only, like the other 3D finishers.
+
+**Parallel finishing** keeps its rows to the faces: a row ends where the cutter
+would only roll off an edge or go down a wall, holes are crossed or gone round,
+and the foot of each wall is run along once instead. New operations choose the
+raster angle themselves, along the slopes and with the fewest ends (*Choose the
+raster angle*; switch it off to type one).
 
 ### Turning operations
 

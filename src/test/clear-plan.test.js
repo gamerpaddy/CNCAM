@@ -277,3 +277,51 @@ test('a bore comes down faster once it has a hole to work beside', () => {
   assert.ok(turns.slice(1).some((t) => t > 1), `the ones after it coarser (${turns.map((t) => t.toFixed(2))})`);
   assert.ok(turns.every((t) => t <= 4.05), 'and none past the width of the cutter');
 });
+
+// --- the pocket and the slot ------------------------------------------------
+
+test('a pocket is cut to its floor before the next one is begun', () => {
+  const { mesh } = makeTwoPockets();
+  const { min, max } = computeBounds(mesh.positions);
+  const tool = { ...FLAT, diameter: 4 };
+  const cl = generateToolpath({
+    type: 'pocket', name: 'p', tool, mesh, stock: { kind: 'box', min: [...min], max: [...max] },
+    params: { ...PARAMS, stockToLeave: 0, stepdown: 1.5, stepover: 0.4, topZ: max[2], bottomZ: min[2], clearanceHeight: max[2] + 10 },
+  });
+  const plane = max[2] + 0.5;
+  let crossings = 0;
+  const levels = new Set();
+  let prev = null;
+  for (const m of moves(cl)) {
+    if (m.feed === FEED.CUT) levels.add(m.z.toFixed(2));
+    if (prev && m.op === OP.RAPID && prev.z > plane && Math.hypot(m.x - prev.x, m.y - prev.y) > 1) crossings++;
+    prev = m;
+  }
+  assert.ok(levels.size >= 3, `several levels (${levels.size})`);
+  assert.eq(crossings, 1, 'and one crossing of the part, from the one pocket to the other');
+});
+
+test('a slot round a loop goes down without coming up, a stepdown a turn at the most', () => {
+  const mesh = makeBox(30, 20, 9);
+  const stock = { kind: 'box', min: [-5, -5, 0], max: [35, 25, 9] };
+  const slot = (rampAngle) => generateToolpath({
+    type: 'slot', name: 's', tool: FLAT, mesh, stock,
+    params: {
+      topZ: 9, bottomZ: 0, stepdown: 1.5, stepover: 0.4, slotWidth: 0, clearanceHeight: 20,
+      entryGap: 1, tolerance: 0.01, stockToLeave: 0, rampAngle, direction: 'climb',
+    },
+  });
+  const cl = slot(3);
+  const all = moves(cl);
+  const firstCut = all.findIndex((m) => m.op === OP.LINE);
+  const lastCut = all.findLastIndex((m) => m.op === OP.LINE);
+  assert.ok(all.slice(firstCut, lastCut).every((m) => m.op === OP.LINE), 'one unbroken cut');
+  const sim = simulate(cl, stock);
+  assert.ok(cutsOf(sim, 3, 30).deepest <= 1.5 + 0.02, 'no deeper at once than the stepdown');
+  assert.eq(sim.findings.length, 0);
+  // the same groove the levels cut one at a time (no ramp angle still does)
+  const levels = simulate(slot(0), stock);
+  let worst = 0;
+  sim.final.forEach((z, i) => { worst = Math.max(worst, Math.abs(z - levels.final[i])); });
+  assert.ok(worst < 0.01, `the floor is flat and the groove the same (${worst.toFixed(4)}mm)`);
+});

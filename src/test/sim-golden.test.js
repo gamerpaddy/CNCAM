@@ -20,12 +20,19 @@ const GOLDEN = {
   // times a move whole where this used to add up its pieces, and one total came
   // out different in its last digit (20.095488871114977 against ...11498). Every
   // other field of every run, `times` among them, is the same to the byte.
-  'mushroom raster finish, ball': 'e9294e45',
+  // Re-frozen again, from 'e9294e45': another program. The raster asks the triangles
+  // and not a raster of them, stops where the cutter would only be rolling off an
+  // edge or down a wall, and runs along the foot of the wall instead: 17.5 seconds
+  // against 20.1 over the same part.
+  'mushroom raster finish, ball': '49d9cefd',
   // Re-frozen once, from '18d52fbc': the slot now comes in through the top of the
   // billet (toolpath.js ENTERS_AT_STOCK_TOP), so its entry ramp starts 2mm higher.
   // The simulated final surface is the same to the last cell before and after
   // (checked against the previous engine), and no rapid cuts into metal either way.
-  'stepped part, facing then slot': '5e2de907',
+  // And again, from '5e2de907': a slot goes down a ring without coming up between
+  // depths (slot.js spiralDown), and a zigzag face turns round on the edge of the
+  // billet. 289 seconds against 352; 20 cells of 60516 differ, by 0.001mm.
+  'stepped part, facing then slot': 'f53599f5',
   'pocket block, bull nose pocket': '7ba80d49',
   'hand-written ramps and a rapid crash': '2af49d0b',
 };

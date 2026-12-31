@@ -120,7 +120,7 @@ the clamp sample in one of ⌀1165 — a disc of air for every operation to roug
 belong to. Milling: facing; **Z-level** and **adaptive** roughing; 2D **contour** and
 **pocketing**; **drilling** with automatic circular-hole recognition and
 **helical boring**; **chamfering** and **engraving**; **3D parallel finishing**
-(drop-cutter over a rasterised heightmap, so ball and bull noses ride real
+(an exact drop-cutter on the triangles, so ball and bull noses ride real
 curved surfaces) and **waterline finishing** (level contours, the complement of
 a raster: best where a raster is worst). Settings cover ramp entries,
 **lead-in/out** (arc or tangent), climb vs conventional, raster pattern and
@@ -213,6 +213,14 @@ only where there is no open ground to come down through. What counts as open is
 asked of the ground (the billet's outside, what the level below cleared, what
 earlier passes and earlier operations cut), and the tool centre is held out of the
 part and the clamps for every such move.
+
+**A slot and a pocket stay in the hole they are making.** A slot round a loop goes
+down it continuously, a stepdown a turn at the most and no steeper than the ramp
+angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one
+is ramped into over its first stretch only and left at the end the next depth
+starts from. A pocket is cut to its floor, through whatever pockets open below it,
+before the tool crosses to the next (`pocket.js`). A zigzag facing pass comes on
+to the billet and leaves it clear of the edge, and in between turns round *on* it.
 
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
@@ -385,6 +393,30 @@ deep pass with a light radial bite, and a finishing stepover is a cusp height
 rather than a fraction of the tool. Changing the strategy afterwards brings the
 new strategy's stepping with it and leaves the heights, tool and feeds alone.
 Operations can be duplicated and reordered (order is machining order).
+
+**Adaptive clearing.** The trade is a narrow bite taken deep, so the pass is
+arranged to be deep wherever it can be (`strategies/adaptive-plan.js`). The
+billet is taken in slabs of up to one stepdown, and a slab is cut *from its floor
+up*: the deep ground first, straight from the top, then the shelves and slopes
+over it, each level cutting only the ground the ones under it could not reach.
+Working from the top down, a level for every flat face was a pass over the whole
+billet at a narrow bite and a millimetre deep, over ground the next level cut
+again — 9.4m of a 23m program on the step plate. Which levels are floors is
+chosen by what the path then comes to. Where a level is shallower than the
+stepdown its bite is widened to keep depth times bite, the area of the chip,
+where the operation set it, up to `widestBite`; and where a bite is narrow enough
+to thin the chip the feed is raised until it is as thick as the table says
+(`chipThinning`), on ordinary cuts only.
+
+A level is peeled by a front that starts from open ground and moves a bite at a
+time (`strategies/adaptive-wave.js`). Each ring is grown from the last one after
+that was cut off at the walls, so it goes round a corner and never appears on the
+far side of a wall, which offsets of the billet's outline did. Between passes the
+tool stays down: a short step is fed, and a longer one is a rapid half a
+millimetre over the floor, round whatever stands in the way, as long as that is
+quicker than climbing out. Such a rapid is only made over cells that were swept
+*whole* (`ClearingMap.clearAt`): a cusp thinner than a cell is not in the raster
+of cell centres, and a rapid went through one 11mm tall.
 
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
@@ -1252,8 +1284,29 @@ against its own idea of the answer.
   `prepareFinish` in `parallel3d.js`). The residue a ball leaves is the *lowest*
   its underside reaches over every position that covers a cell (a minimum, not a
   maximum: a first version took the envelope and traced the outside of the
-  part). Scallop's distance field is over the *part's* surface, not the tool's
-  path, 16-neighbour Dijkstra, contours by marching squares for every level in one sweep.
+  part). The crease is the middle of the band that residue makes, thinned to a
+  line; on a line square to it the pencil sits where the cutter's height bends
+  upward most sharply, which is where it touches both faces. Scallop's distance
+  field is measured over the *part's* surface (over the geometric mean of that and
+  the tool's own path where the surface curves away), by 16-neighbour shortest
+  paths from an edge closed in on by the drop cutter; contours by marching squares
+  for every level in one sweep, and a line down the middle where the last two
+  leave more than a spacing between them.
+- **Surface finishing** (`geom/drop-cutter.js`, `strategies/surface-passes.js`).
+  The drop cutter is exact: a cutter is a convex height above its tip, so over a
+  triangle the contact is where the flank is parallel to it or on an edge, and
+  both have closed forms (a bull nose on an edge is the root of a quartic, closed
+  in on). Tiles of the plan that know their highest point keep it to 1–3 µs a
+  question on 300 triangles or 130,000. It also says *what* it touched, and that
+  is what plans the pass: resting on a face the cutter is finishing; on the head
+  of a wall with nothing under its axis it is only passing, and the rows stop.
+  They fall into fields, each worked from one side to the other, and the foot of
+  every wall is run along once, a radius off (`wallFeet`), instead of going up and
+  down the wall a stepover apart. Rows stop short of a wall by what the roughing
+  left on it, and laps come to it at a slant, because meeting 0.3 mm on a 10 mm
+  wall head-on is 26 mm² of chip. `angleAuto` picks the raster's angle from a
+  coarse survey (`quickestAngle`); extra rows on steep ground were tried and
+  dropped (1.3% more of test-slope within 0.02 mm for 22% more time).
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the
@@ -1272,8 +1325,9 @@ its cross-sections at and above the current depth — not against the bare slice
 at that depth. A vertical cutter is blocked by everything above its tip, so
 under an overhang the slice is small while the real obstruction is large;
 planning from the slice alone puts cuts where the tool can never reach. See
-`src/geom/silhouette.js`. The 3D strategies enforce the same thing through the
-drop-cutter in `src/geom/heightmap.js`, whose heightmap is deliberately
+`src/geom/silhouette.js`. The 3D strategies enforce the same thing through a
+drop cutter: the finishers' is exact, on the triangles (`src/geom/drop-cutter.js`),
+and the raster one in `src/geom/heightmap.js` works on a heightmap deliberately
 conservative (dilated by one cell) so rasterisation can never invite the cutter
 into the part.
 
@@ -1325,7 +1379,7 @@ src/
   doc/    project schema, document model, undo stack, machines (travel, rapids,
           spindle range and dialect — the thing the program actually runs on)
   geom/   vector math, mesh utilities, slicing, clipper wrapper, silhouette
-          (reachability), heightmap + drop cutter, coverage raster, crease
+          (reachability), heightmap, exact drop cutter, coverage raster, crease
           shading (display normals + edges), face grouping — UI-independent
   engine/ five/ (the 5-axis beta: kinematics, the tilted-cutter solve and sweep,
           clamp collisions, setup checks, the assistant), CL data (canonical

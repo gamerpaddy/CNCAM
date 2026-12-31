@@ -395,6 +395,9 @@ export function createOperation(type = 'contour2d') {
       contourOutline: 'part',
       pattern: 'zigzag',  // raster pattern for face/parallel3d/finish5
       angleDeg: 0,        // raster direction
+      // parallel3d: work the angle out instead (surface-passes.js quickestAngle).
+      // Off here, so that an older project keeps the angle it was saved with.
+      angleAuto: false,
       // 5-axis finishing (beta): how the cutter leans from the surface. Lead is
       // back along the feed, tilt to the side of it, both measured from the
       // surface normal ('normal') or from vertical ('fixed'); the lean never

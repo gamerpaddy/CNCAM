@@ -562,9 +562,9 @@ test('nor when adaptive drops through its own level at rapid, or pecks a plunge 
   // neither may go through any that is left standing.
   const open = makePocketBlock({ size: 80, pocketSize: 50, height: 20, depth: 14 });
   const part = makeStepped();
-  // no flute length given, which is three radii of it: that is what makes a level
-  // of the stepped part deep enough to need a plunge at all
-  const PLAIN = { number: 1, type: 'flat', name: '6mm flat', diameter: 6, spindleRpm: 12000, feedCut: 800, feedPlunge: 250 };
+  // enough margin and a small enough bite that the last scrap in a corner is out
+  // of reach of everywhere the cutter has been, which is what needs a plunge
+  const PLAIN = { number: 1, type: 'flat', name: '6mm flat', diameter: 6, fluteLength: 24, spindleRpm: 12000, feedCut: 800, feedPlunge: 250 };
   const cases = [
     {
       name: 'open descents', tool: FLAT, mesh: open.mesh, stock: { min: [0, 0, 0], max: [80, 80, 20] },
@@ -572,10 +572,10 @@ test('nor when adaptive drops through its own level at rapid, or pecks a plunge 
     },
     {
       name: 'pecked plunges', tool: PLAIN, mesh: part.mesh,
-      stock: { min: [-2, -2, 0], max: [42, 42, part.height + 2] },
+      stock: { min: [-4, -4, 0], max: [44, 44, part.height + 2] },
       params: {
         topZ: part.height + 2, bottomZ: 0, stepdown: 15, clearanceHeight: part.height + 12,
-        rampAngle: 3,
+        rampAngle: 3, engagement: 0.1,
       },
     },
   ];

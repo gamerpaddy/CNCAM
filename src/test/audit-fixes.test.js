@@ -482,13 +482,13 @@ const ADAPTIVE = {
 };
 
 /** Straight-down feeds at the plunge rate: how many, and the longest. */
-function plunges(cl) {
+function plunges(cl, where = () => true) {
   let prev = null;
   let count = 0;
   let longest = 0;
   eachMove(cl, (op, x, y, z, i, j, k, feed) => {
     if (prev && op === OP.LINE && feed === FEED.PLUNGE
-      && Math.abs(x - prev[0]) < 1e-9 && Math.abs(y - prev[1]) < 1e-9 && prev[2] - z > 0) {
+      && Math.abs(x - prev[0]) < 1e-9 && Math.abs(y - prev[1]) < 1e-9 && prev[2] - z > 0 && where(x, y)) {
       count++;
       longest = Math.max(longest, prev[2] - z);
     }
@@ -499,24 +499,29 @@ function plunges(cl) {
 
 test('adaptive pecks the plunges it cannot ramp, and says that it plunges', () => {
   // A ⌀6 cutter taking a boss and its base at a stepdown of fifteen: what a
-  // level cannot reach from ground the cutter has already stood on, it enters by
-  // going straight down. The cutter is the plain one the adaptive tests use, with
-  // no flute length given, which is three radii of it — the flutes are what
-  // decide how many levels there are, and so how deep an entry is.
+  // level cannot reach from ground the cutter has already stood on, nor from
+  // beside the billet, it enters by going straight down. Few places are left
+  // that need it — here it is the last scrap in a corner, at a tenth of a
+  // diameter's bite.
   const part = makeStepped();
-  const PLAIN = { number: 1, diameter: 6, spindleRpm: 10000, feedCut: 800, feedPlunge: 300 };
+  const PLAIN = {
+    number: 1, diameter: 6, fluteLength: 24, spindleRpm: 10000, feedCut: 800, feedPlunge: 300,
+  };
   const deep = generateToolpath({
     type: 'adaptive', name: 'rough', tool: PLAIN, mesh: part.mesh,
-    stock: { kind: 'box', min: [-2, -2, 0], max: [42, 42, part.height + 2] },
-    params: { ...ADAPTIVE, topZ: part.height + 2, bottomZ: 0, stepdown: 15 },
+    stock: { kind: 'box', min: [-4, -4, 0], max: [44, 44, part.height + 2] },
+    params: { ...ADAPTIVE, topZ: part.height + 2, bottomZ: 0, stepdown: 15, engagement: 0.1 },
   });
   // a stroke is one cutter diameter of solid, plus the entry gap it comes down
   // through to get there; before, a single stroke went down eleven millimetres
-  const { count, longest } = plunges(deep);
+  // (a descent beside the billet, with the cutter's side just touching it, is
+  // through air and goes down in one)
+  const beside = (x, y) => Math.max(-4 - x, x - 44, -4 - y, y - 44) > 3 - 0.05;
+  const { count, longest } = plunges(deep, (x, y) => !beside(x, y));
   assert.ok(count > 0, 'there are plunges to check');
   assert.ok(longest > 1 && longest <= 6 + 1 + 1e-3,
     `a straight-down feed goes no further than a stroke: ${longest.toFixed(2)}mm`);
-  const said = noteOf(deep, /go straight down into solid, up to 10.0mm/, 'warn');
+  const said = noteOf(deep, /goe?s? straight down into solid, up to 10.0mm/, 'warn');
   assert.ok(said, `the cutter is told what it is asked to do: ${notes(deep)}`);
   assert.ok(/pecked, backing out every 6.0mm/.test(said.text), said.text);
   assert.ok(/pre-drill/.test(said.text), 'and what to do if it cannot');

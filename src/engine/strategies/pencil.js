@@ -19,18 +19,92 @@
 // Seen from above, like the other heightmap finishers: an undercut is not a
 // crease it can see.
 
-import { dropCutter, buildToolKernel } from '../../geom/heightmap.js';
-import { thin, tracePaths, simplifyRun } from '../../geom/skeleton.js';
+import { surfaceProbe } from '../../geom/heightmap.js';
+import { createDropCutter } from '../../geom/drop-cutter.js';
+import { thin, tracePaths } from '../../geom/skeleton.js';
 import { prepareFinish, emitOrdered } from './parallel3d.js';
+import { heldOff } from './surface-passes.js';
 import { regionRefusal } from '../regions.js';
 
-/** The part of a map's surface at (x, y), or −∞ where there is none. */
-function surfaceOf(map, x, y) {
-  const i = Math.round((x - map.min[0]) / map.cellSize);
-  const j = Math.round((y - map.min[1]) / map.cellSize);
-  if (i < 0 || j < 0 || i >= map.width || j >= map.height) return -Infinity;
-  const z = map.data[j * map.width + i];
-  return z === map.floor || !Number.isFinite(z) ? -Infinity : z;
+/**
+ * Runs of cells put back together where a branch broke them.
+ *
+ * A thinned line is traced from junction to junction, and a crease throws a short
+ * spur wherever the band beside it has a bump — so one ring comes back as dozens
+ * of pieces. The spurs go first: a piece with a loose end and no longer than
+ * `spur` cells says nothing about where the crease is. What is left is joined end
+ * to end, the straightest way on at each meeting.
+ */
+function joinedRuns(runs, spur) {
+  const near = (a, b) => Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2;
+  const ends = new Map();
+  const at = ([i, j]) => `${i >> 2},${j >> 2}`;
+  let left = runs.map((cells) => ({ cells }));
+  const file = () => {
+    ends.clear();
+    for (const run of left) {
+      for (const end of [run.cells[0], run.cells[run.cells.length - 1]]) {
+        const key = at(end);
+        if (!ends.has(key)) ends.set(key, []);
+        ends.get(key).push(run);
+      }
+    }
+  };
+  const meeting = (cell, but) => {
+    const found = new Set();
+    for (let di = -1; di <= 1; di++) {
+      for (let dj = -1; dj <= 1; dj++) {
+        for (const run of ends.get(`${(cell[0] >> 2) + di},${(cell[1] >> 2) + dj}`) ?? []) {
+          if (run === but || run.gone) continue;
+          if (near(run.cells[0], cell) || near(run.cells[run.cells.length - 1], cell)) found.add(run);
+        }
+      }
+    }
+    return [...found];
+  };
+  file();
+  left = left.filter((run) => {
+    if (run.cells.length > spur) return true;
+    const a = meeting(run.cells[0], run).length;
+    const b = meeting(run.cells[run.cells.length - 1], run).length;
+    return a > 0 && b > 0;
+  });
+  file();
+  const heading = (cells, from, step) => {
+    const a = cells[from];
+    const b = cells[Math.max(0, Math.min(cells.length - 1, from + 4 * step))];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    return [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+  };
+  const out = [];
+  for (const run of left.slice().sort((a, b) => b.cells.length - a.cells.length)) {
+    if (run.gone) continue;
+    run.gone = true;
+    let cells = run.cells;
+    for (let way = 0; way < 2; way++) {
+      for (;;) {
+        const end = cells[cells.length - 1];
+        const back = heading(cells, cells.length - 1, -1);
+        let next = null;
+        let straightest = -0.2;       // a turn of more than about a right angle is another crease
+        for (const other of meeting(end, null)) {
+          for (const flip of [false, true]) {
+            const o = flip ? other.cells.slice().reverse() : other.cells;
+            if (!near(o[0], end)) continue;
+            const on = heading(o, 0, 1);
+            const straight = -(on[0] * back[0] + on[1] * back[1]);
+            if (straight > straightest || (o.length < 3 && !next)) { straightest = Math.max(straight, straightest); next = { other, o }; }
+          }
+        }
+        if (!next) break;
+        next.other.gone = true;
+        cells = cells.concat(next.o);
+      }
+      cells = cells.slice().reverse();
+    }
+    out.push(cells);
+  }
+  return out;
 }
 
 export function generatePencil({
@@ -44,7 +118,7 @@ export function generatePencil({
   });
   if (prepared.empty) return prepared.cl.finish();
   const {
-    cl, params, r, tolerance, clearance, feedPlane, map, box, probe, sample, link, stockToLeave,
+    cl, params, r, tolerance, clearance, feedPlane, box, probe, link, stockToLeave,
   } = prepared;
 
   // The cutter whose leftovers these are. Auto is twice this one, which is the
@@ -61,10 +135,11 @@ export function generatePencil({
   const minResidual = params.pencilMinResidual > 0
     ? params.pencilMinResidual : Math.max(0.02, tolerance * 2);
 
-  const kernelRef = buildToolKernel({ type: 'ball', diameter: refDiameter }, map.cellSize, { segment: 17 });
+  const reference = createDropCutter(mesh, { type: 'ball', diameter: refDiameter });
+  const surfaceAt = surfaceProbe(mesh);
 
   // --- the residue, on a grid fine enough to see it and coarse enough to afford ---
-  const g = Math.max(map.cellSize, R / 8);
+  const g = R / 8;
   const x0 = box.min[0];
   const y0 = box.min[1];
   const nx = Math.floor((box.max[0] - x0) / g) + 1;
@@ -82,10 +157,9 @@ export function generatePencil({
       const x = x0 + i * g;
       const y = y0 + j * g;
       const k = j * nx + i;
-      surf[k] = surfaceOf(map, x, y);
+      surf[k] = surfaceAt(x, y);
       if (!Number.isFinite(surf[k])) continue;
-      const t = dropCutter(map, kernelRef, x, y);
-      tip[k] = Number.isFinite(t) ? t : -Infinity;
+      tip[k] = reference(x, y);
       // may the pencil be here at all — the window, the regions, the boundary
       inside[k] = probe(x, y)[2] === null ? 0 : 1;
     }
@@ -129,69 +203,114 @@ export function generatePencil({
     return cl.finish();
   }
 
-  // --- the crease: the ridge of the residue, thinned to a line ---
-  const at = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : residue[j * nx + i]);
-  const ridge = new Uint8Array(nx * ny);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const v = residue[j * nx + i];
-      if (v < minResidual) continue;
-      // highest along any one of the four directions through it: a crease is
-      // the top of a slope across it, whichever way it happens to run
-      const top = (a, b) => v >= at(i + a, j + b) && v >= at(i - a, j - b)
-        && (v > at(i + a, j + b) || v > at(i - a, j - b));
-      if (top(1, 0) || top(0, 1) || top(1, 1) || top(1, -1)) ridge[j * nx + i] = 1;
-    }
-  }
-  const line = thin(ridge, nx, ny);
-  const runs = tracePaths(line, nx, ny);
+  // --- the crease: the band of the residue, thinned to a line ---
+  //
+  // The middle of the band and not the ridge along the top of it. A ridge one cell
+  // wide, picked out by comparing each cell with its neighbours, is unbroken where
+  // the crease runs with the grid and crumbs everywhere else: the foot of
+  // test-slope's dome and of clamp1's boss came out in a thousand pieces, none as
+  // long as the cutter is wide, and neither was cut. Where along the slope the
+  // middle falls does not matter: the cutter is settled from there.
+  const band = new Uint8Array(nx * ny);
+  for (let k = 0; k < band.length; k++) if (residue[k] >= minResidual) band[k] = 1;
+  const runs = joinedRuns(tracePaths(thin(band, nx, ny), nx, ny), Math.max(3, Math.ceil(r / g)));
 
-  // --- from the crease to where the pencil sits: slide it down into the valley ---
-  const kernel = prepared.kernel;
-  const stride = Math.max(map.cellSize, g / 3);
-  const search = r + g;
-  const offsets = [];
-  for (let dj = -Math.ceil(search / stride); dj <= Math.ceil(search / stride); dj++) {
-    for (let di = -Math.ceil(search / stride); di <= Math.ceil(search / stride); di++) {
-      if (Math.hypot(di * stride, dj * stride) <= search) offsets.push([di * stride, dj * stride]);
+  // --- from the crease to where the pencil sits ---
+  //
+  // Along a line square to the crease the cutter's height comes down one side,
+  // held up by one face, and runs on or climbs held up by the other, and where the
+  // one hands over to the other is where it touches both: a radius off the wall in
+  // a square corner, the bottom in a V. That is the sharpest bend upward in the
+  // profile, whichever way the ground itself is tilted. The lowest place, which is
+  // what used to be looked for, is that only on a level floor: on clamp1's spiral it
+  // wandered a millimetre downhill and back from one cell to the next.
+  //
+  // Either side of the middle of the band is looked at on its own: a channel the
+  // reference cutter did not fit into has a corner along both of its walls.
+  //
+  // Far enough either way for the corner of a pocket, where both walls hold the
+  // cutter off: √2 radii.
+  const search = 1.45 * r + g;
+  const hair = Math.min(0.006, tolerance);
+  const heightAt = (x, y) => { const z = probe(x, y)[2]; return z === null ? Infinity : z; };
+  /** Less of a bend than this (about 9 degrees) is one facet of a curve meeting the next. */
+  const BEND = 0.15;
+  const settle = (qx, qy, ux, uy) => {
+    let centre = g / 2;
+    let from = -1;
+    let to = Math.ceil(search / (g / 2));
+    let found = false;
+    for (let stride = g / 2; ; stride /= 4) {
+      const z = [];
+      for (let k = from - 1; k <= to + 1; k++) z.push(heightAt(qx + ux * (centre + k * stride), qy + uy * (centre + k * stride)));
+      let best = 0;
+      let most = BEND;
+      for (let k = from; k <= to; k++) {
+        const n = k - from + 1;
+        if (!Number.isFinite(z[n])) continue;
+        // off the edge of what may be cut the ground is taken to go on level
+        const a = Number.isFinite(z[n - 1]) ? z[n - 1] : z[n];
+        const b = Number.isFinite(z[n + 1]) ? z[n + 1] : z[n];
+        const bend = (a + b - 2 * z[n]) / stride;
+        if (bend > most) { most = bend; best = k; found = true; }
+      }
+      if (!found) return null;
+      centre += best * stride;
+      if (stride < 0.004) break;
+      from = -5;
+      to = 5;
     }
-  }
-  const settle = (qx, qy) => {
-    let lowest = Infinity;
-    const tips = offsets.map(([dx, dy]) => {
-      const z = dropCutter(map, kernel, qx + dx, qy + dy);
-      if (Number.isFinite(z) && z < lowest) lowest = z;
-      return z;
-    });
-    if (!Number.isFinite(lowest)) return null;
-    // among the places that are as low as it can go, the nearest the crease:
-    // that is a radius off the wall in a corner, and the bottom of a V
-    let best = null;
-    let bestD = Infinity;
-    offsets.forEach(([dx, dy], n) => {
-      if (!(tips[n] <= lowest + tolerance * 0.5)) return;
-      const d = Math.hypot(dx, dy);
-      if (d < bestD) { bestD = d; best = [qx + dx, qy + dy]; }
-    });
-    return best;
+    const x = qx + ux * centre;
+    const y = qy + uy * centre;
+    // the way off whatever is steeper of the two, for `heldOff`
+    const up = heightAt(x + ux * 0.02, y + uy * 0.02) - heightAt(x - ux * 0.02, y - uy * 0.02);
+    const way = up > 0 ? -1 : 1;
+    return [x, y, heightAt(x, y), ux * way, uy * way, centre];
   };
-
+  // On the ground the settled places are on: a crease climbs with its floor, and
+  // the cutter must not come up the wall beside it to get from one to the next.
+  const floorAt = (x, y, from) => {
+    const z = heightAt(x, y);
+    return z <= from + r / 2 ? z : null;
+  };
   const minLength = tool.diameter;
   const paths = [];
   for (const run of runs) {
     // a crease shorter than the cutter is a speck, not a corner
     if (run.length * g < minLength) continue;
-    const settled = [];
-    for (const [i, j] of run) {
-      const p = settle(x0 + i * g, y0 + j * g);
-      if (p) settled.push(p);
+    // each side's line, in the stretches it holds together over
+    const sides = [[], []];
+    for (let n = 0; n < run.length; n++) {
+      // which way the crease runs here, over a few cells of it: from one cell to
+      // the next it only ever runs in eighths of a turn
+      const a = run[Math.max(0, n - 4)];
+      const b = run[Math.min(run.length - 1, n + 4)];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (len < 1e-9) continue;
+      const ux = -(b[1] - a[1]) / len;
+      const uy = (b[0] - a[0]) / len;
+      const x = x0 + run[n][0] * g;
+      const y = y0 + run[n][1] * g;
+      const highest = surf[run[n][1] * nx + run[n][0]] + stockToLeave + r;
+      const settled = [settle(x, y, ux, uy), settle(x, y, -ux, -uy)];
+      // one corner seen from both sides is one corner
+      if (settled[0] && settled[1] && settled[0][5] + settled[1][5] < g) settled[1] = null;
+      settled.forEach((p, side) => {
+        if (!p || !(p[2] <= highest)) return;
+        const pieces = sides[side];
+        const line = pieces[pieces.length - 1];
+        const last = line?.[line.length - 1];
+        if (last && Math.hypot(p[0] - last[0], p[1] - last[1]) <= 4 * g) line.push(p);
+        else pieces.push([p]);
+      });
     }
-    const path = [];
-    for (const [x, y] of simplifyRun(settled, tolerance)) {
-      const s = sample(x, y);
-      if (s) path.push(s);
+    for (const settled of sides.flat()) {
+      for (const path of heldOff(settled, hair, floorAt)) {
+        let long = 0;
+        for (let n = 1; n < path.length; n++) long += Math.hypot(path[n][0] - path[n - 1][0], path[n][1] - path[n - 1][1]);
+        if (long >= minLength / 2) paths.push(path);
+      }
     }
-    if (path.length >= 2) paths.push(path);
   }
 
   if (paths.length === 0) {
