@@ -215,8 +215,9 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
   the operations for them, in running order, as a checklist, with the cutters
   (from your rack where it has them, new ones with speeds for your material
   where it has not). A hole the size of a tapping drill offers the tap, switched
-  off: a 5 mm hole is as likely to be a 5 mm hole as an M6. Nothing is added
-  until you say, and what you tick goes in as one undo step.
+  off: a 5 mm hole is as likely to be a 5 mm hole as an M6. A recess that only
+  opens on the underside is named rather than offered: it needs a second setup.
+  Nothing is added until you say, and what you tick goes in as one undo step.
 * **Material.** A setup says what its billet is made of. It sets the speeds and
   feeds the tool wizard suggests (with chip thinning for a light cut), what each
   cut is checked against — surface speed, chip load, and the power it takes

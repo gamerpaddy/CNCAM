@@ -20,7 +20,9 @@ import { applyCutting, effectiveCutting } from '../cutting.js';
 import { holeApproachZ } from '../heights.js';
 import { regionAllowsPoint } from '../regions.js';
 import { tipAngleOf, fluteLengthOf, shankWidthBetween } from '../tool-geometry.js';
-import { findHoles, findBosses, orderHoles, roomAroundHole } from './drill.js';
+import {
+  findHoles, findBosses, orderHoles, roomAroundHole, noteCovered,
+} from './drill.js';
 
 /**
  * How much narrower than a cutter an opening may measure and still let it down,
@@ -63,13 +65,14 @@ export function threadForHole(diameter, pitch) {
  * The round features an operation is actually allowed to work on, with the
  * reasons.
  *
+ * @param centreOnly a hole counts as open when its centre is — see drill.js findHoles
  * @param outward look for bosses rather than holes — external thread milling,
  *   and nothing else so far. The two are the same scan (see drill.js), and the
  *   only thing that changes here is the noun in the warnings, because "no round
  *   holes found" on a part covered in bosses is a wrong answer, not a terse one.
  */
 function holesFor(cl, {
-  mesh, tool, params, regions, wantDiameter, radiusUsed, what, outward = false,
+  mesh, tool, params, regions, wantDiameter, radiusUsed, what, outward = false, centreOnly = false,
 }) {
   const bounds = computeBounds(mesh.positions);
   const topZ = Math.min(params.topZ, bounds.max[2]);
@@ -79,13 +82,17 @@ function holesFor(cl, {
   // "boss" takes -es, which is the whole reason text.js has a second helper
   const many = (n) => (outward ? pluralEs(n, noun) : plural(n, noun));
 
-  const found = (outward ? findBosses : findHoles)(mesh, { topZ, bottomZ, bounds });
-  const matched = wantDiameter > 0
-    ? found.filter((h) => Math.abs(h.r * 2 - wantDiameter) <= matchTol)
-    : found;
+  const covered = [];
+  const found = (outward ? findBosses : findHoles)(mesh, {
+    topZ, bottomZ, bounds, covered, centreOnly,
+  });
+  const asked = (h) => !(wantDiameter > 0) || Math.abs(h.r * 2 - wantDiameter) <= matchTol;
+  const matched = found.filter(asked);
+  const hidden = covered.filter(asked);
+  noteCovered(cl, hidden);
 
   if (matched.length === 0) {
-    cl.warn(found.length === 0
+    if (hidden.length === 0) cl.warn(found.length === 0
       ? `no round ${outward ? 'bosses' : 'holes'} found between `
         + `Z${topZ.toFixed(2)} and Z${bottomZ.toFixed(2)}`
       : `no ${noun} matches ⌀${wantDiameter.toFixed(2)}±${matchTol} — this part has `
@@ -150,6 +157,8 @@ export function generateSpot({
     wantDiameter: 0,
     radiusUsed: Math.max(wanted, 1) / 2,
     what: '',
+    // how wide the way down is gets asked below, of every hole
+    centreOnly: true,
   });
   if (found.length === 0) return cl.finish();
 

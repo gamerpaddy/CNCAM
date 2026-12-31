@@ -206,6 +206,12 @@ pointed at "every hole this cutter fits inside". Boring from solid steps out
 from a first pass that sweeps the centre; tell it what has already been drilled
 and it only opens the wall out.
 
+A slice cannot tell a hole from a recess in the *underside*, which is just as
+round. Recognition therefore asks how high the part comes inside each circle, and
+leaves out the ones it stands over (they need the part turned over) and the ones
+with a boss standing in them (they need a pocket), saying which. Before it did, the
+recess under a hub was bored from above, through the hub.
+
 **Engraving.** Every other milling strategy offsets the path by the cutter's
 radius, because every other strategy is cutting a surface the part keeps.
 Engraving is not — the line *is* the feature, and any compensation puts the mark

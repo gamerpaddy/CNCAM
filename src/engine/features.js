@@ -286,7 +286,16 @@ export function recogniseFeatures(mesh, { stock = null, existing = [] } = {}) {
   // is narrower than the hole, is cut: it is not one to spot and drill.
   const opener = existing.filter((e) => !e.restricted && CLEARS_HOLES.includes(e.type) && e.toolDiameter > 0)
     .reduce((m, e) => Math.min(m, e.toolDiameter), Infinity);
-  const allHoles = findHoles(mesh, { topZ: top, bottomZ: bottom, bounds });
+  const covered = [];
+  const allHoles = findHoles(mesh, { topZ: top, bottomZ: bottom, bounds, covered });
+  // Seen in the part and not to be had from this side. Said, because the list
+  // below reads as everything the part needs, and a setup that never gets made is
+  // how a counterbore on the underside is found out at assembly.
+  const beneath = covered.filter((h) => h.roofed).length;
+  if (beneath) {
+    warnings.push(`${beneath} round recess${beneath === 1 ? '' : 'es'} open${beneath === 1 ? 's' : ''} on the `
+      + `underside only: turn the part over in a second setup to machine ${beneath === 1 ? 'it' : 'them'}`);
+  }
   const found = allHoles.filter((h) => !(h.r * 2 > opener * 1.05));
   const opened = allHoles.length - found.length;
   if (opened) left.push(`a pocket or clear that already opens ${opened} hole${opened === 1 ? '' : 's'}`);
