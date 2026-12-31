@@ -5,6 +5,10 @@
 // [x0, y0, x1, y1, ...], implicitly closed.
 
 const QUANT = 1e-3; // endpoint stitch tolerance (mm)
+/** How far apart two ends may be and still be one, where a cell's edge runs between them, mm. */
+const SAME = QUANT / 4;
+/** Cells along Y in one number with cells along X. */
+const ROW = 2 ** 27;
 
 export function sliceMeshZ(mesh, z) {
   const { positions, indices } = mesh;
@@ -38,8 +42,36 @@ export function sliceMeshZ(mesh, z) {
   return stitch(segments);
 }
 
-function key(p) {
-  return `${Math.round(p[0] / QUANT)},${Math.round(p[1] / QUANT)}`;
+/**
+ * Which ends are one point: a number for each place, the same for every end at it.
+ *
+ * By the cell it falls in, and by the cells beside that one where it falls near
+ * their edge. Two triangles that share an edge work out where it crosses the plane
+ * from either end of it, and the answers differ in the last bit; rounded, that is
+ * nothing, unless the place is exactly half way between two cells. On a part drawn
+ * in round numbers it often is: a 70mm wall 8mm high cut at 0.01 is crossed at
+ * 0.0875, and the outline of the whole part was dropped for it.
+ */
+function placeFinder() {
+  const cells = new Map();
+  const places = [];
+  return (p) => {
+    const i = Math.round(p[0] / QUANT);
+    const j = Math.round(p[1] / QUANT);
+    const own = cells.get(i * ROW + j);
+    if (own !== undefined) return own;
+    for (let di = -1; di <= 1; di++) {
+      for (let dj = -1; dj <= 1; dj++) {
+        const id = cells.get((i + di) * ROW + j + dj);
+        if (id === undefined) continue;
+        const [x, y] = places[id];
+        if (Math.abs(x - p[0]) <= SAME && Math.abs(y - p[1]) <= SAME) return id;
+      }
+    }
+    cells.set(i * ROW + j, places.length);
+    places.push(p);
+    return places.length - 1;
+  };
 }
 
 /**
@@ -48,38 +80,37 @@ function key(p) {
  * meshes with imperfect winding still stitch. Open chains are dropped.
  */
 function stitch(segments) {
-  const adjacency = new Map(); // endpoint key -> [{ seg, end }]
-  const link = (p, seg, end) => {
-    const k = key(p);
-    if (!adjacency.has(k)) adjacency.set(k, []);
-    adjacency.get(k).push({ seg, end });
-  };
-  for (const seg of segments) {
-    link(seg[0], seg, 0);
-    link(seg[1], seg, 1);
-  }
+  const placeOf = placeFinder();
+  const ends = segments.map((seg) => [placeOf(seg[0]), placeOf(seg[1])]);
+  const adjacency = new Map(); // place -> [{ seg, end }], `seg` its number
+  ends.forEach((pair, seg) => pair.forEach((place, end) => {
+    if (!adjacency.has(place)) adjacency.set(place, []);
+    adjacency.get(place).push({ seg, end });
+  }));
 
-  const used = new Set();
+  const used = new Uint8Array(segments.length);
   const loops = [];
 
-  for (const seed of segments) {
-    if (used.has(seed)) continue;
-    used.add(seed);
-    const loop = [seed[0]];
-    let tip = seed[1];
-    const startKey = key(seed[0]);
+  for (let seed = 0; seed < segments.length; seed++) {
+    if (used[seed]) continue;
+    used[seed] = 1;
+    const loop = [segments[seed][0]];
+    const start = ends[seed][0];
+    let tip = segments[seed][1];
+    let at = ends[seed][1];
 
-    while (key(tip) !== startKey) {
-      const candidates = (adjacency.get(key(tip)) ?? []).filter((c) => !used.has(c.seg));
+    while (at !== start) {
+      const candidates = (adjacency.get(at) ?? []).filter((c) => !used[c.seg]);
       // prefer a segment that starts here (forward direction)
       const next = candidates.find((c) => c.end === 0) ?? candidates[0];
       if (!next) break; // open chain — drop
-      used.add(next.seg);
+      used[next.seg] = 1;
       loop.push(tip);
-      tip = next.seg[1 - next.end];
+      tip = segments[next.seg][1 - next.end];
+      at = ends[next.seg][1 - next.end];
     }
 
-    if (loop.length >= 3 && key(tip) === startKey) {
+    if (loop.length >= 3 && at === start) {
       const flat = new Array(loop.length * 2);
       for (let i = 0; i < loop.length; i++) {
         flat[i * 2] = loop[i][0];
