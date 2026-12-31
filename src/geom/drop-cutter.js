@@ -288,11 +288,12 @@ function readMesh(mesh, form, clearance) {
     if (steep > 1e-9) {
       if (form.corner > 0) out = form.flat + form.corner * (steep / Math.sqrt(1 + steep * steep));
       else if (form.flank > 0 && steep < form.flank) out = form.flat;
-      // The rim, the same hair narrower as everywhere else. At the full radius
-      // there were two hundredths of a micron beside the head of a slope where the
-      // face said "past me" and the edge "not yet", and the cutter fell through
-      // between them: 30mm, on a row that happened to have a point there.
-      else out = form.radius - HAIR;
+      else out = form.radius;
+      // No further than the edges reach, the same hair short of the full radius. A
+      // face that reached further said "past me" at places beside its head where the
+      // edge still said "not yet", and the cutter fell through between the two: 30mm
+      // for a flat one off a slope, 2mm for a ball beside a wall leaning by a hair.
+      if (out > form.radius - HAIR) out = form.radius - HAIR;
     }
     const ox = steep > 1e-9 ? (gx / steep) * out : 0;
     const oy = steep > 1e-9 ? (gy / steep) * out : 0;
