@@ -23,16 +23,28 @@
 
 import { FEED, lastXY, lastZ } from '../cl.js';
 import {
-  offsetLoops, diffLoops, unionLoops, loopArea, loopToOpenPath, bufferOpenPaths,
+  offsetLoops, diffLoops, unionLoops, unionWithHoles, loopArea, loopToOpenPath, bufferOpenPaths,
 } from '../../geom/clipper.js';
 import { pointInLoops, distanceToLoops, segmentInLoops } from '../../geom/inside.js';
 import { cutSpanWithRamp } from '../linking.js';
 import { footprint, GRAZE } from '../ground.js';
 import { coreEntry } from '../rings.js';
-import { cutLoopPass, orderLoopForEntry } from './contour.js';
+import { cutLoopPass, orderLoopForEntry, resolveLead } from './contour.js';
+import {
+  leadInPoints, leadOutPoints, leadOnLoop, leadFits, emitLeadOut,
+} from '../leads.js';
 
 /** How far beyond a pass its neighbour may be and still be a step rather than a link, in stepovers. */
 const NEIGHBOUR = 1.6;
+
+/**
+ * How far along itself a ring is slid onto, in cutter radii.
+ *
+ * Square onto a ring two fifths of the cutter away takes the whole width of the
+ * cutter, however short the step; over a diameter of travel it takes six tenths,
+ * and over two diameters half — which the ring has to be cut that much longer for.
+ */
+const RUN_IN = 2;
 
 /** How far off the metal a drop beside it comes down, in mm. */
 const STAND_OFF = 0.5;
@@ -68,12 +80,17 @@ export class PieceChain {
    * @param options.radius, step, tolerance, params, direction as the operation has them
    * @param options.air loops (tool centre) along which the cutter only touches
    *   the metal of this piece, from the side where there is none
+   * @param options.cleared where the tool centre may stand with nothing under the
+   *   cutter at all, a pass before this operation having taken it off
    * @param options.stay where the tool centre may be at this depth
    * @param options.open ground already down to this depth, as a list of
    *   regions — each a set of loops of its own, since they may overlap
    * @param options.fly `{ loops, z }` — over `loops` the tool may cross at `z`
    * @param options.ceiling the height it may cross anywhere at
    * @param options.gap how far above metal a rapid down stops
+   * @param options.onSteepen called with the angle a ramp had to be steepened to
+   * @param options.onSlot called with the length, in mm, of a pass ramped into with
+   *   nothing cut beside it yet: the cutter's full width, whatever the stepover
    */
   constructor(cl, options) {
     Object.assign(this, options);
@@ -81,7 +98,10 @@ export class PieceChain {
     this.done = [];
     this.open = this.open.filter((loops) => loops.length > 0);
     this.boxed = this.open.flat().map((loop) => ({ loop, box: boxOf(loop) }));
-    this.rim = this.air?.length ? offsetLoops(this.air, STAND_OFF, this.tolerance) : [];
+    this.rim = [
+      ...(this.air?.length ? offsetLoops(this.air, STAND_OFF, this.tolerance) : []),
+      ...inside(this.cleared ?? [], this.tolerance),
+    ];
   }
 
   /**
@@ -123,8 +143,13 @@ export class PieceChain {
   pass(pass, next) {
     const { cl, z } = this;
     const leading = (pass.lead?.type ?? 'none') !== 'none' && (pass.lead?.radius ?? 0) > 0;
+    if (leading && this.leadInto(pass)) return true;
     const entry = leading ? null : this.entryTo(pass);
-    if (!entry) return this.rampInto(pass, next);
+    if (!entry) {
+      if (!this.rampInto(pass, next)) return false;
+      if (!leading) this.onSlot?.(lengthOf(pass.loop, pass.closed));
+      return true;
+    }
     if (entry.drop) this.goTo(entry.drop);
     // The start of the loop as chosen, and round from there. An open pass is
     // stepped onto square; a closed one a little along, so that the band it
@@ -135,6 +160,44 @@ export class PieceChain {
     if (pass.closed) cl.cut(path[0], path[1], z);
     return true;
   }
+
+  /**
+   * A finished wall, entered and left on its lead at the depth it is cut at.
+   *
+   * The passes beside it have been, so the tool comes down where its lead starts,
+   * or on the line of the pass beside it and a step across to there: the lead
+   * begins square to the wall, and that step is the same line drawn longer.
+   * Ramped into from the level above, as a pass on its own has to be, a wall was
+   * cut round twice at every level: once on the way down, and once.
+   *
+   * @returns false where the lead does not fit, or there is nowhere to come down
+   */
+  leadInto(pass) {
+    const { cl, z, leadRoom, tolerance } = this;
+    const loop = orderLoopForEntry(pass.loop, this.direction, pass.lead,
+      cl.count > 0 ? lastXY(cl) : null);
+    const lead = leadOnLoop(loop, resolveLead(pass.loop, pass.lead));
+    const on = leadInPoints(loop, lead);
+    // whoever cuts the pass without its lead is who counts it as left off
+    const room = leadRoom && { loops: leadRoom.loops };
+    const fits = (points) => leadFits(room, [...points.flat(), loop[0], loop[1]]);
+    if (!on.length || !fits(on)) return false;
+    // Come down on it only where it is open to the last hair: beside the line of
+    // the pass before, a twentieth off it, there is a sliver standing as tall as
+    // the level. That line itself is the better place, and as near.
+    const drop = this.isOpen(on[0], on[0], tolerance) ? on[0] : this.dropBeside(on[0], this.beside(pass));
+    if (!drop) return false;
+    this.goTo(drop);
+    for (const [x, y] of on) cl.cut(x, y, z, FEED.LEAD);
+    cl.cut(loop[0], loop[1], z, FEED.LEAD);
+    for (let i = 2; i < loop.length; i += 2) cl.cut(loop[i], loop[i + 1], z);
+    cl.cut(loop[0], loop[1], z);
+    if (fits(leadOutPoints(loop, lead))) emitLeadOut(cl, loop, z, lead);
+    return true;
+  }
+
+  /** The passes already cut that lie next to this one. */
+  beside(pass) { return this.done.filter((other) => Math.abs(other.k - pass.k) <= 1); }
 
   /**
    * How to get onto a pass at depth: from where the tool stands, or down through
@@ -148,13 +211,17 @@ export class PieceChain {
     const at = cl.count > 0 ? lastXY(cl) : null;
     const down = at && Math.abs(lastZ(cl) - z) < 1e-6;
     if (down) {
-      for (const path of this.startsFrom(pass, at)) {
-        const d = Math.hypot(path[0] - at[0], path[1] - at[1]);
-        if (d <= step * NEIGHBOUR && this.allowed(at, path)) return { path, drop: null };
+      // Beside it is a question about the nearest of its points, which is the start
+      // of the square step; how it is then stepped onto is another.
+      const paths = this.startsFrom(pass, at);
+      const [x, y] = paths[paths.length - 1];
+      if (Math.hypot(x - at[0], y - at[1]) <= step * NEIGHBOUR) {
+        const path = paths.find((one) => this.allowed(at, one) && this.staysInBand(pass, at, one));
+        if (path) return { path, drop: null };
       }
     }
     // Where it could start, each with the open ground nearest to it.
-    const beside = this.done.filter((other) => Math.abs(other.k - pass.k) <= 1);
+    const beside = this.beside(pass);
     let best = null;
     for (const p of startsOf(pass, step * 2)) {
       const drop = this.dropBeside(p, beside);
@@ -164,15 +231,32 @@ export class PieceChain {
       if (!best || cost < best.cost) best = { cost, p, drop };
     }
     if (!best) return null;
-    for (const path of this.startsFrom(pass, best.drop, best.p)) {
-      if (Math.hypot(path[0] - best.drop[0], path[1] - best.drop[1]) <= this.reach()
-        && this.allowed(best.drop, path)) return { path, drop: best.drop };
+    const { drop } = best;
+    for (const path of this.startsFrom(pass, drop, best.p)) {
+      if (Math.hypot(path[0] - drop[0], path[1] - drop[1]) <= this.reach()
+        && this.allowed(drop, path) && this.staysInBand(pass, drop, path)) return { path, drop };
     }
     return null;
   }
 
   /** The furthest a drop may be from the pass it is for, once it slides onto it. */
-  reach() { return Math.hypot(this.step * NEIGHBOUR + STAND_OFF, 4 * this.radius) + 1e-6; }
+  reach() { return Math.hypot(this.step * NEIGHBOUR + STAND_OFF, RUN_IN * this.radius) + 1e-6; }
+
+  /**
+   * Does the straight way from `from` onto the pass stay on the side of it that is
+   * cut? A little further along a ring may be round the corner of an island, and
+   * the way there across what the rings further in are for.
+   */
+  staysInBand(pass, from, path) {
+    if (!pass.closed) return true;
+    const side = pointInLoops([pass.loop], from[0], from[1]);
+    for (const t of [0.25, 0.5, 0.75]) {
+      const x = from[0] + (path[0] - from[0]) * t;
+      const y = from[1] + (path[1] - from[1]) * t;
+      if (pointInLoops([pass.loop], x, y) !== side && distanceToLoops([pass.loop], x, y) > SLACK) return false;
+    }
+    return true;
+  }
 
   /** The pass written from the start nearest `at`: slid onto, then square on. */
   startsFrom(pass, at, end = null) {
@@ -186,7 +270,7 @@ export class PieceChain {
       return [tail < head ? reversed(loop) : loop];
     }
     return [
-      orderLoopForEntry(pass.loop, this.direction, pass.lead, at, 4 * this.radius),
+      orderLoopForEntry(pass.loop, this.direction, pass.lead, at, RUN_IN * this.radius),
       orderLoopForEntry(pass.loop, this.direction, pass.lead, at, 1e-3),
     ];
   }
@@ -274,10 +358,10 @@ export class PieceChain {
 
   /**
    * Is the ground down to this depth under the whole of a cutter going straight
-   * from `a` to `b` (or standing at `a`)?
+   * from `a` to `b` (or standing at `a`)? All but `slack` of its edge, that is.
    */
-  isOpen(a, b = a) {
-    const half = Math.max(this.radius - 0.05, this.radius * 0.9);
+  isOpen(a, b = a, slack = 0.05) {
+    const half = Math.max(this.radius - slack, this.radius * 0.9);
     const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
     // Most of the ways asked about are not open, and a few points of the band
     // say so for a fraction of what working out its shape costs.
@@ -325,8 +409,14 @@ export class PieceChain {
       const here = lastZ(cl);
       const far = Math.hypot(to[0] - at[0], to[1] - at[1]);
       if (far < 1e-6 && Math.abs(here - z) < 1e-6) return;
-      const open = Math.abs(here - z) < 1e-6 && this.allowed(at, to) && this.isOpen(at, to);
-      if (open && far <= STAY_DOWN) { cl.cut(to[0], to[1], z, FEED.LEAD); return; }
+      // Open at this depth is open at whatever height above it the tool was left:
+      // coming down a level beside the pass it has just cut, it has nothing to climb.
+      // At feed the edge of the cutter may brush what stands a hair inside its reach,
+      // and at rapid it may not.
+      const atFeed = far <= STAY_DOWN && here - z < 1e-6;
+      const open = here > z - 1e-6 && this.allowed(at, to)
+        && this.isOpen(at, to, atFeed ? undefined : this.tolerance);
+      if (open && atFeed) { cl.cut(to[0], to[1], z, FEED.LEAD); return; }
       this.cross(at, to, open ? Math.min(z + gap, this.ceiling) : this.flyOver(at, to));
     }
     if (z + gap < lastZ(cl) - 1e-9) cl.rapid(to[0], to[1], z + gap);
@@ -387,6 +477,20 @@ export class PieceChain {
       pts, top, z, params.rampAngle ?? 0, { onSteepen: this.onSteepen });
     return true;
   }
+}
+
+/**
+ * `loops`, STAND_OFF further in — each piece as far as it has room for, so that a
+ * channel the width of the cutter that cleared it is still somewhere to come down.
+ */
+function inside(loops, tolerance) {
+  return unionWithHoles(loops).flatMap(({ outer, holes }) => {
+    for (const by of [STAND_OFF, STAND_OFF / 4]) {
+      const within = offsetLoops([outer, ...holes], -by, tolerance);
+      if (within.length) return within;
+    }
+    return [];
+  });
 }
 
 /**
@@ -465,6 +569,14 @@ function startsOf(pass, spacing) {
     owed -= length;
   }
   return out;
+}
+
+function lengthOf(path, closed) {
+  let length = 0;
+  for (let i = closed ? 0 : 2, k = closed ? path.length - 2 : 0; i < path.length; k = i, i += 2) {
+    length += Math.hypot(path[i] - path[k], path[i + 1] - path[k + 1]);
+  }
+  return length;
 }
 
 /** The most places round a ring a way in is looked for. */

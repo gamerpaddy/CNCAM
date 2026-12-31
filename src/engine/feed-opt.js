@@ -25,8 +25,14 @@
 //   * the feed moves in steps and holds each step for a cutter's width, so a
 //     G2/G3 arc is not shattered into a feed change every few millimetres
 //     (post/arcs.js breaks an arc at every event)
-//   * entries, rapids, holes, taps and anything that turns the work are left as
+//   * a way into the cut — a lead, a ramp, the step onto the next ring — is slowed
+//     like any other cut and never hurried
+//   * plunges, rapids, holes, taps and anything that turns the work are left as
 //     they are — see `refusal`
+//
+// A strategy may have set feeds of its own along the way: adaptive goes faster
+// where it planned a bite thin enough for it. That is this question answered from
+// the plan, and here it is answered from the metal, so those give way to these.
 
 import { MOVE_STRIDE, OP, FEED } from './cl.js';
 import { effectiveCutting } from './cutting.js';
@@ -58,12 +64,36 @@ export function refusal(cl, tool, moveLoad) {
   const d = cl.moves;
   for (let n = 0; n < cl.count; n++) if (d[n * MOVE_STRIDE] === OP.DRILL) return 'it contains hole cycles';
   const feeds = cl.events.filter((e) => e.type === 'feeds');
-  const first = feeds[0];
-  if (feeds.some((e) => e.cut !== first.cut || e.plunge !== first.plunge)) {
+  if (cl.feedOptimised) return 'its feeds are set from the cut already';
+  if (feeds.some((e) => e.plunge !== feeds[0].plunge)) {
     return 'it already changes its own feed part-way through';
   }
   if (cl.events.some((e) => e.type === 'thread' || e.type === 'tapping')) return 'it is feed-synchronised';
   return null;
+}
+
+/**
+ * The feed most of the cutting is done at, and the moves done at it.
+ *
+ * @param cutting indices of the moves that cut, in order
+ * @param at distance along the path at the start of each move
+ * @returns { feed, moves, several } — `several` when the program has others too
+ */
+function programmedFeed(cl, cutting, at) {
+  const events = cl.events.filter((e) => e.type === 'feeds').sort((a, b) => a.index - b.index);
+  const runs = new Map();       // feed → { length, moves }
+  let next = 0;
+  let feed = 0;
+  for (const i of cutting) {
+    while (next < events.length && events[next].index <= i) feed = events[next++].cut;
+    if (!runs.has(feed)) runs.set(feed, { length: 0, moves: [] });
+    const run = runs.get(feed);
+    run.length += at[i + 1] - at[i];
+    run.moves.push(i);
+  }
+  let best = null;
+  for (const [value, run] of runs) if (!best || run.length > best.length) best = { feed: value, ...run };
+  return { feed: best.feed, moves: best.moves, several: runs.size > 1 };
 }
 
 /**
@@ -90,9 +120,7 @@ export function optimiseFeeds(cl, moveLoad, {
 
   const base = effectiveCutting(op ?? {}, tool);
   const feeds0 = cl.events.find((e) => e.type === 'feeds');
-  const F0 = feeds0?.cut > 0 ? feeds0.cut : base.feedCut;
   const plunge = feeds0?.plunge ?? base.feedPlunge;
-  if (!(F0 > 0)) return { cl, changed: false, refused: 'it has no cutting feed', stats: null };
   const D = tool.diameter > 0 ? tool.diameter : 0;
   if (!(D > 0)) return { cl, changed: false, refused: 'the cutter has no diameter', stats: null };
 
@@ -110,16 +138,23 @@ export function optimiseFeeds(cl, moveLoad, {
     at[i + 1] = at[i] + len;
   }
 
-  // what the programmed feed is meant for
+  // the feed programmed, and what it is meant for
   const cutting = [];
   for (let i = 0; i < n; i++) if (kind[i] === 0 && width[i] > 1e-6) cutting.push(i);
   if (cutting.length === 0) return { cl, changed: false, refused: 'it takes no cut', stats: null };
+  const own = programmedFeed(cl, cutting, at);
+  const F0 = own.feed > 0 ? own.feed : base.feedCut;
+  if (!(F0 > 0)) return { cl, changed: false, refused: 'it has no cutting feed', stats: null };
   const percentile = (values, q) => {
     const s = [...values].sort((a, b) => a - b);
     return s[Math.min(s.length - 1, Math.floor(q * s.length))];
   };
-  const ae0 = nominalWidth > 0 ? nominalWidth : percentile(cutting.map((i) => width[i]), 0.5);
-  const ap0 = nominalDepth > 0 ? nominalDepth : percentile(cutting.map((i) => depth[i]).filter((v) => v > 0), 0.9) || 1;
+  // A strategy with several feeds means each of them for the bite it runs at, not
+  // for the one on the panel.
+  const widthMeant = own.several ? null : nominalWidth;
+  const depthMeant = own.several ? null : nominalDepth;
+  const ae0 = widthMeant > 0 ? widthMeant : percentile(own.moves.map((i) => width[i]), 0.5);
+  const ap0 = depthMeant > 0 ? depthMeant : percentile(own.moves.map((i) => depth[i]).filter((v) => v > 0), 0.9) || 1;
   const mat = materialOf(material);
   const thin0 = chipThinningFactor(ae0 / D);
 
@@ -127,23 +162,24 @@ export function optimiseFeeds(cl, moveLoad, {
   const want = new Float64Array(n).fill(1);
   // …and the most each may have: the machine's fastest feed, and the spindle's
   // power. A ceiling is never rounded across, whatever the steps are.
-  const cap = new Float64Array(n).fill(cfg.maxScale);
+  const fastest = Math.min(cfg.maxScale, machine?.maxFeed > 0 ? machine.maxFeed / F0 : Infinity);
+  const cap = new Float64Array(n).fill(Math.max(cfg.minScale, fastest));
+  const plunging = (i) => d[i * MOVE_STRIDE + 7] === FEED.PLUNGE;
   for (let i = 0; i < n; i++) {
-    if (kind[i] !== 0 || !(width[i] > 1e-6)) continue;
+    if (kind[i] > 1 || !(width[i] > 1e-6) || plunging(i)) continue;
     const ae = Math.min(width[i], D);
     const ap = Math.max(depth[i], 1e-3);
     // the chip: keep it as thick as the table means it to be at this width
     const chip = chipThinningFactor(ae / D) / thin0;
     // the removal rate: not more than the cut the feed was chosen for
     const rate = (ae0 * ap0) / (ae * ap);
-    let s = Math.min(chip, rate);
-    let ceiling = cfg.maxScale;
+    let s = Math.min(chip, rate, kind[i] === 0 ? Infinity : 1);
+    let ceiling = fastest;
     // power: the most the spindle can take at this width and depth
     if (machine?.spindlePower > 0) {
       const kwAtF0 = cuttingPowerKw({ ae, ap, feed: F0, material: mat.id });
       if (kwAtF0 > 0) ceiling = Math.min(ceiling, machine.spindlePower / kwAtF0);
     }
-    if (machine?.maxFeed > 0) ceiling = Math.min(ceiling, machine.maxFeed / F0);
     s = Math.min(s, ceiling);
     // the floor of the scale wins over a ceiling it cannot meet: below 40% a
     // feed is rubbing, and a cut that heavy wants a shallower pass, not a crawl

@@ -24,6 +24,7 @@ import './advanced.test.js';
 import './real-model.test.js';
 import './clear-drill.test.js';
 import './clear-plan.test.js';
+import './pocket.test.js';
 import './edge-ops.test.js';
 import './tool-geometry.test.js';
 import './turning.test.js';

@@ -196,7 +196,13 @@ the outline is chamfered from outside it and a hole from inside it. Top Z is the
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
 slightly wider chamfer than the last.
 
-**Z-level clearing cuts each piece of ground once.** The depth is shared out
+**Z-level clearing and pocketing cut their levels with the same code**
+(`strategies/clear-levels.js` `cutLevels`): each hands over its levels — a depth,
+where the tool centre is to go there, where it touches the part — and says where it
+may go besides. The ground is the whole of the difference between the two, so
+everything below holds for both.
+
+**Each piece of ground is cut once.** The depth is shared out
 evenly and every flat of the part gets a level of its own, and a level used to
 clear all of the ground it could reach whatever the levels beside it were about to
 do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
@@ -205,14 +211,19 @@ least area, and each one between two of those cuts only the ground the level bel
 leaves standing, after it, as an island entered from its side. Every column still
 comes down in steps no deeper than the stepdown and ends at the level it ended at
 before, so the surface left is the same one. Where the regions do not nest (rest
-machining, where ground opens out on the way down) every level is cut whole.
+machining, where ground opens out on the way down) every level is cut whole, but
+patches with nothing to do with one another are told apart first and each is cut
+from its top to its floor: the four corners a big cutter leaves in a pocket are
+three trips and not three at every level.
 Within a level `clear-chain.js` keeps the tool down: a pass waits for the
-neighbours that have to go before it and is otherwise taken nearest first, stepped
-onto from the pass beside it or from the air beside the billet, and ramped into
-only where there is no open ground to come down through. What counts as open is
-asked of the ground (the billet's outside, what the level below cleared, what
-earlier passes and earlier operations cut), and the tool centre is held out of the
-part and the clamps for every such move.
+neighbours that have to go before it and is otherwise taken nearest first, slid
+onto at a shallow angle from the pass beside it or stepped onto from the air beside
+the billet, and ramped into only where there is no open ground to come down
+through. What counts as open is asked of the ground (the billet's outside, what the
+level below cleared, what earlier passes and earlier operations cut), and the tool
+centre is held out of the part and the clamps for every such move. What *will* be
+cut does not count: a level's region says where it goes and not where it has been,
+and only the pieces already cut may be flown over low or come down into.
 
 With *Even out the load* on (`evenLoad`, which a new operation has and a saved one
 without it does not), the stepdown and stepover are read as the chip they make
@@ -229,8 +240,11 @@ down it continuously, a stepdown a turn at the most and no steeper than the ramp
 angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one
 is ramped into over its first stretch only and left at the end the next depth
 starts from. A pocket is cut to its floor, through whatever pockets open below it,
-before the tool crosses to the next (`pocket.js`). A zigzag facing pass comes on
-to the billet and leaves it clear of the edge, and in between turns round *on* it.
+before the tool crosses to the next (`pocket.js`). With finish passes it comes out to
+size: the levels cut its floors with nothing left on them, and the passes go round
+every wall where it ends — on the pocket's floor, and on each shelf above it. A
+zigzag facing pass comes on to the billet and leaves it clear of the edge, and in
+between turns round *on* it.
 
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
@@ -1311,7 +1325,10 @@ against its own idea of the answer.
   true })` records width and depth per CL move; the key is **absent** otherwise,
   because the frozen simulation hashes hash every key. The optimiser returns a
   *new* CL sharing the same moves with feed events. Ceilings are floored, never
-  rounded across. `fastestFeedOf` makes the machine checks read the events.
+  rounded across. `fastestFeedOf` makes the machine checks read the events. A lead,
+  a ramp or the step onto a ring is slowed like any cut and never hurried; a plunge
+  is left alone. Feeds a strategy set along the way from its plan (adaptive) give
+  way to the ones measured, scaled from the feed most of the cutting ran at.
 - **Running order** (`engine/order.js`). Two operations may swap only if neither
   reads earlier, they are not in the spot→drill→tap chain, neither is a
   through cut-out, and their cut footprints (a grid, tool radius grown) do not

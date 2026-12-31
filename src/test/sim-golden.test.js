@@ -15,7 +15,9 @@ const GOLDEN = {
   // what the lower of them leaves, and the passes of a level are joined at depth
   // (strategies/clear-plan.js, clear-chain.js). 204 seconds against 315, with the
   // final surface again the same to the last cell.
-  'mushroom roughing, flat': '6456bed9',
+  // And from '6456bed9': the tool slides from ring to ring instead of stepping over
+  // square (clear-chain.js). The same surface, to the last cell.
+  'mushroom roughing, flat': '45b08caf',
   // Re-frozen once, from 'f8ed20fb': the clock moved into engine/motion.js, which
   // times a move whole where this used to add up its pieces, and one total came
   // out different in its last digit (20.095488871114977 against ...11498). Every
@@ -33,7 +35,10 @@ const GOLDEN = {
   // depths (slot.js spiralDown), and a zigzag face turns round on the edge of the
   // billet. 289 seconds against 352; 20 cells of 60516 differ, by 0.001mm.
   'stepped part, facing then slot': 'f53599f5',
-  'pocket block, bull nose pocket': '7ba80d49',
+  // Re-frozen once, from '7ba80d49': a pocket cuts its levels the way Z-level
+  // clearing does (strategies/clear-levels.js). 152 cells of 60516 differ, by
+  // 0.001mm, and no rapid cuts into metal either way.
+  'pocket block, bull nose pocket': '54e6611a',
   'hand-written ramps and a rapid crash': '2af49d0b',
 };
 

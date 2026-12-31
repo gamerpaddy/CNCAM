@@ -197,6 +197,12 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
   };
   let prev = null;
   let maxCutZ = -Infinity;
+  // The chip itself, metal removed per mm of travel, over a millimetre of path at a
+  // time. `areas` above is the swath times the deepest cut anywhere in it, which is
+  // the same thing for a clearing pass and twenty times too much for a finishing one
+  // that skims a floor and a wall together.
+  const chips = [];
+  let window = { length: 0, volume: 0, at: null };
   const feeds = { cut: tool.feedCut, plunge: tool.feedPlunge };
   eachMove(cl, (op, x, y, z, i, j, k, feed, index) => {
     if (op === OP.DRILL) {
@@ -254,6 +260,12 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
       const { swath, depth, volume } = m.carve(ax, ay, z0, bx, by, z1, radius, profile);
       vol += volume;
       if (z1 > maxCutZ) maxCutZ = z1;
+      if (feed !== FEED.PLUNGE) {
+        window.length += Math.hypot(piece, z1 - z0);
+        window.volume += volume;
+        window.at = [+bx.toFixed(1), +by.toFixed(1), +z1.toFixed(1)];
+        if (window.length >= 1) { chips.push([window.volume / window.length, window.length, window.at]); window = { length: 0, volume: 0, at: null }; }
+      }
       if (descending || piece < 1e-9) continue;
       const w = Math.min(swath / piece, 2 * radius) / (2 * radius);
       if (feed === FEED.CUT) {
@@ -296,6 +308,14 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
   r.area99 = 0;
   for (const [a, l] of r.areas) { ac += l; if (ac >= 0.99 * at) { r.area99 = a; break; } }
   r.areaMax = r.areas.length ? r.areas[r.areas.length - 1][0] : 0;
+  const cut = chips.filter((c) => c[0] > 0.02).sort((a, b) => a[0] - b[0]);
+  const cutLength = cut.reduce((t, c) => t + c[1], 0);
+  let along = 0;
+  r.chip99 = 0;
+  for (const [a, l] of cut) { along += l; if (along >= 0.99 * cutLength) { r.chip99 = a; break; } }
+  r.chipMax = cut.length ? cut[cut.length - 1][0] : 0;
+  r.chipAt = cut.length ? cut[cut.length - 1][2] : null;
+  r.chips = cut;
   r.material = m;
   return r;
 }
@@ -315,8 +335,9 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
  *
  * @returns gouge (mm the deepest point is below the part), left50/left95/leftMax
  *   (mm standing over the points the pass is answerable for: those it brought
- *   within `near` of the surface), volume (mm³ over the whole part), and
- *   `distance`, the reading for every cell (NaN where there is none)
+ *   within `near` of the surface), volume (mm³ over the whole part), `through`
+ *   (mm³ in the openings that go right through it), and `distance`, the reading
+ *   for every cell (NaN where there is none)
  */
 export function compare(material, part, { near = Infinity } = {}) {
   const { width, height, cell, min, top } = material;
@@ -358,11 +379,35 @@ export function compare(material, part, { near = Infinity } = {}) {
       }
     }
   }
+  // Right through the part — a window, a slot, a hole — there is no surface to be
+  // above, and nothing left in it is what the surface says either.
+  let through = 0;
+  for (const k of enclosed(h, width, height)) through += Math.max(0, top[k] - part.bounds.min[2]) * material.area;
   over.sort((a, b) => a - b);
   const at = (q) => (over.length ? over[Math.min(over.length - 1, Math.floor(q * over.length))] : 0);
   return {
-    gouge, gougeAt, left50: at(0.5), left95: at(0.95), leftMax: at(1), leftAt, volume, distance, cells: over.length,
+    gouge, gougeAt, left50: at(0.5), left95: at(0.95), leftMax: at(1), leftAt, volume, through, distance, cells: over.length,
   };
+}
+
+/** The cells with no part under them that the part goes all the way round. */
+function enclosed(h, width, height) {
+  const outside = new Uint8Array(width * height);
+  const queue = [];
+  const reach = (k) => { if (h[k] < -1e8 && !outside[k]) { outside[k] = 1; queue.push(k); } };
+  for (let i = 0; i < width; i++) { reach(i); reach((height - 1) * width + i); }
+  for (let j = 0; j < height; j++) { reach(j * width); reach(j * width + width - 1); }
+  while (queue.length) {
+    const k = queue.pop();
+    const i = k % width;
+    if (i > 0) reach(k - 1);
+    if (i < width - 1) reach(k + 1);
+    if (k >= width) reach(k - width);
+    if (k < width * (height - 1)) reach(k + width);
+  }
+  const out = [];
+  for (let k = 0; k < h.length; k++) if (h[k] < -1e8 && !outside[k]) out.push(k);
+  return out;
 }
 
 /** Rise over run past which two neighbouring cells are a wall rather than a slope (80°). */

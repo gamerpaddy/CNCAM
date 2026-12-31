@@ -195,7 +195,8 @@ const RIM_CORNER = 20;
  * @param options.top how high the metal stands over a piece with no parent
  * @param options.chip the most a pass may take, width times depth, in mm²
  * @param options.deepest the most it may take in depth, in mm
- * @returns the pieces to leave out, as a Set
+ * @returns the pieces to leave out, as a Set — each also in the `spares` of the
+ *   piece that takes it
  */
 export function thinRims(pieces, {
   top, radius, step, tolerance, stock, chip, deepest,
@@ -230,10 +231,11 @@ export function thinRims(pieces, {
       if (depth > deepest + 1e-6 || depth * widthOf(next[0]) > chip + 1e-6) break;
       run.push(next[0]);
     }
-    for (const one of run.slice(0, -1)) {
-      out.add(one);
-    }
-    run[run.length - 1].parent = piece.parent;
+    if (run.length < 2) continue;
+    const last = run.pop();
+    for (const one of run) out.add(one);
+    last.parent = piece.parent;
+    last.spares = run;
   }
   return out;
 }

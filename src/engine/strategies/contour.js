@@ -1032,7 +1032,8 @@ export function finishLaps(topZ, bottomZ, flute) {
  */
 function arrive(cl, x, y, home) {
   const here = lastZ(cl);
-  if (here == null || !(here > home + 1e-9)) {
+  // CL data is single precision: a height read back is a hair off the one written
+  if (here == null || !(here > home + 1e-4)) {
     cl.rapid(x, y, home);
     return;
   }

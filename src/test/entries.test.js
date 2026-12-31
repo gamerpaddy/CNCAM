@@ -124,9 +124,9 @@ test('each pocket is finished on its own floor, not at Bottom Z', () => {
   // and were dropped without a word — the allowance left on every wall.
   const job = placed(makePocketBlock().mesh);
   const { cl, params } = generate('pocket', job, FLAT, { finishPasses: 1, stockToLeave: 0.3 });
-  // top of the block under a millimetre of stock, the pocket 6 deep, and the
-  // allowance left on its floor as on its walls
-  const floor = -1 - 6 + 0.3;
+  // top of the block under a millimetre of stock, the pocket 6 deep, and finished
+  // on its floor as on its walls
+  const floor = -1 - 6;
   const wall = 10 - FLAT.diameter / 2;
   let onWall = 0;
   for (let i = 0; i < cl.count; i++) {

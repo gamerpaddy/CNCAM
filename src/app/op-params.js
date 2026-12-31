@@ -381,7 +381,7 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'evenLoad', label: 'Even out the load', type: 'checkbox',
-        ops: ['clear2d'],
+        ops: ['pocket', 'clear2d'],
         hint: 'Stepdown and stepover are set for a full cut. Where there is less to take — a '
           + 'skim off the top, the thin rim of billet round the outside — go deeper or wider '
           + 'for the same chip: a rim to two diameters deep, a skim to three quarters of the '
@@ -495,10 +495,12 @@ export const OP_PARAM_GROUPS = [
         key: 'finishPasses', label: 'Finish passes', step: 1, min: 0, max: 20,
         ops: ['contour2d', 'clear2d', 'pocket', 'bore', 'turnBore'],
         hint: 'Extra wall passes at final depth, each taking off a share of the stock to leave',
-        hintFor: (op) => (op.type === 'turnBore'
-          ? 'Passes that follow the bore itself at its finished size, tapers and corner radii '
-            + 'included, and take off the stock to leave. A second one is a spring pass. 0 leaves it on'
-          : null),
+        hintFor: (op) => ({
+          turnBore: 'Passes that follow the bore itself at its finished size, tapers and corner radii '
+            + 'included, and take off the stock to leave. A second one is a spring pass. 0 leaves it on',
+          pocket: 'Passes round each pocket\'s walls, each taking off a share of the stock to leave. '
+            + 'With any of them the floors come out to size too; 0 leaves the stock on both',
+        }[op.type] ?? null),
         // Hidden when there is nothing for them to take off — but *not* when
         // some are still asked for. Taking the stock to leave back to zero used
         // to hide the field with a live value behind it, and the strategy then

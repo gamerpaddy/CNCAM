@@ -48,6 +48,7 @@ export const STRATEGY_DEFAULTS = {
     stepdownD: 0.5,
     stepover: 0.4,
     rampAngle: 3,
+    evenLoad: true,         // as for clear2d
     leadType: 'arc',
     depth: 'stock',
   },

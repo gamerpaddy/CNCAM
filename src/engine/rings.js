@@ -150,6 +150,9 @@ export function spinesOf(rings, radius, fine) {
     if (core.length === 0) return [];
     const next = rings[k + 1];
     if (next?.length) core = diffLoops(core, offsetNormalized(next, radius - tolerance, tolerance));
+    // Two cutters wide and no wider is one lap, which meets itself in the middle:
+    // concentricRings says so, and there is no ring further in to have missed it.
+    else if (offsetNormalized(ring, -(radius + 1e-3), tolerance).length === 0) return [];
     // the hair along a shared edge is not a spine
     const thick = core.length ? offsetNormalized(core, -MIN_SPINE / 2, tolerance) : [];
     return thick.length

@@ -440,13 +440,24 @@ test('an avoid region keeps the clearing path out of it', () => {
     },
     regions: { include: [], avoid },
   });
-  let worstX = Infinity;
+  // the region is grown by the tool radius, so cut centres stay 3mm clear of it —
+  // all the way along a move and not only where it ends, on both sides of the strip
+  let nearest = Infinity;
+  const sides = new Set();
+  let from = null;
   eachMove(cl, (op, x, y, z, i, j, k, feed) => {
-    if (op !== OP.LINE || feed === FEED.RAPID) return;
-    if (y > 0 && y < 40) worstX = Math.min(worstX, x);
+    if (from && op === OP.LINE && feed !== FEED.RAPID && Math.min(z, from[2]) < 10) {
+      const n = Math.ceil(Math.hypot(x - from[0], y - from[1])) || 1;
+      for (let s = 0; s <= n; s++) {
+        const [px, py] = [from[0] + ((x - from[0]) * s) / n, from[1] + ((y - from[1]) * s) / n];
+        nearest = Math.min(nearest, Math.hypot(Math.max(0 - px, 0, px - 15), Math.max(0 - py, 0, py - 40)));
+        if (py > 0 && py < 40) sides.add(px > 7.5);
+      }
+    }
+    from = [x, y, z];
   });
-  // the region is grown by the tool radius, so cut centres stay 3mm clear of x=15
-  assert.ok(worstX > 15 + 3 - 0.2, `cut reached x=${worstX}, expected to stay past 18`);
+  assert.ok(nearest > 3 - 0.2, `a cut comes to ${nearest.toFixed(2)}mm from the region, which is inside the ⌀6 cutter`);
+  assert.eq(sides.size, 2, 'and the billet is cleared on both sides of it');
 });
 
 test('an include region confines the path to itself', () => {

@@ -16,7 +16,7 @@ import { cuttingPowerKw } from '../doc/materials.js';
 import { createMachine } from '../doc/machines.js';
 import { buildGcode } from '../post/index.js';
 import { checkPost } from '../engine/backplot.js';
-import { makePocketBlock } from './fixtures.js';
+import { makePocketBlock, makeStepped } from './fixtures.js';
 
 const TOOL = {
   number: 1, type: 'flat', name: '6mm flat', diameter: 6, flutes: 2,
@@ -290,6 +290,65 @@ test('what it will not touch, it says why: holes, taps, lathe tools, other feeds
   const r = optimiseFeeds(holes, null, { tool: { ...TOOL, type: 'drill' } });
   assert.ok(!r.changed && r.cl === holes && r.refused);
   assert.ok(params);
+});
+
+/** The cutting feed each move of a program runs at. */
+function feedPerMove(cl) {
+  const events = cl.events.filter((e) => e.type === 'feeds').sort((a, b) => a.index - b.index);
+  const out = new Float64Array(cl.count);
+  for (let i = 0, k = 0, feed = 0; i < cl.count; i++) {
+    while (k < events.length && events[k].index <= i) feed = events[k++].cut;
+    out[i] = feed;
+  }
+  return out;
+}
+
+test('a way into the cut is slowed where it is heavy, and never hurried', () => {
+  const { cl, params } = pocketProgram({ stepover: 0.2 });
+  const { kind, width, depth } = simulate(cl).moveLoad[0];
+  const load = { kind, width: Float32Array.from(width), depth: Float32Array.from(depth) };
+  // one lead with twice the metal the operation is set for, and one with a sliver
+  const leads = [];
+  for (let i = 0; i < cl.count; i++) {
+    if (kind[i] === 1 && cl.moves[i * MOVE_STRIDE + 7] !== FEED.PLUNGE) leads.push(i);
+  }
+  assert.ok(leads.length > 2, `the pocket has ${leads.length} moves on its way in`);
+  leads.forEach((i, n) => { load.width[i] = n % 2 ? 0.1 : 5.8; load.depth[i] = n % 2 ? 0.5 : 8; });
+  const r = optimiseFeeds(cl, load, { op: { params }, tool: TOOL, material: 'aluminium', machine: createMachine({ kind: 'mill' }), nominalWidth: 1.2, nominalDepth: 4 });
+  assert.ok(r.changed);
+  const feeds = feedPerMove(r.cl);
+  for (const i of leads) assert.ok(feeds[i] <= TOOL.feedCut + 1e-6, `a lead at ${feeds[i].toFixed(0)}, programmed ${TOOL.feedCut}`);
+  assert.ok(feeds[leads[0]] < 0.7 * TOOL.feedCut, `the heavy one goes in at ${feeds[leads[0]].toFixed(0)}`);
+});
+
+test('feeds adaptive set from its plan give way to feeds set from the metal', () => {
+  const { mesh } = makeStepped({ base: 40, top: 20, baseHeight: 8, topHeight: 12 });
+  const params = {
+    ...defaultParamsFor('adaptive', { stock: STOCK, tool: TOOL }), topZ: 20, bottomZ: 0, clearanceHeight: 30, stepdown: 8,
+  };
+  const cl = generateToolpath({ type: 'adaptive', name: 'a', tool: TOOL, mesh, stock: STOCK, params });
+  const own = new Set(cl.events.filter((e) => e.type === 'feeds').map((e) => e.cut));
+  assert.ok(own.size > 1, `adaptive runs at ${own.size} feeds of its own`);
+  const load = simulate(cl).moveLoad[0];
+  assert.eq(refusal(cl, TOOL, load), null, 'which is no reason to refuse it');
+  const r = optimiseFeeds(cl, load, { op: { params }, tool: TOOL, material: 'aluminium', machine: createMachine({ kind: 'mill' }), nominalWidth: 1.2, nominalDepth: 8 });
+  assert.ok(r.changed && own.has(r.stats.programmed), `measured from the feed it mostly ran at, ${r.stats.programmed}`);
+  // the most metal a minute, over all but the last hundredth of the way
+  const rate = (program) => {
+    const feeds = feedPerMove(program);
+    const rows = [];
+    let from = null;
+    eachMove(program, (op, x, y, z, i, j, k, feed, index) => {
+      if (from && load.kind[index] === 0) rows.push([load.width[index] * load.depth[index] * feeds[index], Math.hypot(x - from[0], y - from[1])]);
+      from = [x, y];
+    });
+    rows.sort((a, b) => b[0] - a[0]);
+    let left = 0.01 * rows.reduce((sum, row) => sum + row[1], 0);
+    return rows.find((row) => (left -= row[1]) < 0)[0];
+  };
+  assert.ok(rate(r.cl) <= rate(cl) * 1.02, `${(rate(r.cl) / 1000).toFixed(1)} against ${(rate(cl) / 1000).toFixed(1)}cm³/min at the heaviest`);
+  // once is enough: what comes back is not measured and set again
+  assert.ok(/already/.test(refusal(r.cl, TOOL, load)));
 });
 
 test('a path whose every cut is the nominal one comes back unchanged', () => {
