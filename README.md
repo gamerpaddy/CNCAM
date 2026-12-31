@@ -420,6 +420,10 @@ were never meant to receive.
 node src/test/node-run.js
 ```
 
+Each file runs in a process of its own, as many at once as there are cores, so
+the whole suite is about three minutes on four. `node src/test/node-run.js
+adaptive rest` runs only the files with those in their name.
+
 The ones that need a browser live at `/test.html` on the running server.
 
 And one more pass that neither of those can make: the app itself, driven through

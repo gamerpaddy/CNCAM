@@ -1163,6 +1163,12 @@ belongs to two triangles cannot have such a crack and is not touched at all.
 browser, at `/test.html` on the dev server. Both hosts run the same list from
 `src/test/all.js`, so a new test file goes there or it runs nowhere.
 
+On the command line every file has a process of its own and one runs per core;
+in the browser they share a page and run in a row. So a test file may not lean
+on another having run first, and one that sets a global puts it back — the
+command line will not notice, and the browser will. `--serial` runs them on the
+command line the way the browser does, for telling the two apart.
+
 ## Layout
 
 ```
