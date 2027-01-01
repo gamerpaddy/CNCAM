@@ -224,6 +224,19 @@ test('a coarser cusp is never more to cut, whatever the roughing left', () => {
   assert.ok(lengths[0] < once * 1.25, `${lengths[0].toFixed(0)}mm where ${once.toFixed(0)} would be all of it`);
 });
 
+test('a flat cutter goes round what stands at each height, not round the foot of the part', () => {
+  const cone = makeRevolved([[0, 0], [20, 0], [8, 12], [0, 12]], 90);
+  for (const roughed of [true, false]) {
+    const levels = lengthByLevel(job(cone, FLAT, { roughed }).cl);
+    assert.ok(levels.length > 8, `${levels.length} levels`);
+    for (const [z, length] of levels) {
+      if (z > 11.9) continue;
+      const round = 2 * Math.PI * (20 - z + 3);      // the cone at that height, and the cutter's radius
+      assert.ok(Math.abs(length - round) < 0.06 * round + 2, `${length.toFixed(1)}mm round at Z${z}, and it is ${round.toFixed(1)} there`);
+    }
+  }
+});
+
 test('a waterline saved before it knew of a cusp is stepped down evenly, as it was', () => {
   const { cl } = job(makeRamp(40, 40, 20), BALL, { over: { cuspHeight: undefined, stepdown: 0.5 } });
   const zs = lengthByLevel(cl).map(([z]) => z);

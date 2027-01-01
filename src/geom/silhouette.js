@@ -144,12 +144,15 @@ function isFeature(loop, { minArea, cleanDistance }) {
 }
 
 /**
- * Top-down accumulator. Call `down(z)` with strictly decreasing z; each call
- * returns the silhouette of all material at or above that z.
+ * Top-down accumulator. Call `down(z)` with decreasing z; each call returns the
+ * silhouette of all material at or above that z.
  *
  * Triangles are swept with an active list keyed on their z extents, so the
  * total work is proportional to triangle/band incidences rather than
- * triangles × levels.
+ * triangles × levels. Asked for a height above the last one it starts again from
+ * the top, which costs the sweep over: what it had gathered by then is the shadow
+ * of the last height, and a caller that looked at the foot of a part before its
+ * top was handed the widest outline there is for every level of it.
  */
 export class SilhouetteStack {
   constructor(mesh, { tolerance = 0.01 } = {}) {
@@ -176,8 +179,6 @@ export class SilhouetteStack {
     }
     this.crack = hasOpenEdges(mesh)
       ? Math.min(this.cleanDistance, 2e-5 + 4 * reach * FLOAT32_EPSILON) : 0;
-    this.accumulated = [];
-    this.top = Infinity;
 
     // triangles sorted by zMax descending, so descending bands consume them in order
     const { positions, indices } = mesh;
@@ -197,6 +198,12 @@ export class SilhouetteStack {
     }
     tris.sort((p, q) => q.zMax - p.zMax);
     this.tris = tris;
+    this.restart();
+  }
+
+  restart() {
+    this.accumulated = [];
+    this.top = Infinity;
     this.cursor = 0;    // next triangle not yet activated
     this.active = [];   // triangles overlapping the bands seen so far
   }
@@ -235,6 +242,7 @@ export class SilhouetteStack {
   /** Silhouette of everything above a tool tip at `z`, as normalized loops. */
   down(z) {
     const zLow = z + this.epsilon;
+    if (zLow > this.top) this.restart();
     const zHigh = this.top;
     // activate triangles that reach into this band
     while (this.cursor < this.tris.length && this.tris[this.cursor].zMax >= zLow) {

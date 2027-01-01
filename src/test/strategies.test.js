@@ -168,6 +168,34 @@ test('a flat pass leaves the allowance on the floor, not the part', () => {
   assert.ok(!left.some((z) => Math.abs(z - 12) < 1e-6), 'and nothing lands on it');
 });
 
+// A clearing pass keeps its allowance under the cutter as well as beside it, so a level
+// that lands *on* a floor, or anywhere within the allowance above it, is walled off from
+// it. It used to count as clearing it, and round numbers land there all the time: a
+// floor half way down a plate, a stepdown of half the plate, 0.3 to leave, and five
+// millimetres stood on every floor of the part. Bottom Z set to the floor of a pocket,
+// which is the obvious thing to set it to, left a whole stepdown there.
+test('a floor that a level lands on is cleared to the allowance, not left standing', () => {
+  const mesh = makeMilled([rectLoop(0, 0, 80, 60)], 10, [
+    { loops: [rectLoop(-1, -1, 30, 61)], floor: 5 }, { loops: [rectLoop(40, 15, 70, 45, 6)], floor: 5 },
+  ]);
+  const stock = { min: [-2, -2, 0], max: [82, 62, 10] };
+  const tool = { ...TOOL, type: 'flat', diameter: 8 };
+  for (const type of ['clear2d', 'adaptive', 'pocket']) {
+    for (const bottomZ of [0, 5]) {
+      const params = {
+        topZ: 10, bottomZ, stepdown: 5, stockToLeave: 0.3, stepover: 0.4, engagement: 0.2, rampAngle: 5,
+        tolerance: 0.01, clearanceHeight: 20, finishPasses: 0,
+      };
+      const cl = generateToolpath({ type, name: type, tool, mesh, stock, params });
+      const sim = simulateRemoval({ stock, ops: [{ cl, tool }], maxCells: 20000 });
+      const at = (x, y) => sim.final[Math.round((y - sim.origin[1]) / sim.cellSize) * sim.width
+        + Math.round((x - sim.origin[0]) / sim.cellSize)];
+      if (type !== 'pocket') assert.close(at(15, 30), 5.3, 1e-3, `${type} to Z${bottomZ}: the step`);
+      assert.close(at(55, 30), 5.3, 1e-3, `${type} to Z${bottomZ}: the pocket`);
+    }
+  }
+});
+
 // The property the two tests above are instances of, and the one that was
 // false: asking for a *tighter* allowance must never leave more stock standing.
 // It used to break at exactly zero, where the promise was read as no promise —

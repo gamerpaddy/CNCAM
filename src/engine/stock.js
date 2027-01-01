@@ -401,10 +401,12 @@ export function depthRefusal(params, levels) {
  * a part with a great many faces is a pass the user may not want.
  */
 export function depthLevelsFor(params, mesh, tool = null) {
-  const on = params.flatPasses !== false;
+  const on = params.flatPasses !== false && !!mesh;
   const radius = tool?.diameter > 0 ? tool.diameter / 2 : 0;
+  // what the part stands on is a level face as well, and no floor
+  const foot = on ? computeBounds(mesh.positions).min[2] : 0;
   return depthPasses(params.topZ, params.bottomZ, params.stepdown, {
-    flats: on && mesh ? flatLevels(mesh) : null,
+    flats: on ? flatLevels(mesh).filter(({ z }) => z > foot + 2e-3) : null,
     flatGap: (params.flatPassGap ?? DEFAULT_FLAT_GAP * 100) / 100,
     // …and what the pass says it leaves everywhere else, which is a second and
     // stricter answer to the same question. `flatGap` is a share of the
@@ -536,7 +538,6 @@ export function withFlatLevels(depths, topZ, stepdown, {
   // for nothing at all. A tighter allowance must never leave more stock behind
   // than a looser one, and at the tightest of all the floor is cut to size.
   const gap = Math.max(1e-4, stepdown * Math.max(0, flatGap));
-  const tol = Math.max(1e-4, Math.min(gap, leaves));
   const bottomZ = depths[depths.length - 1];
   const levels = [...depths];
   const added = [];
@@ -559,10 +560,11 @@ export function withFlatLevels(depths, topZ, stepdown, {
   // silhouette walls the cutter out.
   //
   // The two ends of the cut are not flats to machine: at `topZ` there is
-  // nothing above to take off, and `bottomZ` is already a pass.
+  // nothing above to take off, and `bottomZ` is already a pass — which clears a
+  // floor there to size, and with an allowance cannot, like any other level.
   const wanted = flats
     .map((f) => (typeof f === 'number' ? { z: f, area: Infinity } : f))
-    .filter((f) => f.z > bottomZ + 1e-3 && f.z < topZ - 1e-3)
+    .filter((f) => f.z + leaves > bottomZ + 1e-3 && f.z < topZ - 1e-3)
     .filter((f) => f.area >= minFlatArea || !!reached?.(f))
     .sort((p, q) => q.z - p.z);
 
@@ -580,10 +582,12 @@ export function withFlatLevels(depths, topZ, stepdown, {
       run.last = flat.z;
       continue;
     }
-    // Served by a pass sitting on the flat or close enough above it — where
-    // "close enough" is the allowance, because that is what the floor is
-    // allowed to be left with.
-    const served = levels.some((z) => z > flat.z - 1e-6 && z - flat.z <= tol + 1e-6);
+    // Served by a pass at the height this floor's own would have: the allowance above
+    // it. One any lower is inside the skin a clearing pass keeps under the cutter as it
+    // does beside it, and takes nothing off the floor at all — the whole stepdown stood
+    // on every floor the even levels happened to land on, which on a part drawn in
+    // round numbers is most of them. And one any higher leaves more than was asked for.
+    const served = levels.some((z) => Math.abs(z - flat.z - leaves) <= 1e-4);
     run = null;
     if (served) continue;
     // The pass goes at the flat *plus the allowance*, not on the flat itself.
