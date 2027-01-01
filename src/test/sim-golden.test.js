@@ -38,7 +38,10 @@ const GOLDEN = {
   // Re-frozen once, from '7ba80d49': a pocket cuts its levels the way Z-level
   // clearing does (strategies/clear-levels.js). 152 cells of 60516 differ, by
   // 0.001mm, and no rapid cuts into metal either way.
-  'pocket block, bull nose pocket': '54e6611a',
+  // And from '54e6611a': what a pass is taken to have cleared beside it stops where the
+  // cutter is no longer flat (clear-levels.js `sweptBeside`), and a rapid over such
+  // ground goes as much higher. 160 cells differ, by 0.001mm; no rapid cuts into metal.
+  'pocket block, bull nose pocket': '18bbc24c',
   'hand-written ramps and a rapid crash': '2af49d0b',
 };
 

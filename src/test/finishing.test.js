@@ -6,8 +6,11 @@ import { loopArea } from '../geom/clipper.js';
 import { buildHeightmap, buildToolKernel, dropCutter, clearanceProfile } from '../geom/heightmap.js';
 import { createDropCutter } from '../geom/drop-cutter.js';
 import { buildFaces, faceFootprint } from '../geom/faces.js';
-import { pointInLoops } from '../geom/inside.js';
-import { makeBox, makeMushroom, makePocketBlock, makeStepped, makeRamp } from './fixtures.js';
+import { pointInLoops, distanceToLoops } from '../geom/inside.js';
+import { fixtureLoops } from '../engine/fixtures.js';
+import {
+  makeBox, makeMushroom, makePocketBlock, makeStepped, makeRamp, makeMilled, rectLoop, circleLoop,
+} from './fixtures.js';
 import { profileSteps } from '../engine/strategies/waterline.js';
 
 const TOOL = { number: 1, diameter: 6, type: 'flat', spindleRpm: 10000, feedCut: 800, feedPlunge: 300 };
@@ -346,21 +349,30 @@ const MUSHROOM_PARAMS = {
 };
 
 test('a finishing raster stops climbing to clearance at every break', () => {
-  const { mesh } = makeMushroom();
+  // a plate with nine holes in it, each of them wider than the cutter
+  const holes = [10, 25, 40].flatMap((x) => [10, 25, 40].map((y) => ({ loops: [circleLoop(x, y, 4)], floor: 0 })));
+  const mesh = makeMilled([rectLoop(0, 0, 50, 50)], 10, holes);
   const run = (linkDistance) => generateToolpath({
     type: 'parallel3d', name: 'finish', tool: BALL, mesh,
-    stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 15] },
-    params: { ...MUSHROOM_PARAMS, linkDistance },
+    stock: { kind: 'box', min: [0, 0, 0], max: [50, 50, 10] },
+    params: { ...MUSHROOM_PARAMS, topZ: 10, linkDistance },
   });
   const never = lifts(run(0), 25);
   const linked = lifts(run(null), 25);
-  // A precondition, not the claim: the mushroom has to break enough for
-  // linking to be worth measuring. The number came down from 24 when the
-  // raster started sampling adaptively — the old fixed stride stopped short
-  // of the end of each row and left a fragment there that broke on its own.
+  // A precondition, not the claim: the plate has to break enough for linking to be
+  // worth measuring.
   assert.ok(never.toClearance > 10, `the shape has breaks to link: ${never.toClearance}`);
   assert.ok(linked.toClearance * 4 < never.toClearance,
     `expected far fewer full retracts, got ${linked.toClearance} of ${never.toClearance}`);
+});
+
+test('told to come up at every break, a raster still turns round at the end of a row with the cutter down', () => {
+  const cl = generateToolpath({
+    type: 'parallel3d', name: 'finish', tool: BALL, mesh: makeBox(40, 40, 10),
+    stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] },
+    params: { ...MUSHROOM_PARAMS, topZ: 10, linkDistance: 0 },
+  });
+  assert.eq(lifts(cl, 25).toClearance, 1, 'only the last one, home');
 });
 
 // The link is only worth having if it cannot gouge, and the hop is the half the
@@ -395,12 +407,60 @@ test('a region-excluded gap is never driven across', () => {
     params: { ...MUSHROOM_PARAMS, linkDistance: 50 },
     regions: { include: [], avoid: [[0, 18, 40, 18, 40, 22, 0, 22]] },
   });
+  // the whole cutter, and not its axis alone — round the end of the band it may go
+  const r = BALL.diameter / 2;
   let inside = 0;
   eachMove(cl, (op, x, y, z) => {
     if (op !== OP.LINE) return;          // rapids cross it at clearance, legally
-    if (y > 18 && y < 22 && z < 24) inside++;
+    const out = Math.hypot(Math.max(0 - x, 0, x - 40), Math.max(18 - y, 0, y - 22));
+    if (out < r - 2 * MUSHROOM_PARAMS.tolerance && z < 24) inside++;
   });
   assert.eq(inside, 0, 'no cutting move crosses the avoided band');
+});
+
+// The rows that meet a clamp end on its edge, and where that edge bends the line from
+// the end of one to the start of the next cuts the corner off it. Coarse rows, a round
+// clamp and a corner of a square one: measured up to 3.8mm in, and that one at rapid.
+test('the step over from row to row goes round a clamp, never across its corner', () => {
+  const tool = { ...TOOL, type: 'flat', diameter: 6 };
+  const r = tool.diameter / 2;
+  const clamps = [
+    { kind: 'cylinder', center: [20, 15], diameter: 12 },
+    { kind: 'box', center: [0, 30], size: [20, 14], rotationDeg: 30 },
+  ];
+  for (const [angleDeg, stepover] of [[0, 0.8], [90, 0.8], [37, 0.5]]) {
+    for (const type of ['parallel3d', 'scallop']) {
+      const cl = generateToolpath({
+        type, name: 'finish', tool: type === 'scallop' ? { ...tool, type: 'ball' } : tool, mesh: makeBox(40, 40, 10),
+        stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] },
+        params: {
+          topZ: 10, bottomZ: 0, stepover, clearanceHeight: 30, stockToLeave: 0, tolerance: 0.01,
+          pattern: 'zigzag', angleDeg, entryGap: 1, linkDistance: 30,
+        },
+        regions: { include: [], avoid: fixtureLoops(clamps) },
+      });
+      let worst = 0;
+      let cut = 0;
+      let at = null;
+      eachMove(cl, (op, x, y, z) => {
+        if (at && op !== OP.RAPID) cut += Math.hypot(x - at[0], y - at[1]);
+        if (at && Math.min(z, at[2]) < 29) {
+          const steps = Math.max(1, Math.ceil(Math.hypot(x - at[0], y - at[1]) / 0.1));
+          for (let n = 0; n <= steps; n++) {
+            const px = at[0] + ((x - at[0]) * n) / steps;
+            const py = at[1] + ((y - at[1]) * n) / steps;
+            for (const loop of fixtureLoops(clamps)) {
+              const out = pointInLoops([loop], px, py) ? 0 : distanceToLoops([loop], px, py);
+              worst = Math.max(worst, r - out);
+            }
+          }
+        }
+        at = [x, y, z];
+      });
+      assert.ok(cut > 200, `${type} at ${angleDeg} cut something: ${cut.toFixed(0)}mm`);
+      assert.ok(worst < 0.03, `${type} at ${angleDeg}° went ${worst.toFixed(3)}mm into a clamp`);
+    }
+  }
 });
 
 // --- faces & regions ---

@@ -240,7 +240,7 @@ test('and where every stretch left out costs a retract and a re-entry, it cuts t
   const block = makeBox(40, 40, 10);
   const stock = { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] };
   const patches = [];
-  for (let x = 3; x < 30; x += 9) for (let y = 3; y < 30; y += 9) patches.push([x, y, x + 8, y, x + 8, y + 8, x, y + 8]);
+  for (let x = 1; x < 30; x += 9) for (let y = 1; y < 30; y += 9) patches.push([x, y, x + 8, y, x + 8, y + 8, x, y + 8]);
   const regions = { include: [], avoid: [], cleared: [{ z: 10, loops: patches }], edgePaths: [] };
   const over = { topZ: 10, clearanceHeight: 20 };
   const params = { ...FINISH_PARAMS, ...over };

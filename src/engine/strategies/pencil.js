@@ -24,7 +24,7 @@ import { createDropCutter } from '../../geom/drop-cutter.js';
 import { thin, tracePaths } from '../../geom/skeleton.js';
 import { prepareFinish, emitOrdered } from './parallel3d.js';
 import { heldOff } from './surface-passes.js';
-import { regionRefusal } from '../regions.js';
+import { regionsActive } from '../regions.js';
 
 /**
  * Runs of cells put back together where a branch broke them.
@@ -67,7 +67,8 @@ function joinedRuns(runs, spur) {
     if (run.cells.length > spur) return true;
     const a = meeting(run.cells[0], run).length;
     const b = meeting(run.cells[run.cells.length - 1], run).length;
-    return a > 0 && b > 0;
+    // one by itself is no spur but a crease hardly longer than the band is wide
+    return (a > 0) === (b > 0) && run.cells.length > 1;
   });
   file();
   const heading = (cells, from, step) => {
@@ -150,7 +151,6 @@ export function generatePencil({
     return cl.finish();
   }
   const surf = new Float32Array(nx * ny).fill(-Infinity);
-  const tip = new Float32Array(nx * ny).fill(-Infinity);
   const inside = new Uint8Array(nx * ny);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
@@ -158,15 +158,20 @@ export function generatePencil({
       const y = y0 + j * g;
       const k = j * nx + i;
       surf[k] = surfaceAt(x, y);
-      if (!Number.isFinite(surf[k])) continue;
-      tip[k] = reference(x, y);
       // may the pencil be here at all — the window, the regions, the boundary
-      inside[k] = probe(x, y)[2] === null ? 0 : 1;
+      if (Number.isFinite(surf[k])) inside[k] = probe(x, y)[2] === null ? 0 : 1;
     }
   }
   // what is left: the lowest the reference ball's underside gets to at each cell,
-  // over every position it can take that covers it
+  // over every position it can take that covers it — the ones past the edge of the
+  // part among them, where it comes down round the rim of a slope. Kept on the part,
+  // it left a crease all round the foot of a plain dome.
   const reach = Math.ceil(R / g);
+  const wide = nx + 2 * reach;
+  const tip = new Float32Array(wide * (ny + 2 * reach));
+  for (let j = 0, k = 0; j < ny + 2 * reach; j++) {
+    for (let i = 0; i < wide; i++, k++) tip[k] = reference(x0 + (i - reach) * g, y0 + (j - reach) * g);
+  }
   const rise = [];            // [di, dj, height of the ball above its own tip]
   for (let dj = -reach; dj <= reach; dj++) {
     for (let di = -reach; di <= reach; di++) {
@@ -174,24 +179,80 @@ export function generatePencil({
       if (d <= R) rise.push(di, dj, R - Math.sqrt(R * R - d * d));
     }
   }
+  /**
+   * How much lower the ball gets over cell (i, j) between the places it was tried at than
+   * at the best of them, (di, dj) cells off: the bottom of the bowl through that place and
+   * the eight round it. On a slope of 60 degrees the places alone are out by as much as a
+   * real crease of a tenth of a millimetre, and every steep plain face had one.
+   *
+   * Only where the way the ball rides is smooth there. Where it bends upwards it is in a
+   * corner, which is what is being looked for, and against a wall it jumps to the top of it.
+   */
+  const between = (i, j, di, dj) => {
+    if (Math.max(Math.abs(di), Math.abs(dj)) >= reach) return 0;
+    const at = (j + reach + dj) * wide + i + reach + di;
+    const t = (a, b) => tip[at + b * wide + a];
+    for (const [a, b] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+      if (!(t(a, b) + t(-a, -b) - 2 * t(0, 0) <= 0.2 * g * (a * a + b * b))) return 0;
+    }
+    const f = (a, b) => {
+      const d = ((di + a) ** 2 + (dj + b) ** 2) * g * g;
+      return d >= R * R ? NaN : t(a, b) + R - Math.sqrt(R * R - d);
+    };
+    const mid = f(0, 0);
+    const fx = (f(1, 0) - f(-1, 0)) / 2;
+    const fy = (f(0, 1) - f(0, -1)) / 2;
+    const xx = f(1, 0) - 2 * mid + f(-1, 0);
+    const yy = f(0, 1) - 2 * mid + f(0, -1);
+    const xy = (f(1, 1) - f(-1, 1) - f(1, -1) + f(-1, -1)) / 4;
+    const det = xx * yy - xy * xy;
+    if (!(xx > 0) || !(det > 1e-12)) return 0;
+    const dx = (xy * fy - yy * fx) / det;
+    const dy = (xy * fx - xx * fy) / det;
+    return Math.max(Math.abs(dx), Math.abs(dy)) <= 1 ? -(fx * dx + fy * dy) / 2 : 0;
+  };
+  /**
+   * The same by trying places closer together, where the bowl is no answer: a face so
+   * steep that the ball touches it near its own equator. Exact, and thirty times the
+   * work, so it is asked only where what seems to be left could be the spacing's doing.
+   */
+  const closer = (i, j, di, dj, height) => {
+    const x = x0 + i * g;
+    const y = y0 + j * g;
+    let [bx, by, best] = [di * g, dj * g, height];
+    for (let stride = g / 2; stride > g / 20; stride /= 2) {
+      const [cx, cy] = [bx, by];
+      for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+        const ox = cx + a * stride;
+        const oy = cy + b * stride;
+        const d = ox * ox + oy * oy;
+        if (d >= R * R) continue;
+        const z = reference(x + ox, y + oy) + R - Math.sqrt(R * R - d);
+        if (z < best && z > -Infinity) { best = z; bx = ox; by = oy; }
+      }
+    }
+    return height - best;
+  };
   const residue = new Float32Array(nx * ny);
   let peak = 0;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = j * nx + i;
-      if (!inside[k] || !Number.isFinite(surf[k])) continue;
+      if (!inside[k]) continue;
       let envelope = Infinity;
+      let best = -1;
       for (let n = 0; n < rise.length; n += 3) {
-        const ii = i + rise[n];
-        const jj = j + rise[n + 1];
-        if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
-        const t = tip[jj * nx + ii];
-        if (t === -Infinity) continue;
-        const z = t + rise[n + 2];
-        if (z < envelope) envelope = z;
+        const z = tip[(j + reach + rise[n + 1]) * wide + i + reach + rise[n]] + rise[n + 2];
+        if (z < envelope && z > -Infinity) { envelope = z; best = n; }
       }
-      const left = envelope - surf[k];
-      if (Number.isFinite(envelope) && left > 0) {
+      if (best < 0) continue;
+      let left = envelope - surf[k];
+      if (left >= minResidual) {
+        const less = left - between(i, j, rise[best], rise[best + 1]);
+        left = less >= minResidual && left < g / 2
+          ? Math.min(less, left - closer(i, j, rise[best], rise[best + 1], envelope)) : less;
+      }
+      if (left > 0) {
         residue[k] = left;
         if (left > peak) peak = left;
       }
@@ -199,7 +260,8 @@ export function generatePencil({
   }
   if (peak < minResidual) {
     cl.warn(`pencil finishing found nothing to clean: a ⌀${refDiameter} cutter leaves no more than `
-      + `${peak.toFixed(3)}mm anywhere on this part`);
+      + `${peak.toFixed(3)}mm anywhere ${regionsActive(regions)
+        ? 'the Regions tab, the clamps and the passes before it leave it to go' : 'on this part'}`);
     return cl.finish();
   }
 
@@ -235,10 +297,10 @@ export function generatePencil({
   const heightAt = (x, y) => { const z = probe(x, y)[2]; return z === null ? Infinity : z; };
   /** Less of a bend than this (about 9 degrees) is one facet of a curve meeting the next. */
   const BEND = 0.15;
-  const settle = (qx, qy, ux, uy) => {
+  const settle = (qx, qy, ux, uy, within = search) => {
     let centre = g / 2;
     let from = -1;
-    let to = Math.ceil(search / (g / 2));
+    let to = Math.ceil(within / (g / 2));
     let found = false;
     for (let stride = g / 2; ; stride /= 4) {
       const z = [];
@@ -273,13 +335,18 @@ export function generatePencil({
     const z = heightAt(x, y);
     return z <= from + r / 2 ? z : null;
   };
-  const minLength = tool.diameter;
-  const paths = [];
+  const creased = (x, y) => {
+    const i0 = Math.round((x - x0) / g);
+    const j0 = Math.round((y - y0) / g);
+    const n = Math.ceil((1.45 * r) / g);
+    for (let j = Math.max(0, j0 - n); j <= Math.min(ny - 1, j0 + n); j++) {
+      for (let i = Math.max(0, i0 - n); i <= Math.min(nx - 1, i0 + n); i++) if (band[j * nx + i]) return true;
+    }
+    return false;
+  };
+  // --- every place the cutter settles at, whichever way it was come by ---
+  const places = [];          // [x, y, z, the way off the steeper face, …]
   for (const run of runs) {
-    // a crease shorter than the cutter is a speck, not a corner
-    if (run.length * g < minLength) continue;
-    // each side's line, in the stretches it holds together over
-    const sides = [[], []];
     for (let n = 0; n < run.length; n++) {
       // which way the crease runs here, over a few cells of it: from one cell to
       // the next it only ever runs in eighths of a turn
@@ -292,33 +359,125 @@ export function generatePencil({
       const x = x0 + run[n][0] * g;
       const y = y0 + run[n][1] * g;
       const highest = surf[run[n][1] * nx + run[n][0]] + stockToLeave + r;
-      const settled = [settle(x, y, ux, uy), settle(x, y, -ux, -uy)];
-      // one corner seen from both sides is one corner
-      if (settled[0] && settled[1] && settled[0][5] + settled[1][5] < g) settled[1] = null;
-      settled.forEach((p, side) => {
-        if (!p || !(p[2] <= highest)) return;
-        const pieces = sides[side];
-        const line = pieces[pieces.length - 1];
-        const last = line?.[line.length - 1];
-        if (last && Math.hypot(p[0] - last[0], p[1] - last[1]) <= 4 * g) line.push(p);
-        else pieces.push([p]);
-      });
-    }
-    for (const settled of sides.flat()) {
-      for (const path of heldOff(settled, hair, floorAt)) {
-        let long = 0;
-        for (let n = 1; n < path.length; n++) long += Math.hypot(path[n][0] - path[n - 1][0], path[n][1] - path[n - 1][1]);
-        if (long >= minLength / 2) paths.push(path);
-      }
+      for (const p of [settle(x, y, ux, uy), settle(x, y, -ux, -uy)]) if (p && p[2] <= highest) places.push(p);
     }
   }
 
+  /**
+   * The places put in order: from one to the nearest ahead, the straightest way on.
+   *
+   * Not in the order of the cells they were settled from. The thinned line has a spur at
+   * every bump of the band and is in pieces where they branch, so that order went back
+   * over itself — once more round a quarter of a plain round pocket.
+   */
+  const cells = new Map();
+  const cellOf = (v) => Math.floor(v / g);
+  places.forEach((p, n) => {
+    const key = `${cellOf(p[0])},${cellOf(p[1])}`;
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(n);
+  });
+  const of = new Int32Array(places.length);    // the line a place went to, from 1
+  let now = 0;
+  const around = (p, within, visit) => {
+    const n = Math.ceil(within / g);
+    for (let j = -n; j <= n; j++) {
+      for (let i = -n; i <= n; i++) {
+        for (const k of cells.get(`${cellOf(p[0]) + i},${cellOf(p[1]) + j}`) ?? []) {
+          const d = Math.hypot(places[k][0] - p[0], places[k][1] - p[1]);
+          if (d <= within && Math.abs(places[k][2] - p[2]) <= Math.max(3 * d, hair)) visit(k, d);
+        }
+      }
+    }
+  };
+  const take = (p) => around(p, 0.6 * g, (k) => { of[k] ||= now; });
+  /** Which way a line is going at its end, over the last few cells of it. */
+  const headed = (line) => {
+    const end = line[line.length - 1];
+    for (let n = line.length - 2; n >= 0; n--) {
+      const len = Math.hypot(end[0] - line[n][0], end[1] - line[n][1]);
+      if (len >= 2 * g || (n === 0 && len > 1e-6)) return [(end[0] - line[n][0]) / len, (end[1] - line[n][1]) / len];
+    }
+    return null;
+  };
+  const gather = (line) => {
+    for (;;) {
+      const end = line[line.length - 1];
+      const way = headed(line);
+      let next = -1;
+      let least = Infinity;
+      around(end, 4 * g, (k, d) => {
+        if (of[k] || d < 1e-9) return;
+        const on = way ? ((places[k][0] - end[0]) * way[0] + (places[k][1] - end[1]) * way[1]) / d : 1;
+        // round a corner it may go, back it may not; over a gap only straight on
+        if (on < (d > 2 * g ? 0.8 : -0.2)) return;
+        const cost = d * (2 - on);
+        if (cost < least) { least = cost; next = k; }
+      });
+      if (next < 0) return;
+      line.push(places[next]);
+      take(places[next]);
+    }
+  };
+  /**
+   * On from the end of a line to the end of the crease it is in.
+   *
+   * Thinning takes half the width of the band off its ends as it does off its sides:
+   * about the radius of this cutter, at either end of every crease that runs out at an
+   * edge of the part. A round cutter is down in the corner only where its axis is, so
+   * the foot of an open step kept that much of what the bigger cutter had left.
+   */
+  const onward = (line) => {
+    let stride = g / 2;
+    for (let gone = 0; gone < R + g && stride > 0.02;) {
+      const end = line[line.length - 1];
+      const way = headed(line);
+      if (!way) return;
+      const [ux, uy] = way;
+      const x = end[0] + ux * stride;
+      const y = end[1] + uy * stride;
+      // the same corner, no more than a cell to either side, with the part under it still
+      // and the way there neither up a wall nor down one
+      const p = settle(x + uy * g, y - ux * g, -uy, ux, 2 * g) ?? settle(x - uy * g, y + ux * g, uy, -ux, 2 * g);
+      if (p && Math.hypot(p[0] - x, p[1] - y) <= g && Math.abs(p[2] - end[2]) <= 3 * stride
+        && p[2] <= surfaceAt(p[0], p[1]) + stockToLeave + r && creased(p[0], p[1])) {
+        line.push(p);
+        gone += stride;
+        // up to another line, or round to where this one began
+        let met = line.slice(0, -12).some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.6 * g && Math.abs(p[2] - q[2]) < r / 2);
+        around(p, 0.6 * g, (k) => { met ||= of[k] !== now && of[k] > 0; });
+        if (met) return;
+      } else stride /= 2;
+    }
+  };
+  const lengthOf = (line) => {
+    let long = 0;
+    for (let n = 1; n < line.length; n++) long += Math.hypot(line[n][0] - line[n - 1][0], line[n][1] - line[n - 1][1]);
+    return long;
+  };
+  const paths = [];
+  for (let n = 0; n < places.length; n++) {
+    if (of[n]) continue;
+    now++;
+    const line = [places[n]];
+    take(places[n]);
+    for (let end = 0; end < 2; end++) {
+      gather(line);
+      line.reverse();
+    }
+    for (let end = 0; end < 2; end++) {
+      onward(line);
+      line.reverse();
+    }
+    // a crease shorter than the cutter is a speck, not a corner
+    if (lengthOf(line) < tool.diameter) continue;
+    for (const path of heldOff(line, hair, floorAt)) if (lengthOf(path) >= r) paths.push(path);
+  }
+
   if (paths.length === 0) {
-    const why = regionRefusal(regions, r, tolerance);
-    cl.warn(why
-      ? `pencil finishing produced no passes — ${why}`
-      : 'pencil finishing found creases but the cutter cannot be set into any of them — '
-        + 'check Top Z and Bottom Z');
+    // the creases are on ground it may cut, so no region is to blame
+    cl.warn(`pencil finishing found creases, but a ⌀${tool.diameter} cutter does not get down into any of them — `
+      + 'a smaller one may; otherwise check Top Z and Bottom Z');
     return cl.finish();
   }
   cl.info(`${paths.length} crease${paths.length === 1 ? '' : 's'} traced, the worst leaving `

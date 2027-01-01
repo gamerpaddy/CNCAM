@@ -24,15 +24,26 @@ import {
 } from './clear-plan.js';
 import { PieceChain, frameRound } from './clear-chain.js';
 import { entryGapOf } from '../heights.js';
-import { fluteLengthOf, radiusAt } from '../tool-geometry.js';
+import { clearanceProfile, fluteLengthOf, radiusAt } from '../tool-geometry.js';
 
 /** The widest bite a shallow level is taken at, in cutter diameters. */
 const WIDEST_BITE = 0.75;
 
+/** How far the ground between two rings is from both of them at a corner, in spacings: half one on the straight. */
+const CORNERED = 0.75;
+/**
+ * A cutter is flat as far out as it has come up no more than this, mm, and where stock
+ * is left on the part no more than this much of it: what is taken off the one later is
+ * taken off the other.
+ */
+const FLAT_ENOUGH = 0.02;
+const FLAT_ENOUGH_OF_ALLOWANCE = 0.5;
+
 /**
  * Cut `levels`, each `{ z, region, keepout }`: a depth, where the tool centre is
  * to go there, and where it touches the part. Shallowest first, none of them
- * empty. Those that cut anything come back marked `cut`.
+ * empty. Those that cut anything come back marked `cut`, and with `ridge`: how high
+ * metal still stands over their depth where the cutter is not flat.
  *
  * @param options.top how high the metal stands before any of it
  * @param options.outer the tool centre's line round the billet, where the cutter
@@ -63,6 +74,16 @@ export function cutLevels(cl, levels, options) {
   // that far apart leave between them is spinesOf's business.
   const chip = step * Math.max(0, params.stepdown ?? 0);
   const tip = Math.min(r, radiusAt(tool, 0));
+  // How far to the side of its line a pass may be taken to have cleared the ground.
+  // A flat cutter's whole radius. Beside the line of any other the metal stands as
+  // high as the cutter curves up there, and at the edge of a ball that is its radius:
+  // a pocket two cutters wide, gone round once, had a ridge two millimetres high down
+  // the middle of it behind a ⌀4 ball, and the next level was rapided down into that.
+  // So it is as far as rings that far apart leave anyway, where two of them turn a
+  // corner, or as far as the cutter is flat.
+  const under = clearanceProfile(tool);
+  const flat = radiusAt(tool, Math.max(FLAT_ENOUGH, FLAT_ENOUGH_OF_ALLOWANCE * (params.stockToLeave ?? 0)));
+  const sweptBeside = (bite) => Math.min(r, Math.max(CORNERED * bite, flat));
   const widest = Math.max(step, Math.min(WIDEST_BITE * tool.diameter, 1.9 * tip));
   const biteAt = (depth) => (params.evenLoad && depth > 1e-6
     ? Math.max(step, Math.min(widest, chip / depth)) : step);
@@ -131,7 +152,7 @@ export function cutLevels(cl, levels, options) {
         ], avoid),
       });
     }
-    return { loops: flown.get(level).loops, z: Math.min(ceiling, level.z + gap) };
+    return { loops: flown.get(level).loops, z: Math.min(ceiling, level.z + (level.ridge ?? 0) + gap) };
   };
   let lastCut = null;             // the last whole level that cut anything
   let running = null;
@@ -156,12 +177,13 @@ export function cutLevels(cl, levels, options) {
       running = level;
       over = lastCut;
     }
-    const zAbove = over ? over.z : top;
-    const bite = biteAt(zAbove - z);
+    const bite = biteAt((over ? over.z : top) - z);
+    const zAbove = over ? over.z + (over.ridge ?? 0) : top;
     // Spaced to divide the band rather than stepped off its edges — see
     // engine/rings.js for what the remainder costs when they are not.
-    const rings = concentricRings(loops, bite, tolerance, r);
-    const spines = bite > r + 1e-9 ? spinesOf(rings, r, tolerance) : null;
+    const beside = sweptBeside(bite);
+    const rings = concentricRings(loops, bite, tolerance, beside);
+    const spines = bite > beside + 1e-9 ? spinesOf(rings, beside, tolerance) : null;
     // A rest pass's region is bounded by what earlier passes cleared as well as
     // by the part and the billet, and the outermost ring along *that* edge is
     // tangent to the stock — a lap that cuts nothing, like the one along the
@@ -201,6 +223,7 @@ export function cutLevels(cl, levels, options) {
       top: zStart,
       radius: r,
       floor: tip,
+      nose: under(r),
       step: bite,
       tolerance,
       params,
@@ -227,6 +250,7 @@ export function cutLevels(cl, levels, options) {
       piece.cut = true;
       level.cut = true;
       for (const one of [piece, ...(piece.spares ?? [])]) {
+        one.level.ridge = Math.max(one.level.ridge ?? 0, under(beside));
         taken.set(one.level, [...(taken.get(one.level) ?? []), ...one.loops]);
       }
     }
@@ -303,7 +327,11 @@ function cutApart(cl, levels, patches, options) {
     if (cutLevels(cl, next, {
       ...options, top: standingTop(regions, first.region, first.keepout, tool.diameter / 2, first.z, top),
     })) any = true;
-    for (const level of next) if (level.cut) level.of.cut = true;
+    for (const level of next) {
+      if (!level.cut) continue;
+      level.of.cut = true;
+      level.of.ridge = Math.max(level.of.ridge ?? 0, level.ridge);
+    }
   }
   return any;
 }

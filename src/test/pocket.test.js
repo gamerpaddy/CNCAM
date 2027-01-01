@@ -258,3 +258,40 @@ test('nothing left standing is crossed as if it had been cut', () => {
     }
   }
 });
+
+// A ring clears the ground inside it where the cutter is flat, and a ball is flat
+// nowhere. Gone round once, a pocket two cutters wide keeps a ridge down the middle as
+// high as the ball's radius, and the next level was rapided down into that.
+test('a round cutter leaves no ridge between its passes for the next level to run into', () => {
+  const stock = { kind: 'box', min: [0, 0, 0], max: [60, 30, 12] };
+  for (const [name, cutter] of [
+    ['ball', { type: 'ball' }], ['bull', { type: 'bull', cornerRadius: 1 }], ['flat', { type: 'flat' }],
+  ]) {
+    const tool = {
+      number: 1, diameter: 4, flutes: 2, fluteLength: 14, spindleRpm: 12000, feedCut: 600, feedPlunge: 200, ...cutter,
+    };
+    for (const wide of [6.5, 7.2, 8, 9]) {
+      const mesh = makeMilled([rectLoop(0, 0, 60, 30)], 12, [{ loops: [rectLoop(10, 10, 50, 10 + wide, 2)], floor: 4 }]);
+      for (const type of ['pocket', 'clear2d']) {
+        const cl = generateToolpath({
+          type, name: type, tool, mesh, stock,
+          params: {
+            topZ: 12, bottomZ: 4, stepdown: 2, stepover: 0.5, stockToLeave: 0, tolerance: 0.01,
+            rampAngle: 5, clearanceHeight: 22, finishPasses: 0, leadType: 'none',
+          },
+        });
+        const sim = simulateRemoval({ stock, ops: [{ cl, tool }], maxCells: 120000 });
+        assert.eq(sim.rapidCut.count, 0, `${name}, ${type}, ${wide}mm wide: ${sim.rapidCut.depth.toFixed(2)}mm deep at rapid`);
+        let ridge = 0;
+        for (let y = 12; y <= 8 + wide; y += sim.cellSize) {
+          for (let x = 14; x <= 46; x += sim.cellSize) {
+            const k = Math.round((y - sim.origin[1]) / sim.cellSize) * sim.width + Math.round((x - sim.origin[0]) / sim.cellSize);
+            ridge = Math.max(ridge, sim.final[k] - 4);
+          }
+        }
+        // half a stepover out from its line a ball is 0.27mm up
+        assert.ok(ridge < 0.6, `${name}, ${type}, ${wide}mm wide: ${ridge.toFixed(2)}mm left standing on the floor`);
+      }
+    }
+  }
+});

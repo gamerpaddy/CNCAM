@@ -111,7 +111,7 @@ export function generatePocket({
   });
   // What the levels cleared, for where the finish passes may come down.
   const ground = new Ground({ stock, topZ: entryTop });
-  for (const level of cutting) if (level.cut) ground.cut(offsetLoops(level.region, r, tolerance), level.z);
+  for (const level of cutting) if (level.cut) ground.cut(offsetLoops(level.region, r, tolerance), level.z + level.ridge);
   // The passes above may have left the tool standing low, and what follows
   // arrives from the crossing plane and knows nothing of the ground they emptied.
   if (cutAnything && (lastZ(cl) ?? ceiling) < ceiling - 1e-9) cl.rapid(...lastXY(cl), ceiling);

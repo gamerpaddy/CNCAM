@@ -77,6 +77,8 @@ export class PieceChain {
    *   where nothing at this depth has been cut yet
    * @param options.area the loops of the piece, which a helical entry stays inside
    * @param options.floor the cutter's radius at its tip, where it cuts the floor
+   * @param options.nose how far above its tip it is as wide as that radius says: 0
+   *   for a flat one, and what is open by the width of any other is open from there up
    * @param options.radius, step, tolerance, params, direction as the operation has them
    * @param options.air loops (tool centre) along which the cutter only touches
    *   the metal of this piece, from the side where there is none
@@ -399,9 +401,15 @@ export class PieceChain {
    * gap above this level's floor when all of the way is open at this depth, a
    * gap above the level before where the way is over ground that one cleared,
    * and over everything otherwise. Straight up, straight across, straight down.
+   *
+   * A gap above the floor for a flat cutter. Two passes of a ball a diameter apart
+   * have opened all there is between them by its width, and between them stands a
+   * ridge as high as its radius: 0.7mm of it was rapided through with a ⌀4. So the
+   * way is above the nose of any other, and so is where it comes down at feed from,
+   * unless that is on the line of a pass, where the cutter itself has been.
    */
   goTo(to) {
-    const { cl, z, gap } = this;
+    const { cl, z, gap, nose = 0 } = this;
     const at = cl.count > 0 ? lastXY(cl) : null;
     if (!at) {
       cl.rapid(to[0], to[1], this.ceiling);
@@ -417,10 +425,21 @@ export class PieceChain {
       const open = here > z - 1e-6 && this.allowed(at, to)
         && this.isOpen(at, to, atFeed ? undefined : this.tolerance);
       if (open && atFeed) { cl.cut(to[0], to[1], z, FEED.LEAD); return; }
-      this.cross(at, to, open ? Math.min(z + gap, this.ceiling) : this.flyOver(at, to));
+      this.cross(at, to, open ? Math.min(z + nose + gap, this.ceiling) : this.flyOver(at, to));
     }
-    if (z + gap < lastZ(cl) - 1e-9) cl.rapid(to[0], to[1], z + gap);
+    const low = z + gap + (nose > 0 && !this.onLine(to) ? nose : 0);
+    if (low < lastZ(cl) - 1e-9) cl.rapid(to[0], to[1], low);
     cl.cut(to[0], to[1], z, FEED.PLUNGE);
+  }
+
+  /** Is (x, y) on the line of a pass cut here? */
+  onLine([x, y]) {
+    return this.done.some((pass) => {
+      pass.box ??= grownBox(boxOf(pass.loop), this.radius);
+      const b = pass.box;
+      return x > b[0] && x < b[2] && y > b[1] && y < b[3]
+        && nearestOnPath(x, y, pass.loop, pass.closed).d < 1e-3;
+    });
   }
 
   /** How high to cross from `a` to `b` when the ground between is not known to be down to here. */

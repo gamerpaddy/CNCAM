@@ -198,7 +198,7 @@ export function generateClear({
     leadRoom: (level) => (leading ? roomFor(level.keepout) : null),
     onSteepen,
   });
-  for (const level of levels) if (level.cut) ground.cut(offsetLoops(level.region, r, tolerance), level.z);
+  for (const level of levels) if (level.cut) ground.cut(offsetLoops(level.region, r, tolerance), level.z + level.ridge);
   // The links above may have left the tool standing low, and what follows —
   // finish passes, then whatever the next operation is — arrives from clearance
   // or the crossing plane and knows nothing of the ground this level emptied.

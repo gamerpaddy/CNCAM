@@ -78,14 +78,16 @@ export function regionRefusal(regions, radius = 0, tolerance = 0.01) {
     return 'the faces picked to machine have no footprint at all — pick a surface '
       + 'rather than an edge, or clear the picks to machine the whole part';
   }
-  const before = hasAny(regions.cleared) ? ', or the passes before it have cleared that already' : '';
+  // Behind a roughing pass that is the likely reason, and the one nobody has to act on
+  const before = hasAny(regions.cleared)
+    ? 'the passes before it may have cleared already all that this cutter gets to, or else ' : '';
   if (hasAny(regions.include)) {
-    return 'it is also restricted to the faces picked on the Regions tab, which may '
-      + `leave it nothing to do at these heights${before}`;
+    return `${before}it is ${before ? '' : 'also '}restricted to the faces picked on the Regions tab, which may `
+      + 'leave it nothing to do at these heights';
   }
   if (hasAny(regions.avoid)) {
-    return 'the keep-outs on the Regions tab — and any clamps in the setup — may be '
-      + `covering all of it${before}`;
+    return `${before}the keep-outs on the Regions tab — and any clamps in the setup — may be `
+      + 'covering all of it';
   }
   return 'the passes before it have already cleared all that this cutter gets to';
 }

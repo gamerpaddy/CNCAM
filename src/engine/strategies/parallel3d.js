@@ -35,7 +35,7 @@ import { flatLevels } from '../../geom/mesh.js';
 import {
   applyRegionsToArea, regionsActive, regionRefusal, clearedProbe,
 } from '../regions.js';
-import { pointInLoops } from '../../geom/inside.js';
+import { pointInLoops, segmentInLoops, wayWithin } from '../../geom/inside.js';
 import { applyCutting } from '../cutting.js';
 import { standingStock, missedPlaces, noteMissed } from '../standing.js';
 import {
@@ -429,6 +429,9 @@ export function prepareFinish({
      * further is not cut through but ridden over — see planLink.
      */
     sag: tolerance / 2,
+    // Where the tool may be at all below clearance: what the clamps and the regions to be
+    // left alone leave of the window, or null where there are none.
+    allowed: limited ? insideArea : null,
     /**
      * The height this pass may cut at a place, or null where it may not cut at
      * all — the same question `probe` answers for the pass itself.
@@ -608,6 +611,9 @@ export function generateParallel3d({
     reach: Math.max(r, 4 * step, 1.5 * every * step), skip: Math.max(1, every), oneWay, along: (p) => p[0] * cos + p[1] * sin,
   });
   if (params.angleAuto && paths.length) cl.info(`the raster runs at ${degrees}\u00b0: the quickest way over this surface`);
+  // On to the row beside is the raster itself and no break in it: told to come up at
+  // every break, it still turns round at the end of a row with the cutter down.
+  context.link = { ...link, maxDistance: Math.max(link.maxDistance, 1.5 * Math.max(1, every) * step) };
   const state = { cutting: false, at: null, gap: false };
   for (const path of paths) {
     // the first row of a field, where it starts beside a wall
@@ -1187,6 +1193,7 @@ function emitPoint(cl, p, state, { clearance, feedPlane = null, link = null }) {
     } else if (plan?.kind === 'hop') {
       // just over whatever is in the way, and no further
       cl.rapid(state.at[0], state.at[1], plan.z);
+      for (const [x, y] of plan.via) cl.rapid(x, y, plan.z);
       cl.rapid(p[0], p[1], plan.z);
       cl.cut(p[0], p[1], p[2], FEED.PLUNGE);
     } else {
@@ -1231,53 +1238,84 @@ function emitPoint(cl, p, state, { clearance, feedPlane = null, link = null }) {
  * instead costs a handful of cutting moves, cuts nothing that is not being
  * finished, and never leaves the material.
  *
- * @returns { kind: 'cut' } | { kind: 'ride', points } | { kind: 'hop', z }
+ * None of it may be over a clamp or a region to be left alone. The rows that meet one
+ * stop at its edge, and where the edge bends the straight line from the end of one row
+ * to the start of the next cuts the corner off it: 3.8mm into a clamp, at rapid, on a
+ * coarse raster beside one. The way is then along the edge, where that is a short way
+ * round, and over the top at clearance where it is not.
+ *
+ * @returns { kind: 'cut' } | { kind: 'ride', points } | { kind: 'hop', z, via }
  *   | null to retract
  */
 function planLink(from, to, link, clearance) {
   if (!link || !from || !(link.maxDistance > 0)) return null;
-  const dx = to[0] - from[0];
-  const dy = to[1] - from[1];
-  const dz = to[2] - from[2];
-  const distance = Math.hypot(dx, dy);
+  const distance = Math.hypot(to[0] - from[0], to[1] - from[1]);
   if (!(distance <= link.maxDistance)) return null;
+  let via = [];
+  if (link.allowed && distance > 1e-9
+    && !segmentInLoops(link.allowed, from[0], from[1], to[0], to[1], link.tolerance)) {
+    via = wayWithin(link.allowed, from[0], from[1], to[0], to[1], link.maxDistance);
+    if (!via) return null;
+  }
+  const legs = legsOf(from, via, to);
+  const length = legs.reduce((sum, leg) => sum + leg.length, 0);
 
   let peak = -Infinity;      // highest ground under the link, absolutely
   let clears = true;         // …and does the straight move stay above all of it
   // …to within what the path is chorded to anyway — see `sag` at the call site
   const sag = Math.max(1e-6, link.sag ?? 0);
   // as close together on the way down a wall as along a floor
-  const steps = Math.max(2, Math.ceil(distance / link.probeStep), Math.min(400, Math.ceil(Math.abs(dz) / 0.1)));
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const under = link.surfaceAt(from[0] + dx * t, from[1] + dy * t);
-    if (under > peak) peak = under;
-    if (under > from[2] + dz * t + sag) clears = false;
+  const steps = Math.max(2, Math.ceil(length / link.probeStep), Math.min(400, Math.ceil(Math.abs(to[2] - from[2]) / 0.1)));
+  for (const leg of legs) {
+    const count = Math.max(1, Math.ceil(length > 0 ? (steps * leg.length) / length : steps));
+    for (let i = 0; i <= count; i++) {
+      const t = i / count;
+      const under = link.surfaceAt(leg.a[0] + (leg.b[0] - leg.a[0]) * t, leg.a[1] + (leg.b[1] - leg.a[1]) * t);
+      if (under > peak) peak = under;
+      if (under > leg.a[2] + (leg.b[2] - leg.a[2]) * t + sag) clears = false;
+    }
   }
-  if (clears) return { kind: 'cut' };
-  if (!Number.isFinite(peak)) return { kind: 'cut' };
+  if (clears || !Number.isFinite(peak)) {
+    return via.length ? { kind: 'ride', points: legs.slice(1).map((leg) => leg.a) } : { kind: 'cut' };
+  }
 
   // Nothing between the two ends stands above the higher of them, so the tool
   // does not have to come out of the cut to get across — it only has to stop
   // pretending the surface is a straight line.
   if (peak <= Math.max(from[2], to[2]) + sag) {
-    const points = ridePath(from, to, link, steps);
+    const points = ridePath(legs, link, length / steps);
     if (points) return { kind: 'ride', points };
   }
 
-  const z = Math.max(peak, standingOver(from, to, peak, link)) + link.entryGap;
+  const z = Math.max(peak, standingOver(legs, peak, link)) + link.entryGap;
   // above clearance there is nothing to be gained: that *is* the retract
-  return z < clearance - 1e-9 ? { kind: 'hop', z } : null;
+  return z < clearance - 1e-9 ? { kind: 'hop', z, via } : null;
+}
+
+/** The straight pieces of a way, its height going evenly from the one end to the other. */
+function legsOf(from, via, to) {
+  const plan = [from, ...via, to];
+  const so = [0];
+  for (let n = 1; n < plan.length; n++) so.push(so[n - 1] + Math.hypot(plan[n][0] - plan[n - 1][0], plan[n][1] - plan[n - 1][1]));
+  const whole = so[so.length - 1];
+  const at = (n) => [plan[n][0], plan[n][1], n === 0 || !(whole > 0) ? from[2] : from[2] + ((to[2] - from[2]) * so[n]) / whole];
+  const legs = [];
+  for (let n = 1; n < plan.length; n++) {
+    legs.push({ a: at(n - 1), b: n === plan.length - 1 ? to : at(n), length: so[n] - so[n - 1] });
+  }
+  return legs;
 }
 
 /** How high the metal stands anywhere under the cutter on the way across, if over `peak`. */
-function standingOver(from, to, peak, { standingAt, standsTo = -Infinity, reach }) {
+function standingOver(legs, peak, { standingAt, standsTo = -Infinity, reach }) {
   if (!(standsTo > peak)) return peak;
-  const steps = Math.max(1, Math.ceil(Math.hypot(to[0] - from[0], to[1] - from[1]) / (reach / 2)));
   let most = peak;
-  for (let i = 0; i <= steps && most < standsTo; i++) {
-    const t = i / steps;
-    most = Math.max(most, standingAt(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t));
+  for (const { a, b, length } of legs) {
+    const steps = Math.max(1, Math.ceil(length / (reach / 2)));
+    for (let i = 0; i <= steps && most < standsTo; i++) {
+      const t = i / steps;
+      most = Math.max(most, standingAt(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t));
+    }
   }
   return most;
 }
@@ -1292,22 +1330,25 @@ function standingOver(from, to, peak, { standingAt, standsTo = -Infinity, reach 
  * avoided region all come back null, so a ride never wanders off the ground the
  * pass itself would cut.
  */
-function ridePath(from, to, link, steps) {
+function ridePath(legs, link, stride) {
   if (!link.cuttableAt) return null;
   const points = [];
   let blocked = false;
-  const dx = to[0] - from[0];
-  const dy = to[1] - from[1];
-  const length = Math.hypot(dx, dy);
-  if (length < 1e-9) return points;
-  walkLine((s) => {
-    const x = from[0] + (dx * s) / length;
-    const y = from[1] + (dy * s) / length;
-    return [x, y, link.cuttableAt(x, y), false];
-  }, length, { coarse: Math.max(link.probeStep, length / steps), fine: Math.max(0.02, link.tolerance), tolerance: link.tolerance },
-  (p) => { if (p[2] === null) blocked = true; else points.push(p); });
+  for (const { a, b, length } of legs) {
+    if (length < 1e-9) continue;
+    const before = points.length;
+    walkLine((s) => {
+      const x = a[0] + ((b[0] - a[0]) * s) / length;
+      const y = a[1] + ((b[1] - a[1]) * s) / length;
+      return [x, y, link.cuttableAt(x, y), false];
+    }, length, { coarse: Math.max(link.probeStep, stride), fine: Math.max(0.02, link.tolerance), tolerance: link.tolerance },
+    (p) => { if (p[2] === null) blocked = true; else points.push(p); });
+    if (blocked) return null;
+    // a leg starts where the one before it ended
+    if (before > 0 && points.length > before) points.splice(before, 1);
+  }
   // the two ends are the caller's own
-  return blocked ? null : points.slice(1, -1);
+  return points.slice(1, -1);
 }
 
 /** The plan bounds of every triangle that comes above `z`, grown by `by`. */

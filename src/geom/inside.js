@@ -170,6 +170,77 @@ export function segmentInLoops(loops, ax, ay, bx, by, eps = 1e-6) {
   return true;
 }
 
+/**
+ * The way from a to b, both of them inside the area `loops` fill, where the straight
+ * line between them leaves it: the straight line as far as the boundary, along the
+ * boundary the shorter way round, and on.
+ *
+ * @param most the longest it may be, mm
+ * @returns the places between a and b, [[x, y], …], or null where the line comes back
+ *   in over another boundary than it went out by, or the way round is too long
+ */
+export function wayWithin(loops, ax, ay, bx, by, most = Infinity) {
+  const sx = bx - ax;
+  const sy = by - ay;
+  const sideOf = (x, y) => sx * (y - ay) - sy * (x - ax);
+  const crossings = [];
+  for (const loop of loops) {
+    const n = loop.length / 2;
+    for (let i = 0, k = n - 1; i < n; k = i++) {
+      const p = sideOf(loop[k * 2], loop[k * 2 + 1]);
+      const q = sideOf(loop[i * 2], loop[i * 2 + 1]);
+      if ((p >= 0) === (q >= 0)) continue;
+      const f = p / (p - q);
+      const x = loop[k * 2] + (loop[i * 2] - loop[k * 2]) * f;
+      const y = loop[k * 2 + 1] + (loop[i * 2 + 1] - loop[k * 2 + 1]) * f;
+      const t = ((x - ax) * sx + (y - ay) * sy) / (sx * sx + sy * sy);
+      if (t > 0 && t < 1) crossings.push({ t, loop, edge: k, x, y });
+    }
+  }
+  if (!crossings.length || crossings.length % 2) return null;
+  crossings.sort((u, v) => u.t - v.t);
+  const way = [];
+  let length = 0;
+  let at = [ax, ay];
+  const on = (points) => {
+    for (const p of points) {
+      length += Math.hypot(p[0] - at[0], p[1] - at[1]);
+      way.push(p);
+      at = p;
+    }
+  };
+  for (let c = 0; c < crossings.length; c += 2) {
+    const out = crossings[c];
+    const back = crossings[c + 1];
+    if (out.loop !== back.loop) return null;
+    on(alongLoop(out, back));
+    if (length > most) return null;
+  }
+  return length + Math.hypot(bx - at[0], by - at[1]) <= most ? way : null;
+}
+
+/** From one place on a loop to another, both ends included, the shorter way round. */
+function alongLoop(from, to) {
+  const { loop } = from;
+  const n = loop.length / 2;
+  const walk = (first, count, step) => {
+    const points = [[from.x, from.y]];
+    for (let m = 0, i = first; m < count; m++, i = (i + step + n) % n) points.push([loop[i * 2], loop[i * 2 + 1]]);
+    points.push([to.x, to.y]);
+    let length = 0;
+    for (let m = 1; m < points.length; m++) length += Math.hypot(points[m][0] - points[m - 1][0], points[m][1] - points[m - 1][1]);
+    return { points, length };
+  };
+  // `edge` is the vertex an edge starts at; on along the loop, and back along it
+  const on = (to.edge - from.edge + n) % n;
+  const sameEdge = on === 0;
+  const ahead = !sameEdge || Math.hypot(to.x - loop[to.edge * 2], to.y - loop[to.edge * 2 + 1])
+    >= Math.hypot(from.x - loop[from.edge * 2], from.y - loop[from.edge * 2 + 1]);
+  const forwards = walk((from.edge + 1) % n, sameEdge ? (ahead ? 0 : n) : on, 1);
+  const backwards = walk(from.edge, sameEdge ? (ahead ? n : 0) : n - on, -1);
+  return (forwards.length <= backwards.length ? forwards : backwards).points;
+}
+
 /** Is (x, y) inside the filled area described by `loops`? */
 export function pointInLoops(loops, x, y) {
   let inside = false;
