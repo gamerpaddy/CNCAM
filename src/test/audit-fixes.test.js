@@ -7,7 +7,7 @@
 // and each is written from the *symptom*, the thing in the program, rather than
 // from the function that now prevents it.
 //
-//   plunging        a straight-down entry into solid is pecked and is reported
+//   plunging        a straight-down entry into solid is pecked, or gone round, or reported
 //   steep ramps     a ramp angle the path is too short for says what it did
 //   peck retracts   the simplifier does not "tidy" a peck into a plunge
 //   slot            after a facing pass it still cuts
@@ -497,12 +497,10 @@ function plunges(cl, where = () => true) {
   return { count, longest };
 }
 
-test('adaptive pecks the plunges it cannot ramp, and says that it plunges', () => {
-  // A ⌀6 cutter taking a boss and its base at a stepdown of fifteen: what a
-  // level cannot reach from ground the cutter has already stood on, nor from
-  // beside the billet, it enters by going straight down. Few places are left
-  // that need it — here it is the last scrap in a corner, at a tenth of a
-  // diameter's bite.
+test('adaptive goes round or along what it enters, and says where there is no room to', () => {
+  // A ⌀6 cutter taking a boss and its base at a stepdown of fifteen. The last scrap in a
+  // corner can be entered from nowhere but above, and is no longer than the cutter is
+  // wide: it was pecked ten millimetres straight down into solid for that.
   const part = makeStepped();
   const PLAIN = {
     number: 1, diameter: 6, fluteLength: 24, spindleRpm: 10000, feedCut: 800, feedPlunge: 300,
@@ -512,19 +510,26 @@ test('adaptive pecks the plunges it cannot ramp, and says that it plunges', () =
     stock: { kind: 'box', min: [-4, -4, 0], max: [44, 44, part.height + 2] },
     params: { ...ADAPTIVE, topZ: part.height + 2, bottomZ: 0, stepdown: 15, engagement: 0.1 },
   });
-  // a stroke is one cutter diameter of solid, plus the entry gap it comes down
-  // through to get there; before, a single stroke went down eleven millimetres
   // (a descent beside the billet, with the cutter's side just touching it, is
   // through air and goes down in one)
   const beside = (x, y) => Math.max(-4 - x, x - 44, -4 - y, y - 44) > 3 - 0.05;
-  const { count, longest } = plunges(deep, (x, y) => !beside(x, y));
-  assert.ok(count > 0, 'there are plunges to check');
-  assert.ok(longest > 1 && longest <= 6 + 1 + 1e-3,
-    `a straight-down feed goes no further than a stroke: ${longest.toFixed(2)}mm`);
-  const said = noteOf(deep, /goe?s? straight down into solid, up to 10.0mm/, 'warn');
-  assert.ok(said, `the cutter is told what it is asked to do: ${notes(deep)}`);
-  assert.ok(/pecked, backing out every 6.0mm/.test(said.text), said.text);
-  assert.ok(/pre-drill/.test(said.text), 'and what to do if it cannot');
+  const { longest } = plunges(deep, (x, y) => !beside(x, y));
+  assert.ok(longest <= 1 + 1e-3, `nothing but the entry gap goes straight down: ${longest.toFixed(2)}mm`);
+  assert.ok(!noteOf(deep, /straight down into solid/), notes(deep));
+
+  // A hole a millimetre wider than the cutter is room enough too. One six tenths wider
+  // is not: a cutter with no teeth in the middle leaves a post standing in there.
+  const hole = (wide) => {
+    const { mesh, floorZ } = makePocketBlock({ size: 30, pocketSize: 6 + wide, height: 20, depth: 15 });
+    return generateToolpath({
+      type: 'adaptive', name: 'rough', tool: PLAIN, mesh, stock: { kind: 'box', min: [0, 0, 0], max: [30, 30, 20] },
+      params: { ...ADAPTIVE, topZ: 20, bottomZ: floorZ, stepdown: 15 },
+    });
+  };
+  assert.ok(!noteOf(hole(1), /straight down into solid/), notes(hole(1)));
+  const said = noteOf(hole(0.6), /1 entry goes next to straight down into solid, up to 15.0mm — less than 1.2mm to go along or round/, 'warn');
+  assert.ok(said, `the cutter is told what it is asked to do: ${notes(hole(0.6))}`);
+  assert.ok(/cuts at its centre/.test(said.text) && /pre-drill/.test(said.text), 'and what to do if it cannot');
 });
 
 test('adaptive says how much stock the cutter could not get at', () => {

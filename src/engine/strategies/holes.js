@@ -92,7 +92,7 @@ function holesFor(cl, {
     && (!(upTo > 0) || h.r * 2 <= upTo + 0.05);
   const matched = found.filter(asked);
   const hidden = covered.filter(asked);
-  noteCovered(cl, hidden);
+  noteCovered(cl, hidden, !(wantDiameter > 0) && matched.length > 0);
 
   if (matched.length === 0) {
     if (hidden.length === 0) cl.warn(found.length === 0

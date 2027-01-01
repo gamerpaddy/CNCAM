@@ -5,6 +5,7 @@ import { buildGcode } from '../post/index.js';
 import { readGcode, tapCutFinding } from '../engine/backplot.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { MOVE_STRIDE, OP, FEED, eachMove } from '../engine/cl.js';
+import { mergeMeshes } from '../geom/mesh.js';
 import { tapDrillDiameter, threadForHole } from '../engine/strategies/holes.js';
 import { orderHoles } from '../engine/strategies/drill.js';
 import { coarsePitch, suggestCutting } from '../doc/tool-library.js';
@@ -768,6 +769,20 @@ test('a counterbore on the underside is left for the setup that can reach it', (
   eachMove(cl, (op, x, y, z) => { if (z < 19) widest = Math.max(widest, Math.hypot(x, y)); });
   assert.close(widest + MILL.diameter / 2, 4, 0.05, 'only the ⌀8 is bored');
   assert.ok(/⌀20\.00.*underside/.test(notes(cl)), notes(cl));
+});
+
+test('a hole from below is no complaint about a pass that was sent to the others', () => {
+  // clamp1 came with a warning triangle on the spot drilling of its four holes, about a
+  // recess in the underside that nobody had asked it for
+  const level = (cl) => cl.notes.find((n) => /underside/.test(n.text))?.level;
+  const all = { topZ: 20, bottomZ: 0, depthMode: 'hole' };
+  const both = mergeMeshes([RECESSED, makeTube(60, 0, 20, 4, 20)]);
+  assert.eq(level(run('bore', MILL, both, all)), 'info');
+  assert.eq(level(run('spot', SPOT, both, all)), 'info');
+  // asked for by its size, or with nothing else there, it is what the pass did not do
+  assert.eq(level(run('bore', MILL, COUNTERBORED_BELOW, { ...all, boreDiameter: 20 })), 'warn');
+  assert.eq(level(run('bore', MILL, RECESSED, all)), 'warn');
+  assert.eq(level(run('spot', SPOT, RECESSED, all)), 'warn');
 });
 
 test('the boss inside a round groove is not bored away', () => {

@@ -489,7 +489,7 @@ export function rampSlopeFor(depth, spanLength, rampAngleDeg, maxLaps = MAX_RAMP
  * A ramp steeper than this is more plunge than ramp, and is a warning rather
  * than a note.
  */
-const RAMP_WARN_DEG = 30;
+export const RAMP_WARN_DEG = 30;
 
 /**
  * The ramps of one operation that came down steeper than the angle it was set
@@ -692,11 +692,10 @@ export function cutLoopWithRamp(cl, loop, zEntry, zTarget, rampAngleDeg = 0, opt
  * zig-zags back and forth along the span until it reaches depth, then covers the
  * span in both directions at depth, which is what takes the wedge out.
  *
- * How short is too short to ramp at all: `minLength`, which the caller sets to
- * the cutter's diameter. Below that every point of the span is within one
- * radius of every other, so the whole of it lies inside a single cutter
- * footprint — the tool never leaves the hole it is making, whatever angle it is
- * told to descend at. That is a plunge, and writing it as a plunge is the
+ * How short is too short to ramp at all: `minLength`, which the caller sets to the
+ * middle of the cutter, where one that does not cut at its centre has no teeth. Back and
+ * forth over less than that, what is under the middle stays there, whatever angle the
+ * tool is told to descend at. That is a plunge, and writing it as a plunge is the
  * honest version of what a hundred laps over half a millimetre already was.
  *
  * @param emit (x, y, z, feedClass) => void — the caller's move sink, so a

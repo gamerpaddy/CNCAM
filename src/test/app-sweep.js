@@ -21,8 +21,8 @@ const SECTIONS = [
   'toolbar', 'file', 'tree', 'inspector', 'operations', 'setup', 'tools',
   'dialogs', 'viewport', 'program', 'simulation', 'keys', 'lathe', 'drop',
   'drawing', 'catalogs', 'photo', 'projects', 'options', 'machines', 'setup-more',
-  'command', 'picking', 'gizmos', 'checklist', 'guided', 'live', 'splitters', 'menus', 'parts',
-  'empty', 'five',
+  'command', 'picking', 'gizmos', 'checklist', 'guided', 'whole', 'live', 'splitters', 'menus',
+  'parts', 'empty', 'five',
 ];
 
 export async function sweep({ only = null, log = console.log, keepJob = false } = {}) {
@@ -1862,6 +1862,60 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         actions.undo();
         await settle();
         check('in one undo', ball.spindleRpm === 40000 && ball.feedCut === 4000);
+      });
+    }
+
+    // ======================================================================
+    if (want('whole')) {
+      // A part from the samples to a program that makes it, pressing what the
+      // window puts forward and nothing else: once milled and once turned.
+      await run('whole', async () => {
+        prefs.setSetting('liveUpdate', false);
+        const through = async (sampleName, machine) => {
+          if (doc.machine !== 'mill') actions.setMachine('mill');
+          actions.clearProject();
+          await settle();
+          await press($$('.viewport-empty-samples button').find((b) => b.textContent === sampleName));
+          await waitFor(() => doc.setups().length === 1);
+          check(`${sampleName} opens on the machine it is for`, doc.machine === machine, doc.machine);
+          const setup = doc.setups()[0];
+          await press(byText('#tree .tree-add-op', 'Propose'));
+          check(`${sampleName}: the plan is there to look at`, !!openDialog()?.classList.contains('feature-plan'));
+          const offered = $$('.feature-plan input[type="checkbox"]:checked').length;
+          await press(byText('.feature-plan button', 'Add the ticked'));
+          await waitFor(() => setup.operations.length > 0);
+          check(`${sampleName}: what was ticked is in the setup`, setup.operations.length === offered,
+            `${setup.operations.length} of ${offered}`);
+          await press($('.tb-primary'));
+          await waitFor(() => setup.operations.every((o) => doc.toolpaths.get(o.id))
+            && !$('.tb-primary').disabled, 60000);
+          const cuts = (o) => (doc.toolpaths.get(o.id)?.count ?? 0) > 0;
+          check(`${sampleName}: every operation has a path`, setup.operations.every(cuts),
+            setup.operations.filter((o) => !cuts(o)).map((o) => o.name).join());
+          const warned = setup.operations.flatMap((o) => (doc.toolpaths.get(o.id)?.notes ?? [])
+            .filter((n) => n.level === 'warn').map((n) => `${o.name}: ${n.text}`));
+          check(`${sampleName}: and none of them has a complaint`, warned.length === 0, warned.join(' / '));
+          await press(toolbarButton('Simulate'));
+          await waitFor(() => c.ui.timeline.visible && !$('.tb-primary').disabled, 60000);
+          check(`${sampleName}: the program can be watched`, c.ui.timeline.visible);
+          await press($('#sim [aria-label="Close simulation"]'));
+          return setup;
+        };
+
+        const milled = await through('Clamp', 'mill');
+        check('a milled part is roughed, finished and drilled',
+          ['adaptive', 'drill'].every((type) => milled.operations.some((o) => o.type === type)),
+          milled.operations.map((o) => o.name).join());
+
+        const turned = await through('Shaft', 'turn');
+        check('a turned part is faced first and parted off last', turned.operations[0].type === 'turnFace'
+          && turned.operations.at(-1).type === 'turnPart', turned.operations.map((o) => o.name).join());
+        const added = actions.addOperationTo(turned, 'turnFinish');
+        await settle();
+        check('and what is added by hand goes in before it is off the bar',
+          turned.operations.at(-1).type === 'turnPart' && turned.operations.at(-2).id === added.id,
+          turned.operations.map((o) => o.name).join());
+        if (doc.machine !== 'mill') await press(byText('.machine-tab', 'Mill'));
       });
     }
 

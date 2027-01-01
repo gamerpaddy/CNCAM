@@ -375,18 +375,22 @@ function highestInside(top, { cx, cy, r }) {
 /**
  * Say which holes an operation left alone because the part is standing over them
  * or in them, and what would reach them.
+ *
+ * @param passing it was asked for no size and had other holes to do: then these were
+ *   never its business, and it says in passing what it did about them
  */
-export function noteCovered(cl, covered) {
+export function noteCovered(cl, covered, passing = false) {
+  const say = (text) => (passing ? cl.info(text) : cl.warn(text));
   const roofed = covered.filter((h) => h.roofed);
   const round = covered.filter((h) => !h.roofed);
   if (roofed.length) {
-    cl.warn(`${plural(roofed.length, 'hole')} (${describeSizes(roofed)}) `
+    say(`${plural(roofed.length, 'hole')} (${describeSizes(roofed)}) `
       + `${verb(roofed.length, 'opens', 'open')} on the underside only, with the part standing over `
       + `${roofed.length === 1 ? 'it' : 'them'} — cutting ${roofed.length === 1 ? 'it' : 'them'} from here `
       + 'would go through the part. Turn the part over in a second setup');
   }
   if (round.length) {
-    cl.warn(`${plural(round.length, 'round opening')} (${describeSizes(round)}) `
+    say(`${plural(round.length, 'round opening')} (${describeSizes(round)}) `
       + `${verb(round.length, 'has', 'have')} a boss standing in ${round.length === 1 ? 'it' : 'them'} and `
       + `${verb(round.length, 'was', 'were')} left alone — a pocket goes round the boss`);
   }

@@ -55,7 +55,8 @@ export function generateBore({
   const covered = [];
   const found = findHoles(mesh, { topZ: scanTop, bottomZ: scanBottom, bounds, covered });
   const asked = (h) => !(wanted > 0) || Math.abs(h.r * 2 - wanted) <= matchTol;
-  noteCovered(cl, covered.filter((h) => h.r > toolR + 0.05 && asked(h)));
+  const goesIn = (h) => h.r > toolR + 0.05;
+  noteCovered(cl, covered.filter((h) => goesIn(h) && asked(h)), !(wanted > 0) && found.some(goesIn));
   if (found.length === 0) {
     if (covered.length === 0) cl.warn(`no round holes found between Z${scanTop.toFixed(2)} and Z${scanBottom.toFixed(2)}`);
     return cl.finish();
@@ -63,7 +64,7 @@ export function generateBore({
 
   // A cutter has to fit inside the hole with room to move, or there is no helix
   // to run — that is a drilling or a reaming job, not a boring one.
-  const fits = found.filter((h) => h.r > toolR + 0.05);
+  const fits = found.filter(goesIn);
   const wantedSize = fits.filter(asked);
 
   // Where the cutter is allowed to be. A bore opens the hole out to its own

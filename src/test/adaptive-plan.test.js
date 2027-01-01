@@ -13,9 +13,10 @@ import { generateToolpath } from '../engine/toolpath.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import { simulateRemoval } from '../engine/simulate.js';
+import { verifyRun } from '../engine/verify.js';
 import { chipThinningFactor } from '../doc/materials.js';
 import {
-  makeBox, makeIslandPocket, makePocketBlock, makeStepped,
+  makeBox, makeIslandPocket, makePocketBlock, makeStepped, makeMilled, circleLoop, rectLoop,
 } from './fixtures.js';
 
 const TOOL = {
@@ -208,10 +209,10 @@ test('a deep slab holds no slot: what a ring runs into is taken in layers, and s
 });
 
 test('a gap hardly wider than the cutter is taken in thin slices', () => {
-  // 0.7mm of room for the centre, all round an island: a slot fourteen deep.
+  // 0.7mm of room for the centre, in an arm of a place with plenty: a slot fourteen deep.
   const { mesh, floorZ } = makePocketBlock({ size: 40, pocketSize: 30, height: 20, depth: 14 });
   const stock = { kind: 'box', min: [0, 0, 0], max: [40, 40, 20] };
-  const include = [square(5, 5, 35, 11.7)];
+  const include = [[5, 5, 35, 5, 35, 11.7, 20, 11.7, 20, 35, 5, 35]];
   const cl = generateToolpath({
     type: 'adaptive', name: 'a', tool: TOOL, mesh, stock,
     regions: { include, avoid: [], cleared: [], edgePaths: [] },
@@ -223,4 +224,103 @@ test('a gap hardly wider than the cutter is taken in thin slices', () => {
   const levels = [...byLevel(cl).keys()].filter((z) => z < 20).sort((a, b) => b - a);
   assert.ok(levels.includes(floorZ), `it gets to the floor: ${levels.join(' ')}`);
   assert.ok(levels.length >= 6, `in more than one go: ${levels.join(' ')}`);
+});
+
+/** A roughing pass over a part with these places cut into a block, and what it leaves. */
+function roughed(cuts, { tool = TOOL, depth = 15, ...over } = {}) {
+  const mesh = makeMilled([square(0, 0, 90, 60)], 20, cuts.map((loops) => ({ loops, floor: 20 - depth })));
+  const stock = { kind: 'box', min: [0, 0, 0], max: [90, 60, 20] };
+  const cl = generateToolpath({
+    type: 'adaptive', name: 'a', tool, mesh, stock,
+    params: {
+      topZ: 20, bottomZ: 20 - depth, stepdown: depth, engagement: 0.15, widestBite: 0.45, clearanceHeight: 30,
+      stockToLeave: 0, rampAngle: 2, tolerance: 0.01, direction: 'climb', entryGap: 1, ...over,
+    },
+  });
+  const sim = simulateRemoval({ stock, ops: [{ cl, tool }], maxCells: 200_000, logEvents: false });
+  const { excess, gouge } = verifyRun({ sim, mesh, stock, tolerance: 0.05 });
+  let fed = 0;
+  let straight = 0;            // the longest way straight down at feed
+  let descents = 0;
+  let prev = null;
+  eachMove(cl, (op, x, y, z) => {
+    if (prev && op === OP.LINE) {
+      const across = Math.hypot(x - prev[0], y - prev[1]);
+      fed += Math.hypot(across, z - prev[2]);
+      if (across < 1e-6) straight = Math.max(straight, prev[2] - z);
+    }
+    if (prev && op === OP.RAPID && z > 20 && prev[2] <= 20) descents++;
+    prev = [x, y, z];
+  });
+  return {
+    cl, fed, straight, lifts: descents,
+    left: excess.reduce((most, mm) => Math.max(most, mm), 0),
+    gouge: gouge.reduce((most, mm) => Math.max(most, mm), 0),
+    hit: sim.rapidCut.count + sim.bodyCut.count,
+    said: cl.notes.map((n) => n.text).join(' | '),
+  };
+}
+
+/** A loop the other way round: a hole in the one it is listed with. */
+function turned(loop) {
+  const out = [];
+  for (let i = loop.length - 2; i >= 0; i -= 2) out.push(loop[i], loop[i + 1]);
+  return out;
+}
+
+const TWELVE = { ...TOOL, number: 2, diameter: 12, fluteLength: 30 };
+
+test('a place hardly wider than the cutter is cut by going down round its edge', () => {
+  // Nothing of these was opened at all: a raster of half a millimetre has no cell in
+  // there with room all round it. What stood was called too narrow for the cutter.
+  for (const room of [0.4, 1, 1.6]) {
+    const wide = 12 + room;
+    const groove = [circleLoop(30, 30, 24), turned(circleLoop(30, 30, 24 - wide))];
+    const got = roughed([groove, [circleLoop(72, 18, wide / 2)], [rectLoop(62, 34, 62 + wide, 56, wide / 2 - 0.05)]], { tool: TWELVE });
+    assert.ok(got.left < 0.1, `${room}mm of room: ${got.left.toFixed(2)}mm is left. ${got.said}`);
+    assert.ok(got.gouge < 0.05 && got.hit === 0, `${room}mm of room: gouge ${got.gouge}, ${got.hit} hits`);
+    assert.ok(got.straight < 1 + 1e-6, `nothing but the entry gap goes straight down: ${got.straight}`);
+    assert.ok(/3 walled-off regions opened/.test(got.said), got.said);
+  }
+});
+
+test('a turn round a narrow place cuts no deeper than half the cutter is wide', () => {
+  // long enough for two degrees to come to more than that in one lap
+  const got = roughed([[rectLoop(5, 20, 85, 33, 6.4)]], { tool: TWELVE, rampAngle: 5 });
+  assert.ok(got.left < 0.1, `${got.left}`);
+  const at = [];               // the height each time the tool comes past the left end
+  let prev = null;
+  eachMove(got.cl, (op, x, y, z) => {
+    if (op === OP.LINE && prev && prev[0] > 45 !== x > 45 && y < prev[1] + 1) at.push((z + prev[2]) / 2);
+    prev = [x, y, z];
+  });
+  const sameWay = at.filter((_, i) => i % 2 === 0);
+  for (let i = 1; i < sameWay.length; i++) {
+    assert.ok(sameWay[i - 1] - sameWay[i] <= 6 + 1e-6, `a turn from ${sameWay[i - 1]} to ${sameWay[i]}`);
+  }
+  assert.ok(sameWay.length >= 3, `${sameWay.length} turns`);
+});
+
+test('a ring is peeled in whole turns from its outer edge to the island', () => {
+  // Opened by a small circle in the middle it was cut in arcs from wall to wall: twice
+  // the way, thirteen entries, and bites of half the cutter where 0.15 of it was asked for.
+  const ring = [circleLoop(45, 30, 28), turned(circleLoop(45, 30, 8))];
+  const got = roughed([ring], { tool: TWELVE });
+  assert.ok(got.left < 0.1 && got.gouge < 0.05 && got.hit === 0, `left ${got.left}, gouge ${got.gouge}, ${got.hit} hits`);
+  assert.ok(got.lifts <= 2, `${got.lifts} lifts out of it`);
+  assert.ok(got.fed < 1200, `${got.fed.toFixed(0)}mm of feed`);
+  assert.ok(/peak bite 0\.1[0-7]xD/.test(got.said), got.said);
+});
+
+test('a wide ring is opened along its edge only while the slot can get rid of its chips', () => {
+  const ring = [circleLoop(45, 30, 28), turned(circleLoop(45, 30, 8))];
+  const entry = (depth) => {
+    const { cl, left } = roughed([ring], { depth });
+    assert.ok(left < 0.1, `${depth}mm deep: ${left.toFixed(2)}mm left`);
+    let first = null;
+    eachMove(cl, (op, x, y) => { if (op === OP.LINE) first ??= Math.hypot(x - 45, y - 30); });
+    return first;
+  };
+  assert.close(entry(8), 25, 0.05, 'along the outer wall');
+  assert.ok(entry(15) < 22, 'in the middle of the ring');
 });

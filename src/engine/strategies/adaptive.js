@@ -47,7 +47,7 @@ import { Wave, joinedPaths } from './adaptive-wave.js';
 import { plural } from '../text.js';
 import {
   offsetLoops, offsetNormalized, diffLoops, clipOpenPaths, loopToOpenPath,
-  loopsBounds, loopArea, intersectLoops,
+  loopsBounds, loopArea, intersectLoops, unionWithHoles,
 } from '../../geom/clipper.js';
 import { pointInLoops, segmentInLoops } from '../../geom/inside.js';
 import {
@@ -58,7 +58,7 @@ import { surfaceProbe } from '../../geom/heightmap.js';
 import { depthLevelsFor, depthRefusal, stockOutline } from '../stock.js';
 import { applyRegionsToArea, clearedEdgeAt, regionRefusal } from '../regions.js';
 import { orientLoop } from '../leads.js';
-import { cutSpanWithRamp, rampSlopeFor } from '../linking.js';
+import { cutSpanWithRamp, rampSlopeFor, RAMP_WARN_DEG } from '../linking.js';
 import { applyCutting, effectiveCutting } from '../cutting.js';
 import { entryPlane, crossingPlane, goHome } from '../heights.js';
 import { chipThinningFactor } from '../../doc/materials.js';
@@ -202,7 +202,7 @@ export function generateAdaptive({
 
   const report = {
     peak: 0, entries: 0, links: 0, hops: 0, steepest: 0, seeds: 0, opened: 0, unopened: 0,
-    leftAbove: 0, plunges: 0, plungeDepth: 0, widest: 0, fastest: 1,
+    leftAbove: 0, plunges: 0, plungeDepth: 0, pecked: false, widest: 0, fastest: 1,
   };
   // where the metal stands at the first entry — see engine/toolpath.js ENTERS_AT_STOCK_TOP
   let zEntry = params.entryTopZ ?? params.topZ;
@@ -430,6 +430,19 @@ export function generateAdaptive({
     });
     level.peel(() => wave.advance(width));
 
+    // The places walled off from it that are opened along their edge — see edgeFirst —
+    // and then, where there is an island in the middle, peeled towards that.
+    const asCut = (loop) => level.thin(loopToOpenPath(orientLoop(loop, direction, loopArea(loop) < 0)));
+    const edged = edgeFirst(allowed, { r, depth: zEntry - z, tolerance })
+      .filter(({ outer: edge }) => !level.touchesCleared(asCut(edge)));
+    for (const { outer: edge, holes } of edged) {
+      report.seeds++;
+      level.cutSpans([asCut(edge)], { requireContact: false, entry: true });
+      if (holes.length === 0) continue;
+      const inward = new Wave({ outer: [edge], allowed: [edge, ...holes], tolerance });
+      level.peel(() => inward.advance(width));
+    }
+
     // whatever that could not reach, opened from the inside
     let stalled = 0;      // material still standing when seeding could go no further
     for (let attempt = 0; attempt < MAX_SEEDS; attempt++) {
@@ -458,7 +471,7 @@ export function generateAdaptive({
       // The room at the seed is the inradius there, which is exactly what has to
       // fit — see ClearingMap.roomAt.
       const seedR = Math.min(width, r / 2, map.roomAt(seed[0], seed[1]));
-      const start = circleLoop(seed, seedR, tolerance);
+      const start = openingLoop(seed, seedR, { allowed, r, tolerance });
       // A patch the front has been over already is stock it left on purpose, or
       // could not take: it is put back, or nothing would grow from here. And one
       // in a place too narrow for the front has a front of its own.
@@ -515,15 +528,19 @@ export function generateAdaptive({
     // within a radius — and the strip stood until a level near the bottom took
     // it, 19mm deep.
     //
-    // Nor where a level under this one, or an operation before it, has been along
-    // the same wall. That is read off the outlines and not off the raster: what
-    // the peel leaves beside a wall is anything up to a bite, and less than a
+    // Nor where a level under this one, or an operation before it, or the way in has
+    // been along the same wall. That is read off the outlines and not off the raster:
+    // what the peel leaves beside a wall is anything up to a bite, and less than a
     // cell of it is stock the raster does not have. Asked, it called a strip
     // half a millimetre thick and ten tall air, all down one side of a block.
     const along = clipOpenPaths(allowed.map((loop) => loopToOpenPath(
       orientLoop(loop, direction, loopArea(loop) < 0))),
     offsetLoops(material, r - 2 * tolerance, tolerance), 'intersect');
-    const done = open.length > 0 ? offsetLoops(open, NEW_GROUND, tolerance) : [];
+    const done = [
+      ...(open.length > 0 ? offsetLoops(open, NEW_GROUND, tolerance) : []),
+      ...edged.flatMap(({ outer: edge }) => diffLoops(
+        offsetLoops([edge], NEW_GROUND, tolerance), offsetLoops([edge], -NEW_GROUND, tolerance))),
+    ];
     const walls = done.length > 0 ? clipOpenPaths(along, done, 'difference') : along;
     level.cutSpans(joinedPaths(walls).map((path) => level.thin(path)), { sure: true });
 
@@ -609,13 +626,11 @@ export function generateAdaptive({
     // news: the summary counts how the pass got in, and this is the one way it
     // got in that asks something of the cutter. 10 of the 12 real parts this was
     // measured on had at least one, and the summary did not mention any.
-    const stroke = 2 * r;
-    const deeper = report.plungeDepth > stroke + 1e-9;
     cl.warn(`${plural(report.plunges, 'entry', 'entries')} `
-      + `${report.plunges === 1 ? 'goes' : 'go'} straight down into solid, up to `
-      + `${report.plungeDepth.toFixed(1)}mm — the span there is no longer than the cutter `
-      + 'is wide, so there is no room to ramp or helix. '
-      + (deeper ? `The deeper ones are pecked, backing out every ${stroke.toFixed(1)}mm. ` : '')
+      + `${report.plunges === 1 ? 'goes' : 'go'} next to straight down into solid, up to `
+      + `${report.plungeDepth.toFixed(1)}mm — less than ${(CENTRE * 2 * r).toFixed(1)}mm to go along or round, `
+      + 'which is no room to ramp or helix. '
+      + (report.pecked ? `The deeper ones are pecked, backing out every ${(2 * r).toFixed(1)}mm. ` : '')
       + 'That needs a cutter that cuts at its centre; if this one does not, pre-drill '
       + 'those spots or open them with a smaller cutter first.');
   }
@@ -906,10 +921,12 @@ class LevelCutter {
    * Asked whether they remove anything along the whole of each: see
    * removesMaterial.
    */
-  cutSpans(spans, { requireContact = true, trim = false, sure = false } = {}) {
+  cutSpans(spans, {
+    requireContact = true, trim = false, sure = false, entry = false,
+  } = {}) {
     const pool = spans.filter((s) => s.length >= 2)
       .flatMap((span) => (trim ? this.trimToMaterial(this.startClear(span)) : [span]))
-      .map((span) => ({ span, ring: 0, opener: !requireContact, whole: true, sure }));
+      .map((span) => ({ span, ring: 0, opener: !requireContact, whole: true, sure, entry }));
     for (;;) {
       const pick = this.chooseSpan(pool);
       if (pick.index < 0) break;
@@ -1760,17 +1777,26 @@ class LevelCutter {
     const sink = entry
       ? (x, y, z, feed = FEED.CUT) => this.emit(x, y, z, feed === FEED.CUT ? FEED.LEAD : feed)
       : this.emit;
-    if (entry && this.rampAngle > 0 && zTop > this.z + 1e-9 && isClosed(span)) {
-      this.cursor = this.helixDown(span, zTop, sink);
-      return;
+    if (this.rampAngle > 0 && zTop > this.z + 1e-9 && isClosed(span)) {
+      const lap = pathLength(span);
+      // With stock on both sides a turn cuts as deep as it comes down, and round a long
+      // way that is a slot deeper than is asked of the cutter anywhere else.
+      const deepest = Math.min(this.map.radius, (WALL_LOAD * this.load) / (2 * this.map.radius));
+      const angle = entry
+        ? Math.min(this.rampAngle, (Math.atan(deepest / lap) * 180) / Math.PI) : this.rampAngle;
+      const down = rampSlopeFor(zTop - this.z, lap, angle, HELIX_LAPS);
+      if (!down.steepened || down.slope <= Math.tan((RAMP_WARN_DEG * Math.PI) / 180)) {
+        this.cursor = this.helixDown(span, zTop, sink, down);
+        return;
+      }
     }
     this.cursor = cutSpanWithRamp(
       sink,
       span, zTop, this.z, this.rampAngle,
       {
-        // a span no longer than the cutter is wide cannot be ramped into — see
-        // engine/linking.js
-        minLength: 2 * this.map.radius,
+        // going back and forth over less than the middle of the cutter is a plunge
+        // by another name
+        minLength: CENTRE * 2 * this.map.radius,
         onSteepen: (deg) => {
           this.report.steepest = Math.max(this.report.steepest, deg);
         },
@@ -1780,16 +1806,23 @@ class LevelCutter {
         maxPlunge: 2 * this.map.radius,
         rapid: (x, y, z) => this.rapidTo(x, y, z),
         onPlunge: (depth) => {
-          if (depth <= PLUNGE_WORTH_SAYING * 2 * this.map.radius) return;
-          this.report.plunges++;
-          this.report.plungeDepth = Math.max(this.report.plungeDepth, depth);
+          this.notePlunge(depth);
+          if (depth > 2 * this.map.radius + 1e-9) this.report.pecked = true;
         },
       },
     );
   }
 
+  /** Count an entry with no room to ramp, when it goes deep enough to matter. */
+  notePlunge(depth) {
+    if (depth <= PLUNGE_WORTH_SAYING * 2 * this.map.radius) return;
+    this.report.plunges++;
+    this.report.plungeDepth = Math.max(this.report.plungeDepth, depth);
+  }
+
   /**
-   * Down into solid round the opening circle of a seeded peel: a helix.
+   * Down into solid round a closed path, most often the opening circle of a seeded
+   * peel: a helix.
    *
    * The circle that opens a walled-off region — a pocket, a hole the peel from
    * outside cannot reach — is deliberately small, no wider than a bite, and so
@@ -1797,21 +1830,24 @@ class LevelCutter {
    * ramp reads that as "too short to ramp" and plunges, which is right for an
    * arc that goes nowhere and wrong for a circle: going round it *is* somewhere
    * to go. It plunged a flat end mill 6.7mm straight down into a closed pocket,
-   * and a flat end mill does not cut at its centre.
+   * and a flat end mill does not cut at its centre. So is going round the walls of a
+   * place no peel was ever seeded in, a hole a millimetre wider than the cutter: that
+   * was pecked, 19mm into solid. Round less than CENTRE the middle stays under the
+   * cutter all the same, and that is counted as the plunge it is.
    *
    * So the tool goes round the circle on its way down, at the ramp angle, and
    * takes one more lap at depth to flatten what the last turn left. More laps
    * are allowed than a zig-zag is given: a lap here is a few millimetres, and
    * steepening the helix to save them is the wrong trade.
    *
+   * @param down the slope of it, from rampSlopeFor
    * @returns the [x, y] the tool finishes on
    */
-  helixDown(span, zTop, emit) {
+  helixDown(span, zTop, emit, { slope, steepened }) {
     const ring = span.slice(0, -1);
     const n = ring.length;
-    const lap = pathLength(span);
-    const depth = zTop - this.z;
-    const { slope, steepened } = rampSlopeFor(depth, lap, this.rampAngle, HELIX_LAPS);
+    const across = Math.max(...ring.map(([x, y]) => Math.hypot(x - ring[0][0], y - ring[0][1])));
+    if (across < CENTRE * 2 * this.map.radius) this.notePlunge(zTop - this.z);
     if (steepened) {
       this.report.steepest = Math.max(this.report.steepest, (Math.atan(slope) * 180) / Math.PI);
     }
@@ -2321,6 +2357,48 @@ const LEAST_RIDGE = 0.05;
 const HELIX_LAPS = 40;
 
 /**
+ * How much of an end mill that does not cut at its centre is the hole in the middle of
+ * it, in diameters: what it has to go round to get down at all.
+ */
+const CENTRE = 0.2;
+
+/** How much room a place has where going round its edge cuts all there is in it, in diameters. */
+const ALL_EDGE = 1;
+
+/** And how much one with an island in it may have and still be more of a slot than a pocket. */
+const RING = 2;
+
+/** How deep a slot may be and still get rid of its chips, in diameters. */
+const CHIPS_OUT = 1.5;
+
+/**
+ * The walled-off places that are opened by going down round their edge and not by a
+ * small circle in the middle.
+ *
+ * Opened in the middle, a place is peeled from there outward, and that wants room: in a
+ * groove not much wider than the cutter every ring of the peel is an arc from wall to
+ * wall a few millimetres long, each with a way back to the next, and the cutter buried
+ * in both ends of it. A ⌀12 took four minutes over a ring-shaped groove 16mm wide, at
+ * more than twice the load it was set to, and did not open one 13mm wide at all, which
+ * is less than the raster can see into. Down round the edge, each turn a slot as deep as
+ * the turn comes down, the first takes one minute at less than twice the load.
+ *
+ * With an island in the middle what the slot leaves is peeled towards the island in
+ * whole turns, and so a wider place is opened the same way as long as the slot is not
+ * too deep to get rid of its chips. Without one it is not: peeled from the edge in, the
+ * last of the stock is a thin wall standing free in the middle.
+ *
+ * @returns [{ outer, holes }]
+ */
+function edgeFirst(allowed, { r, depth, tolerance }) {
+  return unionWithHoles(allowed).filter(({ outer, holes }) => {
+    if (holes.length > 0 && depth <= CHIPS_OUT * 2 * r) return true;
+    const room = holes.length > 0 ? RING : ALL_EDGE;
+    return offsetLoops([outer, ...holes], -room * r, tolerance).length === 0;
+  });
+}
+
+/**
  * How deep a straight-down entry has to go, in cutter diameters, before it is
  * counted and reported: a millimetre or two into solid is the last step of a
  * ramp, not a plunge anyone needs to hear about.
@@ -2333,6 +2411,22 @@ function isClosed(span) {
   const a = span[0];
   const b = span[span.length - 1];
   return Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6;
+}
+
+/**
+ * The way round that a place is opened by from the inside: a circle about its middle,
+ * of the radius there is room for. Where that is too small for the cutter to clear its
+ * own middle by going round it, the longest way there is within half a cutter of it: a
+ * place a millimetre or two wider than the cutter may still be long.
+ */
+function openingLoop(seed, radius, { allowed, r, tolerance }) {
+  const circle = circleLoop(seed, radius, tolerance);
+  if (radius >= CENTRE * r) return circle;
+  const near = intersectLoops(offsetLoops(allowed, -tolerance, tolerance), [circleLoop(seed, r / 2, tolerance)]);
+  const along = near.find((loop) => loopArea(loop) > 0 && pointInLoops([loop], ...seed));
+  if (!along) return circle;
+  const { min, max } = loopsBounds([along]);
+  return Math.hypot(max[0] - min[0], max[1] - min[1]) > 4 * radius ? along : circle;
 }
 
 /** A closed CCW circle, as a flat loop. */

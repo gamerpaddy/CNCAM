@@ -485,6 +485,20 @@ and in a deep slab that was full width at 12mm deep. Such a stretch is taken in 
 few level passes from the open floor behind it, and what is over by less is fed
 slower by as much (`LevelCutter.follow`).
 
+Ground no front reaches is walled off and has to be opened from above, and the way
+down is always round or along something: no cutter is sent straight down into solid
+because a path is short. A wide place is opened by a small helix in the middle and
+peeled outward. A place with no more room than the cutter is wide is cut by going
+down round its edge, each turn a slot as deep as the turn comes down and no deeper
+than half the cutter; and so is a ring round an island, which is then peeled inward in
+whole turns (`edgeFirst`). Peeled from the middle those were arcs from wall to wall
+with a way back after each: a 16mm groove took a ⌀12 four minutes instead of one, and
+a hole less than a few cells of the raster wider than the cutter was not opened at
+all. A wide ring is only done so while the slot is shallow enough to get rid of its
+chips, and a wide pocket without an island never, because peeling inward leaves the
+last of the stock standing free in the middle. What has less than a fifth of the
+cutter to go round is said to need one that cuts at its centre.
+
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
 picked off faces of the *model*, which cannot express the commonest keep-out
