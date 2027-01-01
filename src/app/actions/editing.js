@@ -19,7 +19,7 @@ import { activeMachine } from '../../doc/machines.js';
 import { DEFAULT_ENTRY_GAP } from '../../engine/heights.js';
 import { pickToolFor, suitsStrategy } from '../../engine/tool-match.js';
 import { drillOversize } from '../../engine/lathe.js';
-import { tipLengthOf } from '../../engine/tool-geometry.js';
+import { tipLengthOf, reachCheck } from '../../engine/tool-geometry.js';
 import { getSetting } from '../settings.js';
 import { planOrder } from '../../engine/order.js';
 import { recogniseFeatures } from '../../engine/features.js';
@@ -204,7 +204,8 @@ export function makeEditActions(ctx, space) {
       })),
       // somebody's own end mills are the ones to plan with
       sizes: ownsRack(doc.project.tools)
-        ? doc.project.tools.filter((t) => t.type === 'flat' || t.type === 'bull').map((t) => t.diameter) : null,
+        ? doc.project.tools.filter((t) => t.type === 'flat' || t.type === 'bull')
+          .map((t) => ({ diameter: t.diameter, reach: reachCheck(t, Infinity).maxDepth })) : null,
     });
   }
 

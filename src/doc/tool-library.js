@@ -339,7 +339,7 @@ export function toolFromPreset(preset, number = 1) {
   const lathe = machineForType(type) === 'turn';
   // an ISO code in the preset is the authority on the geometry it encodes
   const fromCode = merged.insertCode ? parseInsertCode(merged.insertCode) : null;
-  const shankDiameter = shankFor(merged.diameter);
+  const shankDiameter = shankFor(merged.diameter, type, merged.tipAngle);
   return {
     id: uid('tool'),
     number,
@@ -391,12 +391,26 @@ export function toolFromPreset(preset, number = 1) {
   };
 }
 
-/** Nearest common collet size at or above the cutter diameter. */
-export function shankFor(diameter) {
+/**
+ * What a cutter of this size is held by: the nearest common collet size at or above its
+ * diameter. A drill and a spot drill are held by their own diameter, as they come: with a
+ * ⌀6 shank on a ⌀5 one, the shank was in the wall beside every hole next to a step. (A
+ * centre drill is a point on a body that is wider than it.)
+ */
+export function shankFor(diameter, type = 'flat', tipAngle = 0) {
+  if (type === 'drill' || (type === 'spot' && !(tipAngle > 0 && tipAngle < 75))) return diameter;
   for (const size of [3, 4, 6, 8, 10, 12, 16, 20]) {
     if (diameter <= size) return size;
   }
   return diameter;
+}
+
+/** What is left behind the flutes of a cutter that is ground away there, as a share of its diameter. */
+const NECK = 0.95;
+
+/** A neck of this length, as the stack of cylinders a shank starts with: none for a length of 0. */
+export function neckOf(diameter, length) {
+  return length > 0 ? [{ diameter: Math.round(NECK * diameter * 100) / 100, length }] : [];
 }
 
 /** Which machine a cutter family belongs to. */
@@ -585,7 +599,7 @@ export function suggestCutting({
     // a wizard-built drill came out slow.
     feedPlunge: PLUNGE_IS_THE_CUT.has(family) ? feedCut
       : Math.max(10, Math.round((feedCut * (lathe ? 0.8 : 0.35)) / 5) * 5),
-    shank: [{ diameter: shankFor(diameter), length: Math.max(25, diameter * 4) }],
+    shank: [{ diameter: shankFor(diameter, type, tipAngle), length: Math.max(25, diameter * 4) }],
     holder: [{ diameter: Math.max(25, diameter * 2.5), length: 50 }],
   };
   return { ...suggestion, ...fitToMachine({ type: family, pitch: pitch > 0 ? pitch : coarsePitch(diameter), ...suggestion }, machine) };

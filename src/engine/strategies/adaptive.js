@@ -54,6 +54,7 @@ import {
   ClearingMap, engagementFraction, makeGrid, rasterizeLoops, reachMask, cellLoops,
 } from '../../geom/coverage.js';
 import { SilhouetteStack } from '../../geom/silhouette.js';
+import { surfaceProbe } from '../../geom/heightmap.js';
 import { depthLevelsFor, depthRefusal, stockOutline } from '../stock.js';
 import { applyRegionsToArea, clearedEdgeAt, regionRefusal } from '../regions.js';
 import { orientLoop } from '../leads.js';
@@ -582,7 +583,7 @@ export function generateAdaptive({
     cl.warn(`stock up to ${report.leftAbove.toFixed(1)}mm tall was left standing where a `
       + 'level above could not reach it — cutting it lower down would take it deeper than '
       + 'the stepdown or the flutes allow. It is next to a clamp, a keep-out or the part in '
-      + 'a gap narrower than this cutter can work; take it with a smaller cutter or a rest pass.');
+      + 'a gap narrower than this cutter can work; take it with a smaller cutter or a rest pass.', 'left standing');
   }
   // Measured over the billet, so only said when the billet was the job. A picked
   // region and ground an earlier pass cleared leave stock standing on purpose,
@@ -593,13 +594,15 @@ export function generateAdaptive({
   if (!afterRough && !(regions?.include?.length > 0)) {
     const keepOut = regions?.avoid?.length > 0 && rasterGrid
       ? rasterizeLoops(offsetLoops(regions.avoid, r + 2 * cellSize, tolerance), rasterGrid) : null;
-    stranded = strandedStock(lowestStock, standing, keepOut);
+    stranded = strandedStock({
+      lowest: lowestStock, standing, skip: keepOut, grid: rasterGrid, billet: stockOutline(stock, 0), mesh, bottom: params.bottomZ,
+    });
   }
   if (stranded && stranded.share >= STRANDED_SHARE) {
     cl.warn(`${(stranded.share * 100).toFixed(stranded.share < 0.1 ? 1 : 0)}% of the stock's footprint `
       + `is left standing, up to ${stranded.tallest.toFixed(1)}mm above the part, where this `
       + `⌀${tool.diameter} cutter could not get at it — gaps and inside corners narrower than it. `
-      + 'A smaller cutter, or a rest pass after this one, takes it off.');
+      + 'A smaller cutter, or a rest pass after this one, takes it off.', 'left standing');
   }
   if (report.plunges > 0) {
     // Said apart from the entries' summary because it is a different kind of
@@ -2097,8 +2100,8 @@ const STRANDED_SHARE = 0.005;
 
 /**
  * The stock no level reached, as { share, tallest }: how much of the billet's
- * footprint still stands more than STRANDED_HEIGHT over where the part takes
- * over, and the tallest of it.
+ * footprint still stands more than STRANDED_HEIGHT over the part, and the tallest
+ * of it.
  *
  * The cutter's centre cannot go where the part is, and a round cutter cannot get
  * into a gap narrower than itself or the corner of a wall, so there is stock that
@@ -2106,26 +2109,35 @@ const STRANDED_SHARE = 0.005;
  * Nothing said so: 2.5% of the footprint of one motor mount and 7.8% of another
  * went on standing 5mm and more above the part, and the operation read "done".
  *
- * The arguments are on the raster every level's map shares, one cell each:
- * `lowest` the lowest level that cell was stock at, `standing` the lowest it was
- * cut to (the top of the billet where no level cut it), and `skip` the cells not
- * to count, where there are any.
+ * Measured from the part and not from the lowest level: a slot too narrow for the
+ * cutter gets no level at its floor, and one 21mm deep was said to stand 10.7mm.
+ *
+ * @param lowest the lowest level each cell was stock at, on the raster `grid` that
+ *   every level's map shares
+ * @param standing the lowest it was cut to: the top of the billet where no level cut it
+ * @param skip the cells not to count, or null
+ * @param bottom how far down the operation goes at all
  */
-function strandedStock(lowest, standing, skip = null) {
+function strandedStock({ lowest, standing, skip, grid, billet, mesh, bottom }) {
   if (!lowest || !standing) return null;
-  let stock = 0;
+  const inBillet = rasterizeLoops(billet, grid);
+  let part = null;
+  let whole = 0;
   let left = 0;
   let tallest = 0;
   for (let k = 0; k < lowest.length; k++) {
-    if (!(lowest[k] < Infinity) || (skip && skip[k])) continue;
-    stock++;
-    const over = standing[k] - lowest[k];
+    if (!inBillet[k] || (skip && skip[k])) continue;
+    whole++;
+    if (!(standing[k] > lowest[k] + 1e-6)) continue;
+    part ??= surfaceProbe(mesh);
+    const over = standing[k] - Math.max(bottom, part(
+      grid.min[0] + (k % grid.width) * grid.cellSize, grid.min[1] + Math.floor(k / grid.width) * grid.cellSize));
     if (over > STRANDED_HEIGHT) {
       left++;
       if (over > tallest) tallest = over;
     }
   }
-  return stock > 0 && left > 0 ? { share: left / stock, tallest } : null;
+  return left > 0 ? { share: left / whole, tallest } : null;
 }
 
 /** How close to the rim of the cutter a cell has to be before it counts as touched rather than entered. */

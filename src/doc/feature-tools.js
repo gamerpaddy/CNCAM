@@ -8,12 +8,12 @@
 
 import { createTool } from './schema.js';
 import {
-  defaultsForType, suggestCutting, suggestName, machineCanHold,
+  defaultsForType, suggestCutting, suggestName, machineCanHold, neckOf,
 } from './tool-library.js';
 import { MILL_SIZES } from '../engine/features.js';
 import { BORING_BARS, BAR_OVERHANG, boringBarFor } from '../engine/turned-features.js';
 import { suitsStrategy } from '../engine/tool-match.js';
-import { tipAngleOf } from '../engine/tool-geometry.js';
+import { tipAngleOf, reachCheck } from '../engine/tool-geometry.js';
 import { maxWidthFor } from '../engine/strategies/chamfer.js';
 
 const DIAMETER_MATCH = 0.05;
@@ -57,7 +57,9 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   const pick = (list, by) => list.sort(by)[0] ?? null;
   const found = (tool) => ({ tool, created: false, note: 'in the rack' });
   const made = (type, over) => ({
-    tool: build(type, over, tools, { material, machine, workDiameter: spec.workDiameter }), created: true, note: 'new',
+    tool: build(type, over, tools, {
+      material, machine, workDiameter: spec.workDiameter, reach: spec.reach, deepOnlyIfInTheWay: spec.soft,
+    }), created: true, note: 'new',
   });
   const none = (what) => ({ tool: null, created: false, note: 'not in your tools', missing: what });
 
@@ -121,11 +123,21 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   // for the ones that finish a floor against a wall, where a bull nose leaves its corner.
   const limit = spec.maxDiameter > 0 ? spec.maxDiameter : Infinity;
   const mills = milling.filter((t) => t.type === 'flat' || t.type === 'bull');
-  const largest = (list) => pick(list.filter((t) => t.diameter <= limit + 1e-9), (a, b) => b.diameter - a.diameter || (a.type === 'flat' ? -1 : 1));
-  const have = (spec.square ? largest(mills.filter((t) => t.type === 'flat')) : null) ?? largest(mills)
-    ?? (spec.soft ? pick(mills, (a, b) => a.diameter - b.diameter) : null);
+  const goesIn = mills.filter((t) => t.diameter <= limit + 1e-9);
+  const largest = (list) => pick([...list], (a, b) => b.diameter - a.diameter || (a.type === 'flat' ? -1 : 1));
+  const square = (list) => (spec.square ? largest(list.filter((t) => t.type === 'flat')) : null) ?? largest(list);
+  // One whose shank stays clear of any wall there can be beside it, and failing that, of
+  // the walls of the place itself.
+  const long = (mm) => square(goesIn.filter((t) => !(mm > 0) || reachCheck(t, mm).ok));
+  const have = rackOnly
+    ? long(spec.reach) ?? long(spec.depth) ?? (spec.soft ? square(goesIn) ?? pick([...mills], (a, b) => a.diameter - b.diameter) : null)
+    // a much smaller one made for something else is not the one that was preferred
+    : square(goesIn.filter((t) => (!(spec.reach > 0) || reachCheck(t, spec.reach).ok) && (!spec.soft || t.diameter >= limit / 2)));
   if (have) return found(have);
-  if (rackOnly) return none(limit === Infinity ? 'an end mill' : `an end mill of ⌀${Math.round(limit * 10) / 10} or under`);
+  if (rackOnly) {
+    return none((limit === Infinity ? 'an end mill' : `an end mill of ⌀${Math.round(limit * 10) / 10} or under`)
+      + (goesIn.length ? ` that goes ${Math.ceil(spec.depth ?? spec.reach)} mm deep` : ''));
+  }
   return made('flat', { diameter: millSizeFor(limit === Infinity ? 12 : limit) });
 }
 
@@ -213,8 +225,10 @@ const trim = (v) => `${Math.round(v * 10) / 10}`;
  * numbered clear of the rack.
  *
  * @param options.workDiameter on a lathe, what is spinning: the speed is the bar's
+ * @param options.reach how deep it has to go, mm
+ * @param options.deepOnlyIfInTheWay leave it as it comes unless its shank is wider than it is
  */
-function build(type, over, tools, { material, machine, workDiameter } = {}) {
+function build(type, over, tools, { material, machine, workDiameter, reach = 0, deepOnlyIfInTheWay = false } = {}) {
   const tool = createTool(type);
   Object.assign(tool, defaultsForType(type, over), over);
   const cut = suggestCutting({
@@ -224,8 +238,31 @@ function build(type, over, tools, { material, machine, workDiameter } = {}) {
   Object.assign(tool, cut);
   tool.number = tools.reduce((n, t) => Math.max(n, t.number ?? 0), 0) + 1;
   tool.name = suggestName(tool);
+  if (reach > tool.fluteLength && !(deepOnlyIfInTheWay && reachCheck(tool, reach).ok)) lengthen(tool, reach);
   tool.suggested = true;
   return tool;
+}
+
+/** How far past the cut the neck of a long cutter goes, mm. */
+const NECK_PAST = 1;
+/** As long as the flutes of a drill come, in diameters. */
+const LONGEST_DRILL = 12;
+
+/**
+ * Make a cutter that goes deeper than the flutes of its size are long: a drill has longer
+ * flutes, and an end mill is ground away behind them, so that nothing above them touches.
+ *
+ * As it came, a ⌀5 cutter had a ⌀6 shank from 15mm up, and a plan that sent it 23mm down
+ * a gap of its own width put the shank in the wall.
+ */
+function lengthen(tool, reach) {
+  if (tool.type === 'drill') {
+    tool.fluteLength = Math.min(Math.ceil(reach + tool.diameter), LONGEST_DRILL * tool.diameter);
+    return;
+  }
+  const deep = Math.ceil(reach + NECK_PAST);
+  tool.shank = [...neckOf(tool.diameter, deep - tool.fluteLength), ...tool.shank];
+  tool.name += `, ${deep}mm reach`;
 }
 
 /**

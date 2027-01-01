@@ -268,10 +268,6 @@ function earlierFingerprints(doc, op, setup) {
 }
 
 /**
- * @returns null when the operation has not been generated, otherwise the stats
- *   from engine/toolpath.js plus the display strings the panels want
- */
-/**
  * What a toolpath adds up to, worked out once.
  *
  * A toolpath is never edited, only replaced, so its move count, its lengths and
@@ -297,12 +293,44 @@ function statsOf(cl, rapidFeed) {
   return stats;
 }
 
+/**
+ * What a warning is about (engine/cl.js note), and whether an operation after the one
+ * that gives it takes care of it.
+ */
+const ANSWERED = {
+  // what stands where a cutter was too wide: a narrower one that clears the same ground
+  'left standing': (later, { tool, toolOf }) => ['clear2d', 'adaptive', 'pocket'].includes(later.type)
+    && !(later.regions?.include?.length > 0) && toolOf(later)?.diameter < tool?.diameter,
+};
+
+/**
+ * The same stats with the warnings that the rest of the setup answers made into plain
+ * notes. A roughing pass says that a tenth of the billet stands where it could not go,
+ * and take a smaller cutter to it; and with the pass that does that right under it in
+ * the list, every plan of a part with a narrow slot in it came with a warning triangle.
+ */
+function answeredLater(doc, op, stats) {
+  if (!stats.warnings.some((n) => ANSWERED[n.about])) return stats;
+  const operations = doc.findSetupOf(op.id)?.operations ?? [];
+  const toolOf = (o) => doc.project.tools.find((t) => t.id === o.toolId);
+  const later = operations.slice(operations.findIndex((o) => o.id === op.id) + 1).filter((o) => o.enabled !== false);
+  const notes = stats.notes.map((n) => {
+    const by = ANSWERED[n.about] && later.find((o) => ANSWERED[n.about](o, { tool: toolOf(op), toolOf }));
+    return by ? { ...n, level: 'info', text: `${n.text} “${by.name}” does, further down.` } : n;
+  });
+  return { ...stats, notes, warnings: notes.filter((n) => n.level === 'warn') };
+}
+
+/**
+ * @returns null when the operation has not been generated, otherwise the stats
+ *   from engine/toolpath.js plus the display strings the panels want
+ */
 export function opStatus(doc, op) {
   const cl = doc.toolpaths.get(op.id);
   if (!cl) return null;
   // the chosen machine's rapid rate — a "10 minute" program becomes 30 if the
   // rapids are assumed five times slower than they are
-  const stats = statsOf(cl, doc.rapidFeed());
+  const stats = answeredLater(doc, op, statsOf(cl, doc.rapidFeed()));
   const setup = doc.findSetupOf(op.id);
   const stale = doc.fingerprints.get(op.id) !== opFingerprint(doc, op, setup);
   return {

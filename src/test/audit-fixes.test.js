@@ -528,8 +528,8 @@ test('adaptive pecks the plunges it cannot ramp, and says that it plunges', () =
 });
 
 test('adaptive says how much stock the cutter could not get at', () => {
-  // four inside corners a ⌀6 cutter rounds in a 16mm pocket 14mm deep: 3% of
-  // the footprint, standing at the full depth of the pocket
+  // four inside corners a ⌀6 cutter rounds in a 16mm pocket 14mm deep: 7.7mm² of
+  // a 30mm block, standing at the full depth of the pocket
   const { mesh, floorZ } = makePocketBlock({ size: 30, pocketSize: 16, height: 20, depth: 14 });
   const stock = { kind: 'box', min: [0, 0, 0], max: [30, 30, 20] };
   const run = (extra = {}) => generateToolpath({
@@ -538,7 +538,7 @@ test('adaptive says how much stock the cutter could not get at', () => {
   });
   const left = noteOf(run(), /of the stock's footprint is left standing/, 'warn');
   assert.ok(left, 'the corners are said to be left');
-  assert.ok(/^3\.0% of the stock's footprint is left standing, up to 14\.0mm above the part/.test(left.text), left.text);
+  assert.ok(/^0\.9% of the stock's footprint is left standing, up to 14\.0mm above the part/.test(left.text), left.text);
   assert.ok(/smaller cutter, or a rest pass/.test(left.text), left.text);
   // a job that picked where to cut leaves the rest on purpose, and is not told off for it
   const picked = run({});

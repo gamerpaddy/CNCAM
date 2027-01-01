@@ -10,6 +10,7 @@
 
 import { effectiveCutting } from '../engine/cutting.js';
 import { estimateSeconds } from '../engine/toolpath.js';
+import { fluteLengthOf } from '../engine/tool-geometry.js';
 import { opFingerprint, formatTime, toolChangesIn } from './op-status.js';
 
 const TOOL_NAMES = {
@@ -117,8 +118,9 @@ export function buildJobReport(doc, { stockFor = null, sim = null, now = new Dat
     .filter((t) => usage.has(t.id))
     .sort((a, b) => a.number - b.number)
     .map((t) => {
-      const shank = t.shank?.[0] ?? null;
-      const stickOut = (t.shank ?? []).reduce((sum, s) => sum + (s.length ?? 0), 0);
+      // the end that goes in the collet: below it there can be a neck
+      const shank = t.shank?.[t.shank.length - 1] ?? null;
+      const stickOut = shank ? fluteLengthOf(t) + t.shank.reduce((sum, s) => sum + (s.length ?? 0), 0) : 0;
       return {
         id: t.id,
         number: t.number,
@@ -128,8 +130,9 @@ export function buildJobReport(doc, { stockFor = null, sim = null, now = new Dat
         flutes: t.flutes ?? null,
         fluteLength: t.fluteLength ?? null,
         shankDiameter: shank?.diameter ?? null,
-        // How far the cutter must stand out of the holder: the shank stack the
-        // tool describes, which is the figure the operator sets with a gauge.
+        // How far the cutter must stand out of the holder, tip to nose, which is the
+        // figure the operator sets with a gauge. The flutes are part of it: without
+        // them a ⌀6 end mill was to be set 18mm short, and its holder that much lower.
         stickOut: stickOut > 0 ? stickOut : null,
         operations: usage.get(t.id).operations,
         image: t.image ?? null,

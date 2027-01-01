@@ -197,6 +197,13 @@ function finisherFor(slope) {
   return { opType: 'parallel3d', how: 'a ball nose goes back and forth over them' };
 }
 
+/** One size after the other, the largest first: every choice of up to three of them. */
+function runsOf(sizes) {
+  const all = [...sizes].sort((a, b) => b - a);
+  const from = (i, n) => all.slice(i).flatMap((d, k) => [[d], ...(n > 1 ? from(i + k + 1, n - 1).map((rest) => [d, ...rest]) : [])]);
+  return from(0, 3);
+}
+
 /** The billet seen from above, mm². */
 function billetArea(stock) {
   if (!stock?.min || !stock?.max) return 0;
@@ -219,13 +226,18 @@ function placesOf(needs) {
 /**
  * The cutters to choose from, and what they cost to use.
  *
- * @param sizes the end mills there are, or null for any that is sold
+ * @param sizes the end mills there are, `[{ diameter, reach }]`, or null for any that is
+ *   sold
  */
 class Cutters {
   constructor(sizes) {
     const sorted = (list) => [...new Set(list)].sort((a, b) => a - b);
-    this.sold = sorted([...MILL_SIZES, ...(sizes ?? [])]);
-    this.owned = sizes?.length ? sorted(sizes) : this.sold;
+    const have = (sizes ?? []).map((s) => (s > 0 ? { diameter: s, reach: Infinity } : s));
+    this.sold = sorted([...MILL_SIZES, ...have.map((s) => s.diameter)]);
+    this.owned = have.length ? sorted(have.map((s) => s.diameter)) : this.sold;
+    // how deep the longest of each goes, where they are somebody's own
+    this.reaches = new Map();
+    for (const s of have) this.reaches.set(s.diameter, Math.max(this.reaches.get(s.diameter) ?? 0, s.reach));
     this.main = this.largest(MAIN_CUTTER) ?? this.owned[0];
     /** in the program whatever is chosen, so there is no change to pay for */
     this.inUse = new Set();
@@ -236,44 +248,56 @@ class Cutters {
     return this.owned.filter((d) => d <= limit + 1e-6).pop();
   }
 
+  /** Whether there is one of this size long enough to go that deep between walls. */
+  goesDown(d, depth) {
+    return depth <= (this.reaches.get(d) ?? Infinity) + 1e-6;
+  }
+
   changeTo(d) {
     return this.inUse.has(d) ? 0 : ONE_MORE_TOOL;
   }
 
   /**
-   * The passes for the places a cutter leaves: one, or a middle size and then a small
-   * one, whichever is quicker.
+   * The passes for the places a cutter leaves: one, or a few sizes one after the other,
+   * whichever is quicker of the runs in which every place meets a cutter that goes in and
+   * is stiff enough to go to the bottom of it.
    *
-   * @returns { passes: [{ size, needs }], cannot, minutes } — `cannot` the gaps that no
-   *   cutter goes down
+   * @returns { passes: [{ size, needs, depth, floor }], cannot, minutes } — `depth` how deep
+   *   between walls the cutter of a pass goes and `floor` to what height, `cannot` the gaps
+   *   that no cutter goes down
    */
   after(cutter, spaces, kind) {
     const cannot = [];
     const wanted = [];
-    for (const need of spaces.needs(kind, cutter, this.sold)) {
+    const places = spaces.needs(kind, cutter, this.sold)
+      .map((n) => ({ ...n, stiff: n.depth / (n.what === 'gap' ? REACH : STIFF) - 1e-6 }));
+    for (const need of places) {
+      const long = this.owned.filter((d) => d >= need.stiff && d < cutter - 1e-6 && this.goesDown(d, need.depth));
       if (need.what === 'gap') {
-        if (!need.size || need.depth > REACH * need.size) cannot.push(need);
+        if (!need.size || need.stiff > need.size) cannot.push(need);
         // none of the user's own goes in: the size that would, so that it can be said
-        else wanted.push({ ...need, size: this.largest(need.size) ?? need.size });
+        else wanted.push({ ...need, size: long.filter((d) => d <= need.size + 1e-6).pop() ?? need.size });
         continue;
       }
-      const thinnest = need.depth / STIFF;
-      const stiff = this.owned.filter((d) => d >= thinnest - 1e-6 && d < cutter - 1e-6);
       const aim = need.what === 'sharp' ? FOR_SHARP : need.size;
-      const size = stiff.filter((d) => d <= aim + 1e-6).pop() ?? stiff[0];
+      const size = long.filter((d) => d <= aim + 1e-6).pop() ?? long[0];
       // from 6mm to 5 is not a corner anybody sees
       if (size && (need.what === 'corner' || size <= 0.75 * cutter)) wanted.push({ ...need, size });
     }
     if (!wanted.length) return { passes: [], cannot, minutes: 0 };
-    const smallest = Math.min(...wanted.map((n) => n.size));
-    let best = null;
+    const sizes = [...new Set(wanted.map((n) => n.size))];
+    const smallest = Math.min(...sizes);
     // the one before kept an allowance, and these cut to size
     const leaves = (d) => spaces.volumeLeft(kind, d * GAP_FOR, cutter + ROOM);
     const least = leaves(smallest);
-    for (const middle of [null, ...this.owned.filter((d) => d > smallest && d < cutter)]) {
-      // one that leaves nothing for the smallest to do is enough by itself
-      const enough = middle && leaves(middle) - least < NOTHING;
-      const run = !middle ? [smallest] : enough ? [middle] : [middle, smallest];
+    // the largest of a run that goes in and is stiff enough, or, of one that leaves nothing
+    // for a smaller one to do, its last
+    const forPlace = (need, run) => run.find((d) => d <= need.size + 1e-6 && d >= need.stiff)
+      ?? (run.at(-1) >= need.stiff && leaves(run.at(-1)) - least < NOTHING ? run.at(-1) : null);
+    let best = null;
+    for (const run of runsOf([...new Set([...sizes, ...this.owned.filter((d) => d > smallest && d < cutter)])])) {
+      const missed = wanted.filter((need) => forPlace(need, run) === null).length;
+      if (best && missed > best.missed) continue;
       let left = spaces.volumeLeft(kind, cutter + ROOM);
       let minutes = PLACE * wanted.length;
       for (const d of run) {
@@ -281,11 +305,17 @@ class Cutters {
         minutes += (PICKING * (left - then)) / d ** 3 + this.changeTo(d) + ONE_MORE_PASS;
         left = then;
       }
-      if (!best || minutes < best.minutes - 1e-6) best = { run, minutes };
+      if (!best || missed < best.missed || minutes < best.minutes - 1e-6) best = { run, minutes, missed };
     }
-    const passes = best.run.map((size, i) => ({
-      size, needs: wanted.filter((n) => (i === best.run.length - 1 ? n.size < (best.run[i - 1] ?? Infinity) : n.size >= size)),
-    })).filter((p) => p.needs.length);
+    const passes = best.run.map((size) => {
+      const needs = wanted.filter((need) => forPlace(need, best.run) === size);
+      // It works its way down everything that is left, so it is held to the floors it is
+      // stiff enough for: one for a slot of 2.5 is not to go to the foot of a window's corners.
+      const goes = places.filter((n) => size >= n.stiff && !(n.what === 'gap' && n.size < size - 1e-6));
+      return {
+        size, needs, depth: Math.max(...needs.map((n) => n.depth)), floor: Math.min(...goes.map((n) => n.floor)),
+      };
+    }).filter((p) => p.needs.length);
     return { passes, cannot, minutes: best.minutes };
   }
 
@@ -293,8 +323,9 @@ class Cutters {
   forPockets(spaces) {
     const whole = spaces.volume('closed');
     const least = Math.min(...this.after(this.main, spaces, 'closed').passes.map((p) => p.size), this.main);
+    const deep = Math.max(...spaces.pockets.map((p) => p.depth), 0);
     let best = null;
-    for (const first of this.owned.filter((d) => d <= this.main && d >= least)) {
+    for (const first of this.owned.filter((d) => d <= this.main && d >= Math.max(least, deep / REACH) && this.goesDown(d, deep))) {
       const left = spaces.volumeLeft('closed', first + ROOM);
       if (left > 0.9 * whole) continue;    // next to nowhere it goes
       const then = this.after(first, spaces, 'closed');
@@ -382,8 +413,9 @@ function readingOf(mesh) {
  * @param options.existing what the setup already does, `[{ type, toolDiameter, restricted,
  *   params }]` — `restricted` when the operation is limited to picked faces. Whatever is
  *   already done is left out rather than proposed again, and said so.
- * @param options.sizes the diameters of the end mills there are, when only those are to be
- *   used; null for any size that is sold
+ * @param options.sizes the end mills there are, when only those are to be used:
+ *   `[{ diameter, reach }]`, `reach` how deep each goes before its shank is wider than its
+ *   cut; null for any size that is sold
  * @returns { proposals, summary, warnings } — proposals in running order, each
  *   `{ id, group, label, detail, opType, name, params, toolSpec, enabled, warnings, helper }`
  */
@@ -432,8 +464,12 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
   if (roughing || outside) cutters.inUse.add(cutters.main);
   const drilledUpTo = small.length ? Math.max(...small.map((h) => h.d)) : 0;
   const leaveHoles = drilledUpTo > 0 ? { drilledUpTo } : {};
-  // `soft`: a size that is preferred, for what is not narrower than anything
-  const endMill = (maxDiameter, soft = false) => ({ family: 'flat', square: true, maxDiameter, ...(soft ? { soft } : {}) });
+  // `depth` is how deep between walls it goes, and `reach` how far below the top of the
+  // part, which is as deep as there can be a wall beside it. `soft`: a size that is
+  // preferred, for what is not narrower than anything.
+  const endMill = (maxDiameter, { floor = bottom, depth = top - floor, soft = false } = {}) => ({
+    family: 'flat', square: true, maxDiameter, depth, reach: top - floor, ...(soft ? { soft } : {}),
+  });
   const cannotReach = (needs) => {
     for (const n of needs) {
       warnings.push(`a gap ${fmt(round(n.width, 0.1))} mm wide and ${fmt(round(n.depth, 0.1))} mm deep is `
@@ -447,10 +483,12 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
     name: pass.needs.every((n) => n.what === 'gap') ? 'Gaps' : pass.needs.some((n) => n.what === 'gap') ? 'Corners and gaps' : 'Corners',
     detail: `what the ⌀${fmt(before)} before it does not get into`
       + (pass.needs.some((n) => n.what === 'sharp') ? `; corners drawn sharp come out with a ${fmt(pass.size / 2)} mm radius` : ''),
-    toolSpec: endMill(pass.size),
+    toolSpec: endMill(pass.size, pass),
     helper: true,
     ...over,
-    params: { restMachining: true, ...leaveHoles, ...over.params },
+    params: {
+      restMachining: true, ...(pass.floor > bottom + 0.05 ? { bottomZ: pass.floor } : {}), ...leaveHoles, ...over.params,
+    },
   });
 
   // --- the top: face it when the billet stands above the part --------------
@@ -491,7 +529,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
       ].filter(Boolean)) || 'the billet round it'}: deep, light cuts that leave 0.3 mm for the passes after`,
       opType: 'adaptive',
       params: { ...(hasSlope ? { stepUp: 0.2 } : {}), ...leaveHoles },
-      toolSpec: { ...endMill(MAIN_CUTTER, true), square: false },
+      toolSpec: { ...endMill(MAIN_CUTTER, { soft: true }), square: false },
     });
     // The ball goes wherever it fits, and where only it fits nothing has been before
     // it: down a gap at the full depth of the metal in it.
@@ -514,7 +552,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
         detail: 'level ground, which an end mill does in wide steps, and the walls along it',
         opType: 'parallel3d',
         params: { levelOnly: true, ...leaveHoles },
-        toolSpec: endMill(rough, true),
+        toolSpec: endMill(rough, { soft: true }),
         helper: true,
       });
     }
@@ -556,7 +594,9 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
       detail: `the narrowest is ${fmt(round(narrowest, 0.1))} mm across`,
       opType: 'pocket',
       params: { ...leaveHoles },
-      toolSpec: endMill(plan.first),
+      toolSpec: endMill(plan.first, {
+        depth: Math.max(...enclosed.map((p) => p.depth)), floor: windows.length ? bottom : deepest,
+      }),
     });
     for (const pass of plan.passes) restPass(pass, plan.first, { opType: 'pocket', group: 'Pockets' });
     cannotReach(plan.cannot);
@@ -584,7 +624,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
         }),
         opType: 'contour2d',
         params: { ...(throughWalls ? { profile: 'all', ...leaveHoles } : {}) },
-        toolSpec: endMill(after.cutter, true),
+        toolSpec: endMill(after.cutter, { soft: true }),
         warnings: height < 1 ? ['the part is thin: hold it down before this cut'] : [],
       });
     }
@@ -646,6 +686,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
     const how = g.through === n ? 'through' : g.through === 0 ? 'blind' : 'through and blind';
     const thread = METRIC.find(([m, p]) => Math.abs(tapDrillDiameter(m, p) - g.diameter) <= TAP_DRILL_TOLERANCE);
     if (isBored(g.holes[0])) {
+      const floor = Math.min(...g.holes.map((h) => h.bottom));
       add({
         id: `bore-${g.diameter}`,
         group: 'Holes',
@@ -656,8 +697,12 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
           ? 'too large to drill: an end mill goes down it in a helix'
           : 'an end mill goes down it in a helix, and leaves its floor flat',
         opType: 'bore',
-        params: { boreDiameter: g.diameter, diameterTol: 0.1 },
-        toolSpec: endMill(g.diameter * 0.6),
+        params: {
+          boreDiameter: g.diameter, diameterTol: 0.1,
+          // it takes every hole of its size, and one that is drilled can go on down
+          ...(made.some((h) => h.d === g.diameter && h.bottom < floor - 0.05) ? { bottomZ: floor } : {}),
+        },
+        toolSpec: endMill(g.diameter * 0.6, { depth: Math.max(...g.holes.map((h) => h.top - h.bottom)), floor }),
       });
       continue;
     }
@@ -673,7 +718,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
       opType: 'drill',
       // each op takes only its own size
       params: { diameterTol: 0.06 },
-      toolSpec: { family: 'drill', diameter: g.diameter },
+      toolSpec: { family: 'drill', diameter: g.diameter, reach: Math.max(...g.holes.map((h) => h.top - h.bottom)) },
     });
     if (thread) {
       add({
@@ -714,6 +759,13 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
 
   if (!roughing) cutOutline();
   if (outside) summary.push('an outline to cut');
+
+  // Two operations that take the same size ask for the same cutter: one long enough for both.
+  const sizeOf = ({ family, maxDiameter }) => (family === 'flat' ? MILL_SIZES.filter((d) => d <= maxDiameter + 1e-9).pop() : null);
+  for (const { toolSpec } of proposals) {
+    const size = sizeOf(toolSpec);
+    if (size) toolSpec.reach = Math.max(...proposals.filter((p) => sizeOf(p.toolSpec) === size).map((p) => p.toolSpec.reach));
+  }
 
   // --- what the setup already does -------------------------------------------
   const kept = proposals.filter((p) => {

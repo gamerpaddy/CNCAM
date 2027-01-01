@@ -421,6 +421,15 @@ test('a bore of assorted holes names the sizes it bored, not the first one', () 
   }
 });
 
+test('a bore deeper than the flutes is warned of when the shank rubs, and not when it is thinner', () => {
+  const run = (shank) => generateToolpath({
+    type: 'bore', name: 'bore', tool: { ...FLAT, diameter: 6, fluteLength: 8, shank: [{ diameter: shank, length: 40 }] },
+    mesh: makeTube(0, 0, 20, 8, 12, 48), params: boreParams,
+  });
+  assert.ok(/8mm of flute, and the shank above them rubs/.test(notes(run(6), 'warn')), notes(run(6)));
+  assert.ok(!/of flute/.test(notes(run(5.7))), notes(run(5.7)));
+});
+
 test('a cutter with no room to move inside the hole says so instead of cutting', () => {
   const cl = generateToolpath({
     type: 'bore', name: 'bore', tool: { ...FLAT, diameter: 16 },

@@ -19,6 +19,7 @@ import { generateToolpath } from '../engine/toolpath.js';
 import { OP, MOVE_STRIDE } from '../engine/cl.js';
 import { makePocketAndHole, makeRevolved, makePocketBlock, makeMilled, rectLoop, circleLoop } from './fixtures.js';
 import { roomAroundHole } from '../engine/strategies/drill.js';
+import { reachCheck } from '../engine/tool-geometry.js';
 
 async function sample(name, margin = 1) {
   const mesh = meshFromSoup(parseSTL(await loadSampleBuffer(name)));
@@ -275,6 +276,34 @@ test('with tools of its own the project is held to them: nothing is made, and wh
   assert.ok(toolForSpec({ family: 'drill', diameter: 8 }, []).created);
   // and the project can say so explicitly
   assert.ok(toolForSpec({ family: 'drill', diameter: 8 }, rack, { rackOnly: false }).created);
+});
+
+test('a cutter that is made goes as deep as it is asked to: an end mill by a neck, a drill by its flutes', () => {
+  const made = (spec) => toolForSpec(spec, [], { material: 'aluminium' }).tool;
+  const plain = made({ family: 'flat', maxDiameter: 5, reach: 12 });
+  assert.eq(plain.shank.length, 1, 'within its flutes it is an ordinary one');
+  const long = made({ family: 'flat', maxDiameter: 5, reach: 22.4 });
+  assert.eq(long.fluteLength, plain.fluteLength, 'the flutes are no longer, so it is as stiff as it can be');
+  assert.ok(long.shank[0].diameter < 5 && reachCheck(long, 22.4).ok, `reaches ${reachCheck(long, Infinity).maxDepth}`);
+  assert.ok(/24mm reach/.test(long.name), `and says so, for whoever has to buy it: ${long.name}`);
+  // the size of an outline's cutter is a preference, and its shank is no wider than it is
+  assert.eq(made({ family: 'flat', maxDiameter: 12, soft: true, reach: 50 }).shank.length, 1);
+  assert.ok(made({ family: 'drill', diameter: 3, reach: 30 }).fluteLength >= 30);
+  assert.eq(made({ family: 'drill', diameter: 3, reach: 12 }).fluteLength, 24);
+  assert.eq(made({ family: 'drill', diameter: 3, reach: 200 }).fluteLength, 36, 'no longer than they come');
+  // one that was made and is too short is not the one for a deeper slot
+  const second = toolForSpec({ family: 'flat', maxDiameter: 5, reach: 22.4 }, [plain], { rackOnly: false });
+  assert.ok(second.created && reachCheck(second.tool, 22.4).ok);
+});
+
+test('two operations that take one size of cutter ask for one that is long enough for both', () => {
+  // the corners of a shallow pocket and a deep slot, both for a ⌀5
+  const mesh = makeMilled([rectLoop(0, 0, 70, 44)], 22, [
+    { loops: [rectLoop(-1, 30, 71, 35.8)], floor: 3 }, { loops: [circleLoop(20, 14, 4.5)], floor: 18 }]);
+  const stock = { kind: 'box', min: [-3, -3, 0], max: [73, 47, 23] };
+  const mills = recogniseFeatures(mesh, { stock }).proposals.filter((p) => p.toolSpec.family === 'flat' && p.toolSpec.maxDiameter < 6);
+  assert.ok(mills.length >= 2, mills.map((p) => p.id).join());
+  assert.eq(new Set(mills.map((p) => p.toolSpec.reach)).size, 1, mills.map((p) => `${p.id} ${p.toolSpec.reach}`).join());
 });
 
 test('what the setup already does is not proposed again: a pocket that opened the holes leaves no spot and no drill', async () => {

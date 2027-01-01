@@ -11,7 +11,10 @@ import { fitToMachine, suggestCutting } from '../doc/tool-library.js';
 import { speedFixes } from '../doc/machine-fit.js';
 import { suitsStrategy } from '../engine/tool-match.js';
 import { MILLING_OPS, TURNING_OPS } from '../engine/toolpath.js';
-import { opFingerprint } from '../app/op-status.js';
+import { opFingerprint, opStatus } from '../app/op-status.js';
+import { generateToolpath } from '../engine/toolpath.js';
+import { defaultParamsFor } from '../engine/op-defaults.js';
+import { makeMilled, rectLoop } from './fixtures.js';
 import { WorkerPool } from '../workers/pool.js';
 
 const machineWith = (over) => Object.assign(createMachine('mill'), {
@@ -286,4 +289,47 @@ test('a job says how long it ran, without the wait for a worker', async () => {
   await one;
   assert.eq(times.join(), '1234');
   pool.cancelAll();
+});
+
+// --- what a warning is worth once the rest of the setup is there --------------
+
+test('a warning that a later operation takes care of is a note, for as long as that operation does', () => {
+  const doc = new Document();
+  const wide = Object.assign(createTool('flat'), { number: 1, diameter: 12 });
+  const slim = Object.assign(createTool('flat'), { number: 2, diameter: 6 });
+  doc.addTool(wide);
+  doc.addTool(slim);
+  const setup = createSetup('Setup 1');
+  doc.addSetup(setup);
+  // a slot of 8 that a ⌀12 cutter does not go into
+  const mesh = makeMilled([rectLoop(0, 0, 60, 40)], 20, [{ loops: [rectLoop(-1, 16, 61, 24)], floor: 10 }]);
+  const stock = { kind: 'box', min: [-3, -3, 0], max: [63, 43, 20] };
+  const add = (type, tool, over = {}) => {
+    const op = Object.assign(createOperation(type), { toolId: tool.id, name: `${type} op` });
+    Object.assign(op.params, defaultParamsFor(type, { stock, tool }), over);
+    doc.addOperation(setup, op);
+    return op;
+  };
+  const rough = add('adaptive', wide);
+  doc.toolpaths.set(rough.id, generateToolpath({
+    type: 'adaptive', name: rough.name, tool: wide, mesh, stock, params: rough.params,
+  }));
+  doc.fingerprints.set(rough.id, opFingerprint(doc, rough, setup));
+  const status = () => opStatus(doc, rough);
+  const said = () => status().notes.find((n) => /left standing/.test(n.text));
+  assert.eq(status().level, 'warn', JSON.stringify(status().notes));
+  const rest = add('clear2d', slim, { restMachining: true });
+  assert.eq(status().level, 'ok');
+  assert.eq(said().level, 'info');
+  assert.ok(/clear2d op/.test(said().text), `it says which one does: ${said().text}`);
+  // switched off, held to a face, or no narrower, it does not
+  rest.enabled = false;
+  assert.eq(status().level, 'warn');
+  rest.enabled = true;
+  rest.regions = { include: [{ faces: [1] }] };
+  assert.eq(status().level, 'warn');
+  rest.regions = { include: [] };
+  rest.toolId = wide.id;
+  assert.eq(status().level, 'warn');
+  assert.ok(!/further down/.test(said().text), 'and what the toolpath itself carries is as it was');
 });

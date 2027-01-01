@@ -321,10 +321,12 @@ export function generateSpot({
       + `⌀${(tipR * 2).toFixed(2)} flat tip, so the tip only touches the surface`);
   }
   if (clipped > 0) {
-    cl.warn(`${wanted > 0 ? `⌀${params.spotDiameter} is`
+    // A width that was typed and does not come out is news. Left to the hole, the cone
+    // is there to start the drill, and as wide as the cutter does that.
+    cl.note(wanted > 0 ? 'warn' : 'info', `${wanted > 0 ? `⌀${params.spotDiameter} is`
       : `${plural(clipped, 'hole')} ${verb(clipped, 'is', 'are')}`} `
       + `wider than this ⌀${tool.diameter} cutter — `
-      + `${clipped === holes.length ? 'the spots are' : `${clipped} of the spots are`} `
+      + `${clipped === holes.length ? 'the spots are' : `${clipped} of the spots ${verb(clipped, 'is', 'are')}`} `
       + `⌀${(maxR * 2).toFixed(2)}, which is as wide as it goes`);
   }
   return cl.finish();

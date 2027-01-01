@@ -160,9 +160,10 @@ class Spaces {
   }
 
   /**
-   * What is closed in on all sides: `[{ z, through, area, loops, ways }]`, one for
-   * each mouth, whatever steps it goes down in — `z` the deepest of its floors, `ways`
-   * the openings it has in the underside, each as loops like `loops`, which is the mouth.
+   * What is closed in on all sides: `[{ z, depth, through, area, loops, ways }]`, one for
+   * each mouth, whatever steps it goes down in — `z` the deepest of its floors, `depth`
+   * how far that is, or the underside, below the mouth, `ways` the openings it has in the
+   * underside, each as loops like `loops`, which is the mouth.
    */
   #findPockets() {
     let above = [];
@@ -171,8 +172,9 @@ class Spaces {
       for (const loops of layer.pockets) {
         const area = areaOf(loops);
         const same = above.find((p) => areaOf(intersectLoops(p.at, loops)) > area * 0.5);
-        const pocket = same?.pocket ?? { area, loops, z: layer.floor, through: false, ways: [] };
+        const pocket = same?.pocket ?? { area, loops, top: layer.roof, depth: 0, z: layer.floor, through: false, ways: [] };
         if (!same) this.pockets.push(pocket);
+        pocket.depth = pocket.top - layer.floor;
         // a floor of its own, or the way right through
         if (layer.through) { pocket.through = true; pocket.ways.push(loops); }
         else if (layer.ends && areaOf(intersectLoops(loops, layer.under)) > SMALLEST) pocket.z = layer.floor;
@@ -270,18 +272,20 @@ class Spaces {
    * @param kind 'open', 'closed' or 'all'
    * @param cutter the diameter that has been
    * @param sizes the diameters there are
-   * @returns [{ what, size, width, depth, at }] — `what` is 'gap', 'corner' or 'sharp';
-   *   `size` the largest cutter that clears it (null when none does, and always for a
-   *   sharp corner), `width` how wide a gap is, `depth` how far down it goes
+   * @returns [{ what, size, width, depth, floor, at }] — `what` is 'gap', 'corner' or
+   *   'sharp'; `size` the largest cutter that clears it (null when none does, and always for
+   *   a sharp corner), `width` how wide a gap is, `depth` how far down it goes, `floor` to
+   *   what height
    */
   needs(kind, cutter, sizes) {
     const smaller = [...sizes].filter((s) => s < cutter - 1e-6).sort((a, b) => b - a);
     const out = [];
-    const add = (what, size, width, depth, place) => {
+    const add = (what, size, width, depth, floor, place) => {
       const { min, max } = loopsBounds(place.loops);
       const at = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2];
       const twin = out.find((n) => n.what === what && n.size === size && Math.hypot(n.at[0] - at[0], n.at[1] - at[1]) < 1);
-      if (twin) twin.depth = Math.max(twin.depth, depth); else out.push({ what, size, width, depth, at });
+      if (twin) Object.assign(twin, { depth: Math.max(twin.depth, depth), floor: Math.min(twin.floor, floor) });
+      else out.push({ what, size, width, depth, floor, at });
     };
     // A corner is a sliver of the cutter that left it, and a smaller one leaves less of
     // it; a gap is as wide as it is, and left whole until something fits.
@@ -294,11 +298,11 @@ class Spaces {
       const leaves = (s) => this.shareLeft(layer, kind, place, s);
       if (!gap) {
         const clears = smaller.find((s) => s >= LEAST_FOR_CORNER && s < been && leaves(s) < 1e-3);
-        add(clears ? 'corner' : 'sharp', clears ?? null, 0, depth, place);
+        add(clears ? 'corner' : 'sharp', clears ?? null, 0, depth, layer.floor, place);
         return;
       }
       const fits = smaller.find((s) => s < been && leaves(s * GAP_FOR) < 0.15);
-      add('gap', fits ?? null, this.#gapOf(layer, kind, place, been), depth, place);
+      add('gap', fits ?? null, this.#gapOf(layer, kind, place, been), depth, layer.floor, place);
       if (!fits) return;
       for (const rest of this.leftIn(layer, kind, place, fits)) look(index, rest, fits);
     };

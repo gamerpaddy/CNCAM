@@ -328,6 +328,36 @@ test('the wizard opened on an existing tool keeps what was decided about it', ()
   dialog.remove();
 });
 
+test('the wizard leaves a long cutter its neck, and gives one where one is typed', () => {
+  if (!inBrowser) return;
+  const long = {
+    id: 't2', number: 4, name: '5mm flat 3FL, 24mm reach', type: 'flat', diameter: 5, flutes: 3,
+    fluteLength: 15, spindleRpm: 9000, feedCut: 700, feedPlunge: 200,
+    shank: [{ diameter: 4.6, length: 9 }, { diameter: 6, length: 25 }], holder: [{ diameter: 25, length: 50 }],
+  };
+  let saved = null;
+  const open = (tool) => openToolWizard({ machine: 'mill', number: 4, tool, onCreate: (t) => { saved = t; } });
+  const field = (dialog, key) => dialog.querySelector(`.wiz-field[data-key="${key}"] input`);
+  const save = (dialog) => {
+    [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Save changes').click();
+    dialog.remove();
+  };
+  let dialog = open(long);
+  assert.eq(['neckTo', 'shankDiameter', 'stickout'].map((key) => field(dialog, key).value).join(), '24,6,49',
+    'the shank is the end that goes in the collet');
+  save(dialog);
+  assert.eq(JSON.stringify(saved.shank), JSON.stringify(long.shank), 'nothing was typed, so nothing of it changed');
+  assert.eq(JSON.stringify(saved.holder), JSON.stringify(long.holder), 'nor of its holder, which the collision check goes by');
+
+  dialog = open({ ...long, shank: [{ diameter: 6, length: 34 }] });
+  const neck = field(dialog, 'neckTo');
+  assert.eq(neck.value, '0');
+  neck.value = '30';
+  neck.dispatchEvent(new Event('input', { bubbles: true }));
+  save(dialog);
+  assert.eq(JSON.stringify(saved.shank), JSON.stringify([{ diameter: 4.75, length: 15 }, { diameter: 6, length: 19 }]));
+});
+
 // --- the G-code listing ------------------------------------------------------
 
 test('the G-code listing draws the window you are looking at, not the whole file', () => {

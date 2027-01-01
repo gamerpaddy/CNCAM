@@ -1359,17 +1359,33 @@ against its own idea of the answer.
   of them are), the outline. Nothing open: pockets are entered from above, and the
   outline, which then frees the part, is last. What the first cutter leaves is a
   corner, a corner drawn sharp or a gap, and each names the largest cutter that
-  clears it; `Cutters` picks one or two from those by minutes, at the cube of the
-  diameter for clearing and a fixed price for a tool change. A cutter is not sent
+  clears it; `Cutters` picks a run of up to three sizes from those by minutes, at the
+  cube of the diameter for clearing and a fixed price for a tool change, and every place
+  has to meet one that is stiff enough to go to the bottom of it. A pass is held to the
+  floors its cutter is stiff enough for (`bottomZ`). A cutter is not sent
   into a gap less than `ROOM` wider than itself: it keeps an allowance off both walls.
+
+  Each says how deep it goes, twice: `depth` between the walls of the place itself, and
+  `reach` below the top of the part, which is as deep as there can be a wall beside it.
+  A cutter that is made up for a proposal is given that reach (`lengthen` in
+  `doc/feature-tools.js`): a neck behind the flutes of an end mill, longer flutes on a
+  drill. One of the user's own is picked by it, and is said to be missing when only
+  short ones go in. Before that a ⌀5 went 23 mm down a gap with its ⌀6 shank in both
+  walls: `sim.bodyCut` finds it, and every plan that is tested is asked.
+
   A hole is drilled, bored from ⌀16 up, and milled where a narrower one goes on from
   its floor or it is shallow with a flat one.
 
   `milling-plan.test.js` makes the plans the way the app does and lays the billet
-  against the part. Three hundred random parts through the same loop found most of
+  against the part. Six hundred random parts through the same loop found most of
   what is special-cased here and in the strategies, each one a cut that looked right
   in the list; a plan may leave corners drawn sharp and the cone of a drill point,
   which are said, and nothing else.
+- **A warning that is answered** (`ANSWERED` in `app/op-status.js`). A note can say what
+  it is `about` (`cl.warn(text, about)`). Roughing says what stands where its cutter was
+  too wide, and with a narrower one over the same ground further down the list that is
+  a note and no warning: else every plan of a part with a narrow slot had a triangle
+  beside its first line, and a triangle that is always there is not read.
 - **Recognition of a turned part** (`engine/turned-features.js`). From the two
   profiles the strategies plan from (`turningProfile`, `boreProfile`), and with
   `enclosedRecesses` from turning itself for the grooves, for the same reason. A

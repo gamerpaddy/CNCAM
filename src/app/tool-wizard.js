@@ -28,7 +28,7 @@ import {
 import {
   toolFromPreset, suggestCutting, suggestName, machineForType,
   toolWarnings, cuttingReadout, defaultsForType, coarsePitch,
-  loadCatalogs, DEFAULT_CATALOG,
+  loadCatalogs, DEFAULT_CATALOG, neckOf,
 } from '../doc/tool-library.js';
 import { materialOf } from '../doc/materials.js';
 import { toolLength, reachCheck, latheReachOf, fluteLengthOf } from '../engine/tool-geometry.js';
@@ -181,6 +181,12 @@ const SIZE_FIELDS = [
     hint: 'Cutting edges. More flutes, more feed at the same chip load — and less room for the chips.',
   },
   {
+    key: 'neckTo', label: 'Neck to (mm)', step: 1, min: 0,
+    when: (t) => NECKED.has(t.type),
+    hint: 'For a long-reach cutter, ground away behind its flutes: from the tip to where '
+      + 'the full shank starts. 0 when it has no neck.',
+  },
+  {
     key: 'shankDiameter', label: 'Shank ⌀ (mm)', step: 0.1, min: 0.5,
     when: (t) => !isLathe(t),
     hint: 'What goes in the collet. Wider than the cutter and it limits how deep you can go.',
@@ -205,6 +211,11 @@ function isLathe(draft) { return isLatheTool(draft.type); }
 
 /** Tools whose geometry is an indexable insert rather than a ground end. */
 function isInsert(draft) { return draft.type === 'turning' || draft.type === 'boring'; }
+
+/** The families that come ground away behind their flutes, to reach further down. */
+const NECKED = new Set(['flat', 'ball', 'bull', 'threadmill']);
+/** The sizes a neck goes by. */
+const RESIZES_THE_NECK = new Set(['neckTo', 'fluteLength', 'diameter']);
 
 /** Sizes that other fields are computed from, so changing one re-derives. */
 const DERIVING = new Set([
@@ -268,8 +279,11 @@ export function openToolWizard({
     leadThreads: 2,
     fluteLength: 20,
     flutes: 2,
+    neckTo: 0,
+    neck: null,               // the stack a tool came with, until one of its sizes is typed
     shankDiameter: 6,
     stickout: 45,
+    holder: null,             // the one it is in, which this dialog draws and does not ask for
     spindleRpm: 10000,
     feedCut: 800,
     feedPlunge: 300,
@@ -287,7 +301,11 @@ export function openToolWizard({
   // about the tool counts as decided: nothing the user measured is re-derived
   // out from under them when the dialog opens.
   if (editing) {
-    const shank = editing.shank?.[0];
+    // the last of the stack is what goes in the collet; anything under it is a neck
+    const stack = editing.shank ?? [];
+    const shank = stack[stack.length - 1];
+    const neck = stack.slice(0, -1);
+    const upTo = (list) => fluteLengthOf(editing) + list.reduce((sum, s) => sum + s.length, 0);
     Object.assign(draft, {
       type: editing.type,
       diameter: editing.diameter ?? draft.diameter,
@@ -310,8 +328,11 @@ export function openToolWizard({
       leadThreads: editing.leadThreads ?? 2,
       fluteLength: fluteLengthOf(editing) || draft.fluteLength,
       flutes: editing.flutes ?? draft.flutes,
+      neckTo: neck.length ? Math.round(upTo(neck) * 100) / 100 : 0,
+      neck,
       shankDiameter: shank?.diameter ?? draft.shankDiameter,
-      stickout: shank ? Math.round(fluteLengthOf(editing) + shank.length) : draft.stickout,
+      stickout: shank ? Math.round(upTo(stack)) : draft.stickout,
+      holder: editing.holder?.length ? editing.holder : null,
       spindleRpm: editing.spindleRpm ?? draft.spindleRpm,
       feedCut: editing.feedCut ?? draft.feedCut,
       feedPlunge: editing.feedPlunge ?? draft.feedPlunge,
@@ -383,6 +404,8 @@ export function openToolWizard({
     // nothing about a drill, so changing family hands them all back to the
     // suggestion — which is the one thing that must not happen merely because
     // the dialog opened on a tool that already existed.
+    draft.neckTo = 0;
+    draft.neck = null;
     draft.fluteEdited = false;
     draft.shankEdited = false;
     draft.stickoutEdited = false;
@@ -439,7 +462,8 @@ export function openToolWizard({
   function toolFromDraft() {
     // stickout is tip-to-holder, so the shank is whatever of it the flutes
     // do not already account for
-    const shankLength = Math.max(1, draft.stickout - draft.fluteLength);
+    const neck = draft.neck ?? neckOf(draft.diameter, draft.neckTo - draft.fluteLength);
+    const shankLength = Math.max(1, draft.stickout - draft.fluteLength - neck.reduce((sum, s) => sum + s.length, 0));
     const lathe = isLathe(draft);
     return toolFromPreset({
       name: draft.name || suggestName(draft),
@@ -474,7 +498,10 @@ export function openToolWizard({
       // a lathe tool has no collet shank to describe; toolFromPreset drops
       // these for lathe families anyway, and passing them would only invite the
       // question of what they mean
-      ...(lathe ? {} : { shank: [{ diameter: draft.shankDiameter, length: shankLength }] }),
+      ...(lathe ? {} : {
+        shank: [...neck, { diameter: draft.shankDiameter, length: shankLength }],
+        ...(draft.holder ? { holder: draft.holder } : {}),
+      }),
       spindleRpm: draft.spindleRpm,
       feedCut: draft.feedCut,
       feedPlunge: draft.feedPlunge,
@@ -569,6 +596,7 @@ export function openToolWizard({
       if (spec.key === 'fluteLength') draft.fluteEdited = true;
       if (spec.key === 'shankDiameter') draft.shankEdited = true;
       if (spec.key === 'stickout') draft.stickoutEdited = true;
+      if (RESIZES_THE_NECK.has(spec.key)) draft.neck = null;
       // …and a pitch that was typed is a thread that was chosen, not a coarse
       // one to be filled back in the next time a diameter moves
       if (spec.key === 'pitch') draft.pitchEdited = true;

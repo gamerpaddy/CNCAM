@@ -18,6 +18,7 @@ import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { verifyRun } from '../engine/verify.js';
 import { OP, MOVE_STRIDE } from '../engine/cl.js';
+import { reachCheck } from '../engine/tool-geometry.js';
 import { computeBounds } from '../geom/mesh.js';
 import {
   makeMilled, makeRevolved, makeRamp, makeChamfered, rectLoop as rect, circleLoop as circle,
@@ -49,6 +50,23 @@ const PARTS = {
   // a counterbore that opens into a step by a mouth narrower than itself
   'counterbore in the edge of a step': () => inBillet(makeMilled([rect(0, 0, 60, 45)], 14, [
     { loops: [rect(36, -1, 61, 46)], floor: 8 }, { loops: [circle(31.5, 22, 6.25)], floor: 5 }])),
+  // a slot that is deeper than the flutes of a cutter that goes in it are long
+  'deep slot': () => inBillet(makeMilled([rect(0, 0, 44, 34)], 22, [{ loops: [rect(-1, 14, 45, 19.8)], floor: 3 }])),
+  // the corners of the window are met from over the slot beside it, and there the shank has
+  // the rim of the slot to clear as well
+  'sharp window beside a slot': () => inBillet(makeMilled([rect(0, 0, 56, 40)], 9, [
+    { loops: [rect(-1, 22, 57, 24.5)], floor: 2 }, { loops: [rect(12, 25.5, 34, 35)], floor: 0 }])),
+  // the cutter for the slot has no business on the wall of the hole, three times as deep
+  'narrow slot and a wide hole': () => inBillet(makeMilled([rect(0, 0, 48, 44)], 20, [
+    { loops: [rect(-1, 6, 49, 8.5)], floor: 15.5 }, { loops: [circle(24, 26, 13)], floor: 7 }])),
+  // one is milled for its flat floor and the other drilled, and they are one size
+  'a recess and a hole of one size': () => inBillet(makeMilled([rect(0, 0, 44, 30)], 20, [
+    { loops: [circle(12, 15, 4.25)], floor: 16 }, { loops: [circle(31, 15, 4.25)], floor: 0 }])),
+  // the cutter made for the pocket is a small one, and not the one to cut the outline with
+  'small pocket in a tall block': () => inBillet(makeMilled([rect(0, 0, 44, 34)], 22, [{ loops: [rect(12, 12, 31, 18, 2.9)], floor: 18 }]), { margin: 1, top: 0 }),
+  // a spot drill and a drill, close under a wall
+  'hole at the foot of a wall': () => inBillet(makeMilled([rect(0, 0, 44, 34)], 21, [
+    { loops: [rect(12, -1, 45, 35)], floor: 12 }, { loops: [circle(14.8, 17, 2.75)], floor: 0 }])),
   // nothing of the billet stands round it
   'as large as its billet': () => inBillet(makeMilled([rect(0, 0, 50, 40)], 12, [
     { loops: [rect(30, -1, 51, 41)], floor: 6 }, { loops: [circle(14, 20, 3)], floor: 0 }]), { margin: 0 }),
@@ -103,6 +121,7 @@ function against(part, ops) {
     left: check.excess.reduce((sum, mm) => sum + mm * cell, 0),
     gouge: check.worstGouge?.depth ?? check.gouge.reduce((a, b) => Math.max(a, b), 0),
     crash: sim.rapidCut,
+    body: sim.bodyCut,
   };
 }
 
@@ -111,11 +130,12 @@ for (const [name, build] of Object.entries(PARTS)) {
     const part = build();
     const ops = make(part);
     for (const { id, cl } of ops) assert.ok(cl.count > 0, `${id} makes no moves: ${cl.notes.map((n) => n.text).join(' / ')}`);
-    const { left, gouge, crash } = against(part, ops);
+    const { left, gouge, crash, body } = against(part, ops);
     const plan = ops.map((o) => `${o.id} ⌀${o.tool.diameter}`).join(', ');
     assert.ok(left < 12, `${left.toFixed(1)} mm³ left by ${plan}`);
     assert.ok(gouge < 0.06, `cut ${gouge.toFixed(3)} mm into the part by ${plan}`);
     assert.eq(crash.count, 0, `a rapid ${crash.depth.toFixed(2)} mm deep in metal in ${plan}`);
+    assert.eq(body.count, 0, `a shank or a holder ${body.depth.toFixed(2)} mm deep in metal in ${plan}`);
   });
 }
 
@@ -154,6 +174,22 @@ test('two cutters where they are quicker than one: the small one only goes where
   assert.ok(minutes(planned) < 0.7 * minutes([{ cl: alone }]), `${minutes(planned).toFixed(2)} min against ${minutes([{ cl: alone }]).toFixed(2)}`);
 });
 
+test('the small cutter for a slot stays in it: not on the wall of the hole beside it, nor deeper than the slot', () => {
+  // the hole has 48 sides, and the ⌀12 on its way round leaves 0.02mm in each of the corners
+  const ops = make(PARTS['narrow slot and a wide hole']());
+  const small = ops.find((o) => o.id.startsWith('rest-'));
+  assert.eq(small.params.bottomZ, 15.5);
+  const { cl } = small;
+  let inSlot = 0;
+  let inHole = 0;
+  for (let i = 0; i < cl.count; i++) {
+    const [op, x, y] = cl.moves.subarray(i * MOVE_STRIDE, i * MOVE_STRIDE + 3);
+    if (op !== OP.LINE) continue;
+    if (Math.hypot(x - 24, y - 26) < 13) inHole++; else if (y > 6 && y < 8.5) inSlot++;
+  }
+  assert.ok(inSlot > 0 && inHole === 0, `${inSlot} moves in the slot and ${inHole} in the hole`);
+});
+
 test('a plan for somebody’s own cutters uses those, and says which gap none of them goes down', () => {
   const part = PARTS['two pockets']();
   const own = (diameter, number) => Object.assign(createTool('flat'), { number, diameter, spindleRpm: 8000, feedCut: 800, feedPlunge: 250 });
@@ -167,6 +203,24 @@ test('a plan for somebody’s own cutters uses those, and says which gap none of
   const got = toolForSpec(rest.toolSpec, [rack[0]], { rackOnly: true });
   assert.eq(got.tool, null);
   assert.ok(/⌀5 or under/.test(got.missing), got.missing);
+});
+
+test('and only the ones long enough for it: a short cutter is passed over, or said to be missing', () => {
+  const part = PARTS['deep slot']();
+  const own = (diameter, number, flute, shank) => Object.assign(createTool('flat'), {
+    number, diameter, fluteLength: flute, shank: [{ diameter: shank, length: 40 }], spindleRpm: 8000, feedCut: 800, feedPlunge: 250,
+  });
+  const sizesOf = (rack) => rack.map((t) => ({ diameter: t.diameter, reach: reachCheck(t, Infinity).maxDepth }));
+  // the 5 goes in the slot, and its ⌀6 shank is at the rim 15mm down; the 4 is that wide all the way up
+  const rack = [own(12, 1, 30, 12), own(5, 2, 15, 6), own(4, 3, 12, 4)];
+  const ops = make(part, { rack, rackOnly: true, sizes: sizesOf(rack) });
+  assert.eq([...new Set(ops.map((o) => o.tool.diameter))].sort((a, b) => a - b).join(), '4,12');
+  const { left, body } = against(part, ops);
+  assert.ok(left < 12 && body.count === 0, `${left.toFixed(1)} mm³ left, ${body.count} with the shank in the metal`);
+  const short = rack.slice(0, 2);
+  const rest = recogniseFeatures(part.mesh, { stock: part.stock, sizes: sizesOf(short) }).proposals.find((p) => p.id.startsWith('rest-'));
+  const got = toolForSpec(rest.toolSpec, short, { rackOnly: true });
+  assert.ok(!got.tool && /⌀5 or under that goes 19 mm deep/.test(got.missing), got.missing ?? got.tool.name);
 });
 
 test('a counterbore is milled flat, after one spot and the drill that goes on down from it', () => {

@@ -21,7 +21,7 @@
 
 import {
   diffLoops, intersectLoops, clipOpenPaths, loopToOpenPath, offsetLoops, loopArea,
-  unionWithHoles, unionLoops,
+  unionWithHoles, unionLoops, loopsBounds,
 } from '../geom/clipper.js';
 import { pointInLoops } from '../geom/inside.js';
 
@@ -470,6 +470,8 @@ export function applyRegionsToArea(loops, regions, {
 
 /** The thinnest film of standing metal a rest pass goes back for, in mm. */
 const FILM = 0.02;
+/** …where it is a film, all along a wall. A speck has to be thicker, or longer than this, mm. */
+const SPECK = { thick: 0.06, long: 2 };
 
 /**
  * What is left of a region once the cleared ground is out of it, less the
@@ -493,6 +495,13 @@ const FILM = 0.02;
  * there for. A piece is kept when some of that metal is thicker than a film,
  * and dropped when none of it is.
  *
+ * Nor is it there for a speck. A round hole is a polygon here, and a ⌀12 cutter on its
+ * way round one of 48 sides leaves 0.02mm in each of the 48 corners, three quarters of a
+ * millimetre long. A ⌀2 cutter sent after a narrow slot called at every one of them on
+ * every level, 13mm down the wall of a ⌀26 hole: that was most of its ten minutes.
+ * An allowance as thin is another matter. It is all along the wall, and is what the
+ * pass is for.
+ *
  * Whole pieces, kept or dropped; never trimmed. Trimming would put a new edge
  * through a region the walker is about to offset, for the sake of a few
  * millimetres of path.
@@ -501,7 +510,7 @@ function reachingMetal(loops, cleared, radius, tolerance) {
   if (loops.length === 0 || cleared.length === 0 || !(radius > 0)) return loops;
   const film = Math.max(FILM, 2 * tolerance);
   const metal = diffLoops(offsetLoops(loops, radius, tolerance), cleared);
-  const thick = metal.length ? offsetLoops(metal, -film / 2, tolerance) : [];
+  const thick = metal.length ? withoutSpecks(offsetLoops(metal, -film / 2, tolerance), film, tolerance) : [];
   if (thick.length === 0) return [];
   // back out to full size, and then to every centre whose cutter touches it
   const within = offsetLoops(thick, film / 2 + radius + tolerance, tolerance);
@@ -513,6 +522,18 @@ function reachingMetal(loops, cleared, radius, tolerance) {
     kept.push(outer, ...holes);
   }
   return dropped ? kept : loops;
+}
+
+/** Standing metal, `film` of its thickness off, less the pieces that are a SPECK. */
+function withoutSpecks(metal, film, tolerance) {
+  const kept = [];
+  for (const { outer, holes } of unionWithHoles(metal)) {
+    const { min, max } = loopsBounds([outer]);
+    if (Math.hypot(max[0] - min[0], max[1] - min[1]) < SPECK.long
+      && offsetLoops([outer, ...holes], (film - SPECK.thick) / 2, tolerance).length === 0) continue;
+    kept.push(outer, ...holes);
+  }
+  return kept;
 }
 
 /**

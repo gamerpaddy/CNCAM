@@ -19,6 +19,7 @@ import { CLBuilder, FEED, lastXY } from '../cl.js';
 import { plural, verb, allOf } from '../text.js';
 import { computeBounds } from '../../geom/mesh.js';
 import { applyCutting } from '../cutting.js';
+import { fluteLengthOf, shankWidthBetween } from '../tool-geometry.js';
 import {
   approach, entryPlane, holeSurfaceZ, crossingPlane, goHome,
 } from '../heights.js';
@@ -109,7 +110,9 @@ export function generateBore({
     const zTop = params.topZ >= hole.top - 1e-6 ? surface : Math.min(params.topZ, surface);
     const zBottom = perHole ? Math.max(hole.bottom, params.bottomZ) : params.bottomZ;
     if (!(zTop > zBottom + 1e-6)) continue;
-    if (tool.fluteLength > 0 && zTop - zBottom > tool.fluteLength) tooDeep++;
+    // past the flutes it is the shank that runs along the wall, unless it is thinner
+    const flute = fluteLengthOf(tool);
+    if (zTop - zBottom > flute && shankWidthBetween(tool, flute, zTop - zBottom) > toolR - 0.01) tooDeep++;
 
     const finishR = hole.r - toolR;
     // an allowance thicker than the annulus itself would put the roughing pass
@@ -170,7 +173,7 @@ export function generateBore({
     + (found.length > done.length ? ` — ${plural(found.length - done.length, 'hole')} skipped` : ''));
   if (tooDeep > 0) {
     cl.warn(`${plural(tooDeep, 'bore')} ${verb(tooDeep, 'goes', 'go')} deeper than the `
-      + `cutter's ${tool.fluteLength}mm of flute`);
+      + `cutter's ${+fluteLengthOf(tool).toFixed(2)}mm of flute, and the shank above them rubs the wall`);
   }
   return cl.finish();
 }
