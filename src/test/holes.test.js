@@ -1,5 +1,6 @@
 import { test, assert } from './runner.js';
 import { generateToolpath } from '../engine/toolpath.js';
+import { defaultParamsFor } from '../engine/op-defaults.js';
 import { buildGcode } from '../post/index.js';
 import { readGcode, tapCutFinding } from '../engine/backplot.js';
 import { simulateRemoval } from '../engine/simulate.js';
@@ -641,6 +642,32 @@ test('a blind hole is drilled to its own floor and spotted from its own surface,
   assert.eq(spot.length, 1, 'one spot, in the counterbore floor');
   assert.close(spot[0].z, COUNTERBORE_FLOOR - 3, 0.02,
     `the cone is sunk from the real surface: Z${spot[0].z.toFixed(3)}, wanted ${COUNTERBORE_FLOOR - 3}`);
+});
+
+test('a hole in the floor of a counterbore is spotted once something has cut the counterbore, and not before', () => {
+  const FLOOR = 12;
+  const stepped = makeRevolved([[3, 0], [20, 0], [20, 20], [6, 20], [6, FLOOR], [3, FLOOR], [3, 0]], 48);
+  const stock = { kind: 'box', min: [-20, -20, 0], max: [20, 20, 20] };
+  const spots = (earlier) => {
+    const cl = generateToolpath({
+      type: 'spot', name: 'spot', tool: SPOT, mesh: stepped, stock, earlier,
+      params: { ...defaultParamsFor('spot', { stock, tool: SPOT, modelBounds: { min: stock.min, max: stock.max } }), spotDiameter: 4 },
+    });
+    return { depths: drillMoves(cl).map((m) => Math.round(m.z)).sort((a, b) => a - b).join(), said: notes(cl) };
+  };
+  // nothing known about the operations before it: both, as the settings say
+  assert.eq(spots(undefined).depths, '10,18');
+  // known, and there are none: a plunge through 8mm of metal is not a spot
+  assert.eq(spots([]).depths, '18');
+  assert.ok(/no operation before this has cut/.test(spots([]).said), spots([]).said);
+  const mill = { type: 'flat', diameter: 6 };
+  const bore = { type: 'bore', tool: mill, params: { boreDiameter: 12 }, enabled: true };
+  assert.eq(spots([bore]).depths, '10,18', 'bored: the one in its floor as well');
+  assert.eq(spots([{ ...bore, enabled: false }]).depths, '18', 'an operation that is switched off has cut nothing');
+  assert.eq(spots([{ ...bore, params: { boreDiameter: 20 } }]).depths, '18', 'nor has a bore of another size');
+  assert.eq(spots([{ type: 'pocket', tool: mill, params: {} }]).depths, '10,18', 'a pocket opens every hole wider than its cutter');
+  assert.eq(spots([{ type: 'pocket', tool: mill, params: { drilledUpTo: 12 } }]).depths, '18', 'unless those are left to the drill');
+  assert.eq(spots([{ type: 'drill', tool: { type: 'drill', diameter: 12 }, params: {} }]).depths, '10,18');
 });
 
 test('a drawing of circles drills with no model in the project at all', () => {

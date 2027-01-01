@@ -13,6 +13,8 @@ import {
 import { MILL_SIZES } from '../engine/features.js';
 import { BORING_BARS, BAR_OVERHANG, boringBarFor } from '../engine/turned-features.js';
 import { suitsStrategy } from '../engine/tool-match.js';
+import { tipAngleOf } from '../engine/tool-geometry.js';
+import { maxWidthFor } from '../engine/strategies/chamfer.js';
 
 const DIAMETER_MATCH = 0.05;
 
@@ -101,17 +103,35 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
     if (have) return found(have);
     return rackOnly ? none('a ball nose end mill') : made('ball', { diameter: millSizeFor(limit === Infinity ? 6 : limit) });
   }
+  // A chamfer that is drawn on the part wants the angle it is drawn at, and cone enough
+  // for its width. A spot drill with that point makes the same cut, for whoever has one
+  // and not the other.
+  if (spec.family === 'chamfer') {
+    const reaches = (t) => Math.abs(tipAngleOf(t) - spec.tipAngle) <= 1 && maxWidthFor(t, CHAMFER_CLEARANCE) >= spec.width - 1e-6;
+    const narrowest = (type) => pick(milling.filter((t) => t.type === type && reaches(t)), (a, b) => a.diameter - b.diameter);
+    const have = narrowest('chamfer') ?? (rackOnly ? narrowest('spot') : null);
+    if (have) return found(have);
+    if (rackOnly) return none(`a ${spec.tipAngle}° chamfer mill that cuts ${trim(spec.width)} mm wide`);
+    const sizes = CHAMFER_SIZES.filter((diameter) => reaches({ ...createTool('chamfer'), diameter, tipAngle: spec.tipAngle, tipDiameter: 0.2 }));
+    return made('chamfer', { diameter: sizes[0] ?? CHAMFER_SIZES[CHAMFER_SIZES.length - 1], tipAngle: spec.tipAngle });
+  }
   // an end mill, no wider than the feature allows. `soft` is a size preferred
   // and not a size required (the outline and the roughing are not narrower than
-  // anything): a rack with only wider ones gets the narrowest of them.
+  // anything): a rack with only wider ones gets the narrowest of them. `square` is
+  // for the ones that finish a floor against a wall, where a bull nose leaves its corner.
   const limit = spec.maxDiameter > 0 ? spec.maxDiameter : Infinity;
   const mills = milling.filter((t) => t.type === 'flat' || t.type === 'bull');
-  const have = pick(mills.filter((t) => t.diameter <= limit + 1e-9), (a, b) => b.diameter - a.diameter)
+  const largest = (list) => pick(list.filter((t) => t.diameter <= limit + 1e-9), (a, b) => b.diameter - a.diameter || (a.type === 'flat' ? -1 : 1));
+  const have = (spec.square ? largest(mills.filter((t) => t.type === 'flat')) : null) ?? largest(mills)
     ?? (spec.soft ? pick(mills, (a, b) => a.diameter - b.diameter) : null);
   if (have) return found(have);
   if (rackOnly) return none(limit === Infinity ? 'an end mill' : `an end mill of ⌀${Math.round(limit * 10) / 10} or under`);
   return made('flat', { diameter: millSizeFor(limit === Infinity ? 12 : limit) });
 }
+
+/** The sizes a chamfer mill comes in, mm, and how far past the chamfer its tip goes (op-defaults.js chamfer). */
+const CHAMFER_SIZES = [6, 8, 10, 12, 16, 20];
+const CHAMFER_CLEARANCE = 0.3;
 
 const LATHE_FAMILIES = new Set(['turning', 'boring', 'parting', 'threading']);
 

@@ -87,6 +87,8 @@ import './materials.test.js';
 import './feed-opt.test.js';
 import './order.test.js';
 import './features.test.js';
+import './spaces.test.js';
+import './milling-plan.test.js';
 import './finishing-extra.test.js';
 import './waterline.test.js';
 import './surface-passes.test.js';

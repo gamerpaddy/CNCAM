@@ -49,6 +49,7 @@ import {
 import { applyCutting } from '../cutting.js';
 import { tipAngleOf } from '../tool-geometry.js';
 import { surfaceProbe } from '../../geom/heightmap.js';
+import { pointInLoops } from '../../geom/inside.js';
 import { computeBounds } from '../../geom/mesh.js';
 import { drawnChamfers } from '../edge-breaks.js';
 
@@ -199,6 +200,13 @@ export function generateChamfer({
   const edge = at(edgeZ - gap);
   const shadow = wallUnder(edge, at(edgeZ - full.faceDepth - gap), width, tolerance);
   const { outers, holes } = splitBoundaries(shadow, which);
+  // Wanted only where one is drawn. The cone's rim runs along the top face as it is
+  // drawn there, and would cut into it along an edge that was left sharp: half the width
+  // in says which of the two an edge is, and nearly all of it where the one stops.
+  const drawn = which === 'drawn' ? {
+    sharp: offsetLoops(edge, full.offset + width / 2, tolerance),
+    face: offsetLoops(edge, full.offset + 0.98 * width - 0.02, tolerance),
+  } : null;
   if (outers.length === 0 && holes.length === 0) {
     cl.warn(`nothing to chamfer at Z${edgeZ.toFixed(2)} — Top Z is the edge the tool breaks, `
       + 'so it belongs on the surface the edge is in');
@@ -295,13 +303,16 @@ export function generateChamfer({
         includeGrow: reach.includeGrow,
       });
       const last = pass === passes ? missed : null;
+      const addSpan = (path) => spans.push(...(clearSpans(path, { walls, ground, missed: last }) ?? [path]));
       for (const path of closed) {
+        const parts = drawn && alongDrawn(loopToOpenPath(path), drawn);
+        if (parts) { parts.forEach(addSpan); continue; }
         const kept = clearSpans(path, { walls, ground, closed: true, missed: last });
         if (!kept) laps.push(path);
         else spans.push(...kept);
         if (!kept && isHole) holeLaps.add(path);
       }
-      for (const path of open) spans.push(...(clearSpans(path, { walls, ground, missed: last }) ?? [path]));
+      for (const path of open) ((drawn && alongDrawn(path, drawn)) || [path]).forEach(addSpan);
     }
     // Nearest first: a chamfer round eight holes visits eight boundaries, and
     // the order they come out of the offsetter in is not where they are. All of
@@ -326,7 +337,10 @@ export function generateChamfer({
       ? 'chamfer produced no passes — none of the picked faces has an edge at Z'
         + `${edgeZ.toFixed(2)}. Pick the face the sharp corner is *in*, and check Top Z is `
         + 'on that face (Model top snaps to it).'
-      : 'chamfer produced no passes — the offset profiles came back empty');
+      : drawn
+        ? `no chamfer ${width}mm wide is drawn on the edges at Z${edgeZ.toFixed(2)} — set Break `
+          + 'which edges to “Every edge” to break the sharp ones'
+        : 'chamfer produced no passes — the offset profiles came back empty');
   } else {
     // `tipAngleOf`, not the raw field, for the same reason the cut itself uses
     // it: a chamfer mill with the angle left blank is a 90° one, and the report
@@ -384,7 +398,6 @@ function wallUnder(edge, under, width, tolerance) {
  * ledge higher than the tip.
  */
 function clearSpans(path, { walls, ground, closed = false, missed = null }) {
-  const lengthOf = (paths) => paths.reduce((sum, p) => sum + pathLength(p), 0);
   const line = closed ? loopToOpenPath(path) : path;
   const whole = pathLength(line);
   const pastWalls = walls.length ? clipOpenPaths([line], walls, 'difference') : [line];
@@ -395,6 +408,41 @@ function clearSpans(path, { walls, ground, closed = false, missed = null }) {
   }
   if (lengthOf(kept) > whole - 0.01) return null;
   return joinEnds(kept).filter((p) => pathLength(p) > 0.05);
+}
+
+/**
+ * The parts of a lap that run along a chamfer that is drawn, or null when that is all
+ * of it.
+ *
+ * @param drawn.sharp where the lap of an edge that is sharp runs
+ * @param drawn.face where the cone would cut into the top face
+ */
+function alongDrawn(line, { sharp, face }) {
+  const kept = clipOpenPaths([line], sharp, 'difference');
+  if (lengthOf(kept) > pathLength(line) - 0.01) return null;
+  // round the corner at the end of it the cone comes closer to the face by the degree
+  const ends = (path) => backwards(startOutside(backwards(startOutside(path, face)), face));
+  return joinEnds(kept).map(ends).filter((p) => pathLength(p) > 0.05);
+}
+
+/** A path from the first point of it that is not inside these loops. */
+function startOutside(path, loops) {
+  for (let i = 0; i + 3 < path.length; i += 2) {
+    const [ax, ay, bx, by] = path.slice(i, i + 4);
+    const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 0.02));
+    for (let k = 0; k < n; k++) {
+      const x = ax + ((bx - ax) * k) / n;
+      const y = ay + ((by - ay) * k) / n;
+      if (!pointInLoops(loops, x, y)) return [x, y, ...path.slice(i + 2)];
+    }
+  }
+  return [];
+}
+
+function backwards(path) {
+  const out = [];
+  for (let i = path.length - 2; i >= 0; i -= 2) out.push(path[i], path[i + 1]);
+  return out;
 }
 
 /** Two spans that meet end to end are one: a lap is cut open where its loop happened to start. */
@@ -414,6 +462,8 @@ function joinEnds(paths) {
   }
   return out;
 }
+
+const lengthOf = (paths) => paths.reduce((sum, p) => sum + pathLength(p), 0);
 
 function pathLength(path) {
   let sum = 0;
@@ -590,7 +640,7 @@ export function maxWidthFor(tool, clearance = 0) {
  * material faces — because that is what decides which side of them the tool
  * goes, and it is the only thing that does.
  *
- * @param which 'outer' | 'holes' | 'all'
+ * @param which 'outer' | 'holes'; both for anything else
  */
 export function splitBoundaries(shadow, which = 'all') {
   const outers = [];

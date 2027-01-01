@@ -121,6 +121,9 @@ export function laidOver(plan, heightAt, walk) {
  * Coarse on purpose. Nothing is cut from it: it says which side of a line to look
  * on, how steep the ground is, and roughly where the walls are, and every number
  * that reaches the path is asked of the drop cutter again.
+ *
+ * @returns `{ nx, ny, x0, y0, h, z, doing, done }` — `done` the height of the ground
+ *   that is left out because it is finished already, where there is any
  */
 export function surveySurface({ visit, box, step }) {
   const width = Math.max(1e-6, box.max[0] - box.min[0]);
@@ -133,17 +136,24 @@ export function surveySurface({ visit, box, step }) {
   const y0 = box.min[1] - h;
   const z = new Float32Array(nx * ny).fill(NaN);
   const doing = new Uint8Array(nx * ny);
+  let done = null;
   for (let j = 1; j < ny - 1; j++) {
     for (let i = 1; i < nx - 1; i++) {
       const p = visit(x0 + i * h, y0 + j * h);
-      if (p[2] === null) continue;
       const k = j * nx + i;
+      if (p[2] === null) {
+        if (p[4] !== undefined) (done ??= new Float32Array(nx * ny).fill(NaN))[k] = p[4];
+        continue;
+      }
       z[k] = p[2];
       doing[k] = visit.doing;
     }
   }
-  return { nx, ny, x0, y0, h, z, doing };
+  return { nx, ny, x0, y0, h, z, doing, done };
 }
+
+/** How high what the cutter would meet at a node stands, when it is not ground to finish. */
+const standing = ({ z, doing, done }, k) => (doing[k] === DOING.PASSING ? z[k] : done ? done[k] : NaN);
 
 /**
  * How far past the edge of a face a row still has to run: half a stepover, or the
@@ -451,7 +461,7 @@ function withLedges(survey) {
       if (doing[k] !== DOING.PASSING) continue;
       for (const d of [1, -1, nx, -nx]) {
         // further up in one step than rolling over an edge takes it
-        if (doing[k + d] === DOING.PASSING && z[k + d] - z[k] > 6 * h + 0.2) {
+        if (standing(survey, k + d) - z[k] > 6 * h + 0.2) {
           ledge ??= new Uint8Array(nx * ny);
           ledge[k] = 1;
           break;
@@ -501,7 +511,7 @@ export function wallFeet({ visit, survey: seen, radius, tolerance }) {
     let walls = 0;
     for (let n = 0; n < count; n++) {
       const a = loop[n * 2]; const b = loop[n * 2 + 1];
-      if (doing[b] !== DOING.PASSING || !(z[b] > z[a] + stands)) { spots.push(null); continue; }
+      if (!(standing(survey, b) > z[a] + stands)) { spots.push(null); continue; }
       let lo = 0;
       let hi = 1;
       const ax = X(a); const ay = Y(a); const dx = X(b) - ax; const dy = Y(b) - ay;

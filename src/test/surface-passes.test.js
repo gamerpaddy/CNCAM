@@ -8,7 +8,7 @@ import { createDropCutter } from '../geom/drop-cutter.js';
 import { surfaceProbe } from '../geom/heightmap.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import {
-  makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock, makeRevolved,
+  makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock, makeRevolved, makeMilled, rectLoop,
 } from './fixtures.js';
 import { walkLine } from '../engine/strategies/surface-passes.js';
 
@@ -257,4 +257,20 @@ test('level ground only: the floors and shelves are finished and the slopes are 
   assert.ok(none.cl.notes.some((note) => note.level === 'warn' && /no level ground/.test(note.text)),
     none.cl.notes.map((note) => note.text).join(' / '));
   assert.ok(!none.cl.notes.some((note) => /buried across its width/.test(note.text)), 'nor is it warned off steps it never meets');
+});
+
+test('a wall is finished along its foot whether or not the ground over it is finished already', () => {
+  // the roughing left 0.3mm on the wall of a shelf, and the top it stands under is faced
+  const shelf = makeMilled([rectLoop(0, 0, 50, 40)], 14, [{ loops: [rectLoop(30, -1, 51, 41)], floor: 6 }]);
+  const everywhere = [rectLoop(-10, -10, 60, 50)];
+  const faced = [{ z: 14, loops: everywhere, level: everywhere }];
+  const along = (regions) => {
+    const run = finish('parallel3d', shelf, FLAT, { levelOnly: true, restMachining: true }, { earlier: ROUGH, regions });
+    // how much of the wall at x 30 the edge of the cutter has run along, down at the floor
+    return run.moves.filter(({ a, b, cut }) => cut && Math.abs(a[2] - 6) < 0.01 && Math.abs(b[2] - 6) < 0.01
+      && Math.abs(a[0] - 33) < 0.02 && Math.abs(b[0] - 33) < 0.02).reduce((sum, { a, b }) => sum + Math.abs(b[1] - a[1]), 0);
+  };
+  assert.ok(along(null) > 38, `${along(null).toFixed(1)}mm of a 40mm wall`);
+  const regions = { include: [], avoid: [], cleared: faced, edgePaths: [] };
+  assert.ok(along(regions) > 38, `behind a facing pass: ${along(regions).toFixed(1)}mm of it`);
 });

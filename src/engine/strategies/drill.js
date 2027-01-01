@@ -560,7 +560,53 @@ export function fitCircle(loop) {
     const d = Math.hypot(loop[i * 2] - cx, loop[i * 2 + 1] - cy);
     if (Math.abs(d - r) > tol) return null;
   }
-  return { cx, cy, r };
+  return facetedAllRound(loop, cx, cy) ? { cx, cy, r } : null;
+}
+
+/** The longest side a circle is drawn with, as the angle it is seen under: a hexagon's. */
+const LONGEST_SIDE = (62 * Math.PI) / 180;
+/** Sides shorter than this make a circle whatever the others are like. */
+const FINE_SIDE = (12 * Math.PI) / 180;
+
+/**
+ * Whether the sides between the points go round as the points do.
+ *
+ * Points on a circle are not a circle. A pocket near enough square with its corners
+ * rounded has points only in its corners, and all of those are as far from the middle
+ * as each other: a 55×50 with 5mm corners passed for a ⌀69 hole. What gives it away is
+ * the straight runs between: a circle's sides are all about as long as each other,
+ * and a rounded square has four long ones and a great many short.
+ */
+function facetedAllRound(loop, cx, cy) {
+  const n = loop.length / 2;
+  const sides = [];        // the angle each straight run is seen under from the middle
+  let runX = 0;
+  let runY = 0;
+  let seen = 0;
+  const turn = (i, j) => {
+    const ax = loop[i * 2] - cx, ay = loop[i * 2 + 1] - cy;
+    const bx = loop[j * 2] - cx, by = loop[j * 2 + 1] - cy;
+    return Math.abs(Math.atan2(ax * by - ay * bx, ax * bx + ay * by));
+  };
+  // where one facet of a wall is two triangles, the slice has a point in the middle of
+  // a side: a run goes on for as long as the direction does
+  const carriesOn = (dx, dy) => Math.abs(runX * dy - runY * dx) < 0.02 * Math.hypot(runX, runY) * Math.hypot(dx, dy);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const dx = loop[j * 2] - loop[i * 2];
+    const dy = loop[j * 2 + 1] - loop[i * 2 + 1];
+    if (seen > 0 && carriesOn(dx, dy)) { seen += turn(i, j); runX += dx; runY += dy; continue; }
+    if (seen > 0) sides.push(seen);
+    seen = turn(i, j);
+    runX = dx;
+    runY = dy;
+  }
+  sides.push(seen);
+  const longest = Math.max(...sides);
+  if (longest <= FINE_SIDE) return true;
+  if (longest > LONGEST_SIDE) return false;
+  const alike = sides.reduce((sum, a) => sum + (a >= longest / 2 ? a : 0), 0);
+  return alike > 1.5 * Math.PI;
 }
 
 /** Gaussian elimination on a 3×4 augmented matrix. */

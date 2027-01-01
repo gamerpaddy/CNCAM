@@ -200,7 +200,11 @@ export function makeEditActions(ctx, space) {
         type: o.type,
         toolDiameter: toolOf(o)?.diameter ?? 0,
         restricted: (o.regions?.include?.length ?? 0) > 0,
+        params: o.params,
       })),
+      // somebody's own end mills are the ones to plan with
+      sizes: ownsRack(doc.project.tools)
+        ? doc.project.tools.filter((t) => t.type === 'flat' || t.type === 'bull').map((t) => t.diameter) : null,
     });
   }
 

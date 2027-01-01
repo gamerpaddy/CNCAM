@@ -184,8 +184,7 @@ test('recognition sees every copy: three step plates have three pockets', async 
   const copies = gridCopies({ columns: 3, rows: 1, spacingX: 120, spacingY: 0 });
   const r = resolveSetup(setupWith(copies), [mesh], computeStock);
   const found = recogniseFeatures(mergeMeshes(r.meshes), { stock: r.stock });
-  const pocket = found.proposals.find((p) => p.id === 'pocket');
-  assert.ok(pocket && /^3 pockets/.test(pocket.label), pocket?.label);
+  assert.ok(/3 pockets, 3 gaps/.test(found.summary), found.summary);
 });
 
 test('overlap is by the boxes, with room for the cutter between parts', () => {

@@ -120,6 +120,21 @@ function holesFor(cl, {
   return { holes, found, topZ, bounds };
 }
 
+/** Operations that cut a round hole out to size whatever they were asked for, when it is wider than their cutter. */
+const CLEARS_HOLES = new Set(['pocket', 'adaptive', 'clear2d', 'bore']);
+
+/**
+ * Whether a milling operation takes a round hole of this diameter out to size on its
+ * way.
+ *
+ * @param op `{ type, cutter, params }` — `cutter` the diameter of what it holds
+ */
+export function opensHole({ type, cutter, params = {} }, diameter) {
+  if (!CLEARS_HOLES.has(type) || !(cutter > 0) || !(diameter > cutter * 1.05)) return false;
+  if (type !== 'bore') return !(params.drilledUpTo >= diameter - 0.05);
+  return !(params.boreDiameter > 0) || Math.abs(params.boreDiameter - diameter) <= (params.diameterTol ?? 0.5);
+}
+
 /**
  * Spot drilling: a shallow cone at every hole centre.
  *
@@ -135,9 +150,12 @@ function holesFor(cl, {
  * angle, sunk until it is `spotDiameter` across at the surface. Typing a depth
  * for that is asking somebody to do trigonometry to get a chamfer, with a
  * different answer for every tool in the drawer.
+ *
+ * @param earlier the operations ahead of this one, when they are known: a hole in the
+ *   floor of another is spotted once something has opened the other
  */
 export function generateSpot({
-  mesh, tool, params, regions, stock,
+  mesh, tool, params, regions, stock, earlier = null,
 }) {
   const cl = new CLBuilder();
   cl.toolChange(tool.number);
@@ -151,7 +169,7 @@ export function generateSpot({
   }
 
   const wanted = params.spotDiameter > 0 ? params.spotDiameter : 0;
-  const { holes: found, topZ } = holesFor(cl, {
+  const { holes: asked, found: all, topZ } = holesFor(cl, {
     mesh,
     tool,
     params,
@@ -167,6 +185,21 @@ export function generateSpot({
     // the ones that are drilled, when the big ones are milled
     upTo: params.drilledUpTo ?? 0,
   });
+  // A hole that starts in the floor of a wider one is under metal until the wider one
+  // has been cut, and a spot down there is a plunge through all of it: 31mm with a
+  // stubby ⌀6 on a deep counterbore. The one above it on the same centre is where the
+  // drill starts.
+  const under = (h) => !Array.isArray(earlier) ? false : all.some((over) => over !== h
+    && over.top > h.top + 0.1 && Math.hypot(over.cx - h.cx, over.cy - h.cy) < 0.1
+    && !earlier.some((op) => op.enabled !== false
+      && (opensHole({ type: op.type, cutter: op.tool?.diameter, params: op.params }, over.r * 2)
+        || (op.type === 'drill' && Math.abs((op.tool?.diameter ?? 0) - over.r * 2) <= (op.params?.diameterTol ?? 0.5)))));
+  const found = asked.filter((h) => !under(h));
+  if (found.length < asked.length) {
+    const shut = asked.length - found.length;
+    cl.info(`${plural(shut, 'hole')} ${verb(shut, 'starts', 'start')} in the floor of a wider one that no operation `
+      + `before this has cut: ${shut === 1 ? 'it is' : 'they are'} not spotted, only the wider one above`);
+  }
   if (found.length === 0) return cl.finish();
 
   const half = (angle * Math.PI) / 360;

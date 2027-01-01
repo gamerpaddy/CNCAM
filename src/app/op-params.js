@@ -59,12 +59,15 @@ export const DRILL_DEPTH_LABELS = {
   bottomZ: 'All holes to Bottom Z',
 };
 
-export const CHAMFER_EDGES = ['all', 'outer', 'holes'];
+export const CHAMFER_EDGES = ['all', 'drawn', 'outer', 'holes'];
 export const CHAMFER_EDGE_LABELS = {
   all: 'Every edge — outline and holes',
+  drawn: 'Only where the part has a chamfer drawn',
   outer: 'The outline only',
   holes: 'Holes and pockets only',
 };
+
+export const ENGRAVE_LINES = ['all', 'outer', 'holes'];
 
 export const THREAD_FACES = ['auto', 'start', 'end'];
 export const THREAD_FACE_LABELS = {
@@ -586,7 +589,7 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'engraveLines', label: 'Which lines', type: 'select', ops: ['engrave'],
-        options: CHAMFER_EDGES, labels: {
+        options: ENGRAVE_LINES, labels: {
           all: 'Every boundary — outline and holes',
           outer: 'The outline only',
           holes: 'Holes and pockets only',

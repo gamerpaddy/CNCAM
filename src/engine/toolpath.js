@@ -207,11 +207,15 @@ function standingAboveTopZ(args) {
  *              in as few laps as the flutes allow (see contour.js roughedSkin)
  *   waterline, parallel3d, finish5   enter and link clear of the steps a roughing
  *              pass ahead of them leaves (see heights.js clearOfRoughing)
+ *   spot       goes down into a counterbore once something has cut it (see holes.js)
  */
 export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'turnGroove', 'contour2d', 'waterline', 'parallel3d',
-  'finish5', 'pencil', 'scallop']);
+  'finish5', 'pencil', 'scallop', 'spot']);
 /** …and what it looks for among them, for one that does not mind the rest. */
-const READS_ONLY = { contour2d: new Set(['adaptive', 'clear2d']) };
+const READS_ONLY = {
+  contour2d: new Set(['adaptive', 'clear2d']),
+  spot: new Set(['adaptive', 'clear2d', 'pocket', 'bore', 'drill']),
+};
 
 /**
  * Whether the path of a strategy depends on an operation of type `previous` ahead of

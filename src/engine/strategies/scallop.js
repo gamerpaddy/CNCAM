@@ -24,6 +24,7 @@
 // finished, and the tool is dropped on the same surface and judged by the same
 // links as the parallel pass (see parallel3d.js prepareFinish).
 
+import { noteMissed } from '../standing.js';
 import { surfaceProbe } from '../../geom/heightmap.js';
 import { thin, tracePaths } from '../../geom/skeleton.js';
 import {
@@ -89,7 +90,7 @@ export function generateScallop({
   // exactly where they would have been — leaving a faced top out of the field
   // would make its edge a boundary and move every contour on the dome beside it.
   const {
-    cl, r, tolerance, clearance, feedPlane, box, visit, visitAll, link, leftOut, stockToLeave,
+    cl, clear, r, tolerance, clearance, feedPlane, box, visit, visitAll, link, leftOut, stockToLeave, standing,
   } = prepared;
 
   // --- the surface, on a grid no finer than the spacing can use ---
@@ -98,6 +99,7 @@ export function generateScallop({
     nx, ny, x0, y0, h, z, doing,
   } = survey;
   const feet = wallFeet({ visit, survey, radius: r, tolerance });
+  noteMissed(cl, standing, survey, { finishing: DOING.FINISHING, leftover: clear.leftover, tool });
   const bridges = bridgesOf(survey, r);
   const N = nx * ny;
   // `on` is where the cutter may go at all; `part` is the part's own surface,

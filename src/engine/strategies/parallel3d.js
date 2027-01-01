@@ -36,6 +36,7 @@ import {
 } from '../regions.js';
 import { pointInLoops } from '../../geom/inside.js';
 import { applyCutting } from '../cutting.js';
+import { standingStock, noteMissed } from '../standing.js';
 import {
   approach, entryPlane, entryGapOf, clearOfRoughing, roughingNote,
 } from '../heights.js';
@@ -296,11 +297,15 @@ export function prepareFinish({
    * cutter simply has nothing to take there — so a gap in the raster that this
    * leaves is crossed at the surface when it is short, and is a retract when it
    * is long, the same as every other gap in the surface.
+   *
+   * With the height it stands at behind it, because it may be the head of a wall:
+   * left out without a word, a faced top hid the walls under it from the lap along
+   * their feet, and what the roughing left on them stayed there.
    */
   const probeCut = finished
     ? (x, y) => {
       const p = probe(x, y);
-      return p[2] !== null && finished(x, y, p[2]) ? [x, y, null, false] : p;
+      return p[2] !== null && finished(x, y, p[2]) ? [x, y, null, false, p[2]] : p;
     }
     : probe;
 
@@ -384,16 +389,21 @@ export function prepareFinish({
    * threshold is in tool diameters because that is what "just round the corner"
    * scales with.
    */
+  const top = Math.min(stock?.max?.[2] ?? Infinity, params.topZ);
+  const standing = Number.isFinite(top) && Number.isFinite(stock?.max?.[2])
+    ? standingStock({ mesh, tool, earlier, top }) : null;
   const link = {
     surfaceAt,
     maxDistance: Math.max(0, params.linkDistance ?? tool.diameter * 3),
     probeStep: Math.max(Math.min(step / 8, r / 8, 0.3), tolerance * 2),
     tolerance,
     entryGap: entryGapOf(params),
+    reach: r,
     // What a hop has to go over besides the part. Where nothing was roughed the
     // billet is still standing beside the ground this pass has cut, and a hop a gap
     // above the part is a rapid through it: 22mm deep on clamp1.
-    standing: clear.leftover > 0 || !Number.isFinite(stock?.max?.[2]) ? -Infinity : Math.min(stock.max[2], params.topZ),
+    standingAt: standing?.at,
+    standsTo: standing ? top : -Infinity,
     /**
      * How far a link may cut into the surface on the way across before it
      * stops counting as clear of it.
@@ -425,7 +435,7 @@ export function prepareFinish({
     cl, clear, params, r, step, tolerance, clearance, stockToLeave, feedPlane,
     get map() { return mapOf(); },
     drop, visit, visitAll, scope, area, clearOfWall: allowanceOf(earlier), boundary, limit, limited, box, insideArea,
-    surfaceAt, probe, probeCut, sample, link, leftOut,
+    surfaceAt, probe, probeCut, sample, link, leftOut, standing,
   };
 }
 
@@ -493,6 +503,7 @@ export function generateParallel3d({
     const left = leftOut();
     if (cl.count > 0) {
       noteLeftOut(cl, left, { cutAnything: true, what });
+      noteMissed(cl, prepared.standing, survey, { finishing: DOING.FINISHING, leftover: clear.leftover, tool });
     } else if (!noteLeftOut(cl, left, { cutAnything: false, what, most: levelOnly ? 0.01 : 0.5 })) {
       // see engine/regions.js regionRefusal
       const why = regionRefusal(regions, r, tolerance);
@@ -796,7 +807,8 @@ function besideWall(path, close, context, visit, r) {
   if (len < 1e-6) return null;
   for (const side of [1, -1]) {
     const w = visit(p[0] + ((q[1] - p[1]) / len) * close * side, p[1] - ((q[0] - p[0]) / len) * close * side);
-    if (w[2] !== null && visit.doing === DOING.PASSING && w[2] > p[2] + 2 * close) {
+    const stands = w[2] === null ? w[4] : visit.doing === DOING.PASSING ? w[2] : -Infinity;
+    if (stands > p[2] + 2 * close) {
       return slant(p, p, q, 1, context, visit, r, side);
     }
   }
@@ -1209,9 +1221,21 @@ function planLink(from, to, link, clearance) {
     if (points) return { kind: 'ride', points };
   }
 
-  const z = Math.max(peak, link.standing ?? -Infinity) + link.entryGap;
+  const z = Math.max(peak, standingOver(from, to, peak, link)) + link.entryGap;
   // above clearance there is nothing to be gained: that *is* the retract
   return z < clearance - 1e-9 ? { kind: 'hop', z } : null;
+}
+
+/** How high the metal stands anywhere under the cutter on the way across, if over `peak`. */
+function standingOver(from, to, peak, { standingAt, standsTo = -Infinity, reach }) {
+  if (!(standsTo > peak)) return peak;
+  const steps = Math.max(1, Math.ceil(Math.hypot(to[0] - from[0], to[1] - from[1]) / (reach / 2)));
+  let most = peak;
+  for (let i = 0; i <= steps && most < standsTo; i++) {
+    const t = i / steps;
+    most = Math.max(most, standingAt(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t));
+  }
+  return most;
 }
 
 /**

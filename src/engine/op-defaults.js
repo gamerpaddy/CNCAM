@@ -94,9 +94,10 @@ export const STRATEGY_DEFAULTS = {
     // a number is wanted; zero means the cone is taken out to the hole's own
     // diameter, which breaks the edge as well as starting the drill.
     spotDiameter: 0,
-    // The cone's depth comes from the point angle, so Bottom Z here is only a
-    // floor it may not pass — set clear of any spot rather than snug to one.
-    depth: 'mark',
+    // The cone's depth comes from the point angle; Bottom Z only says how far down
+    // the holes are looked for, and one that starts in the floor of a pocket wants
+    // its spot as much as one in the top.
+    depth: 'edge',
   },
   drill: {
     depthMode: 'hole',      // each hole to its own floor

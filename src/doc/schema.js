@@ -437,7 +437,7 @@ export function createOperation(type = 'contour2d') {
       chamferWidth: 0.5,
       chamferClearance: 0.3,
       chamferPasses: 1,
-      chamferEdges: 'all',    // 'outer' | 'holes' | 'all'
+      chamferEdges: 'all',    // 'all' | 'drawn' | 'outer' | 'holes'
       // Bore: which holes, and what is already there to open up.
       boreDiameter: 0,        // 0 = every hole this cutter fits inside
       preDrilled: 0,          // existing hole diameter; 0 = boring from solid
