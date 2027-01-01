@@ -8,6 +8,7 @@ import { estimateSeconds, TYPICAL_MACHINE } from './motion.js';
 import { fixtureTop } from './fixtures.js';
 import { clampParams, nonNumeric } from './param-limits.js';
 import { capHoles, LEAVES_DRILLED } from './hole-caps.js';
+import { clearedFor } from './rest.js';
 import { generateCommand } from './strategies/command.js';
 import { generateFace } from './strategies/face.js';
 import { generateContour } from './strategies/contour.js';
@@ -440,7 +441,8 @@ export function generateToolpath(given) {
   const { params: held, notes: heldNotes } = clampParams(args.params, args.type);
   if (held !== args.params) args = { ...args, params: held };
   const { args: lowerClamped, lowered } = clampTopToStock(clampSafeArgs(args));
-  const { args: clamped, above } = enterThroughStockTop(lowerClamped);
+  const { args: entered, above } = enterThroughStockTop(lowerClamped);
+  const clamped = withClearedGround(entered);
   // A cut that ends above where it starts has no depth to take. The panel keeps
   // Bottom Z under Top Z, so this only meets a file that was edited by hand —
   // and the strategies read it as a cut *at* Bottom Z, so a Bottom Z of 1e9 was
@@ -497,6 +499,13 @@ export function generateToolpath(given) {
     }];
   }
   return cl;
+}
+
+/** What the programs handed over in `regions.before` cleared, worked out for where this one cuts. */
+function withClearedGround(args) {
+  const { regions } = args;
+  if (!regions?.before?.length) return args;
+  return { ...args, regions: { ...regions, cleared: [...(regions.cleared ?? []), ...clearedFor(args, regions.before)] } };
 }
 
 /**

@@ -32,9 +32,11 @@
 // of feed motion removed no metal at all.
 
 import { eachMove, OP, FEED } from './cl.js';
-import { bufferOpenPaths, unionLoops, diffLoops } from '../geom/clipper.js';
+import {
+  bufferOpenPaths, unionLoops, diffLoops, cleanLoops,
+} from '../geom/clipper.js';
 import { profileTable } from './tool-geometry.js';
-import { stockOutline } from './stock.js';
+import { stockOutline, depthLevelsFor } from './stock.js';
 
 /**
  * The roughing strategies that start from the billet as it stands, and so are
@@ -99,6 +101,39 @@ export function deductedBefore(op, operations) {
 }
 
 /**
+ * The cleared ground an operation is told about: what the programs `before` it took off,
+ * at every depth it is going to cut at.
+ *
+ * One area per depth, because how much has already come off depends entirely on how deep
+ * you ask. Asking once, at the operation's own Bottom Z, was the whole of an old fault: at
+ * the bottom of a part nothing has been cleared but the margin outside it, so the
+ * deduction was a ring round the outside and every shallow level — where the earlier pass
+ * really had taken everything — got none. Switching rest machining on then made the
+ * program *longer*, because the pass had to route round that ring at each level: measured
+ * on the step plate, an identical ⌀12 pass repeated with rest machining on cut 11054mm
+ * against the 6310mm of the pass it was supposed to be cleaning up after.
+ *
+ * At the levels the strategy will really cut at, which for an adaptive pass include the
+ * fine levels of its step-up passes: those above the first level it cuts itself are where
+ * a facing pass is what has been cleared.
+ *
+ * @param op { type, params, tool, mesh, stock }
+ * @param before [{ cl, tool }] in program order: the ones `deductedBefore` names, as far as
+ *   they have a toolpath
+ */
+export function clearedFor({
+  type, params, tool, mesh, stock,
+}, before) {
+  if (!before?.length) return [];
+  const levels = new Set(depthLevelsFor(params, mesh, tool));
+  const step = Math.round(Math.max(0, params.stepUp ?? 0) * tool.diameter * 1000) / 1000;
+  if (type === 'adaptive' && step > 0.05) {
+    for (const z of depthLevelsFor({ ...params, stepdown: step }, mesh, tool)) levels.add(z);
+  }
+  return clearedStack(before, [...levels], { tolerance: params.tolerance ?? 0.01, stock });
+}
+
+/**
  * Radii are grouped into buckets this wide, in mm, before the paths are chained.
  *
  * A flat cutter has one radius whatever height it is asked about, so its whole
@@ -140,20 +175,41 @@ const SAME_LEVEL = 1e-4;
  * @returns closed loops, or [] when nothing qualifies
  */
 export function clearedArea(earlier, z, { tolerance = 0.01 } = {}) {
-  const loops = [];
-  for (const { cl, tool } of earlier ?? []) {
-    if (!cl || !(tool?.diameter > 0)) continue;
-    for (const { radius, paths } of cuttingPathsBelow(cl, z, tool)) {
-      // A hair past the swept edge, and deliberately: the boundary of what an
-      // earlier pass cleared is, on a straight wall, the *same line* as the
-      // keep-out the next cutter stands off — both are the part offset by a
-      // radius. Stopping exactly on it leaves the two booleans arguing over a
-      // shared edge, and the ribbon that survives the argument is cut as a full
-      // lap round the part at every level. See the note above `bucketed`.
-      if (radius > 0) loops.push(...bufferOpenPaths(paths, radius + tolerance, tolerance));
-    }
-  }
+  const loops = programsOf(earlier).flatMap((program) => sweptBetween(program, -Infinity, z + SAME_LEVEL, z, tolerance));
   return loops.length ? unionLoops(loops) : [];
+}
+
+const programsOf = (earlier) => (earlier ?? []).filter(({ cl, tool }) => cl && tool?.diameter > 0)
+  .map(({ cl, tool }) => ({ cl, profile: profileTable(tool), tops: cutTopsOf(cl) }));
+
+/**
+ * What the moves of a program that count from a height over `from` up to `to` have cleared
+ * down to `z`, as closed loops that may overlap.
+ */
+function sweptBetween({ cl, profile, tops }, from, to, z, tolerance) {
+  const loops = [];
+  if (countUpTo(tops, to) === countUpTo(tops, from)) return loops;
+  for (const { radius, paths } of cuttingPaths(cl, profile, z, from, to)) {
+    // A hair past the swept edge, and deliberately: the boundary of what an
+    // earlier pass cleared is, on a straight wall, the *same line* as the
+    // keep-out the next cutter stands off — both are the part offset by a
+    // radius. Stopping exactly on it leaves the two booleans arguing over a
+    // shared edge, and the ribbon that survives the argument is cut as a full
+    // lap round the part at every level. See the note above `bucketed`.
+    loops.push(...bufferOpenPaths(paths, radius + tolerance, tolerance));
+  }
+  return loops;
+}
+
+/** How many of the sorted `tops` are at or below `z`. */
+function countUpTo(tops, z) {
+  let lo = 0;
+  let hi = tops.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (tops[mid] <= z) lo = mid + 1; else hi = mid;
+  }
+  return lo;
 }
 
 /**
@@ -168,76 +224,55 @@ export function clearedArea(earlier, z, { tolerance = 0.01 } = {}) {
  * then had to route round that ring at every level, and rest machining came
  * out *longer* than the same operation with it switched off.
  *
- * A slice per level, computed from scratch. The obvious saving — buffer each
- * move once into the shallowest level it counts at and accumulate upward — is
- * not available, because the paths are *chained* before they are buffered and
- * two spans that were separate at one level join into one at the next; the
- * increment is not a suffix of anything. An operation has a handful of levels
- * and the chaining is what makes each one cheap, so this is left plain.
+ * A slice per level, each the one below it and what the moves between the two add. What
+ * a move clears is a shape in the plane, and it does not matter to their union which of
+ * them were chained into one line before they were given their width. Worked out from
+ * scratch at each level, a part roughed in fine steps had its deepest pass given its
+ * width over again at every one of them: a second and a half for a rest pass that takes
+ * as long itself, on the thread the window runs on.
+ *
+ * Only a move the whole flank of its cutter is below `z` for is kept. Nearer than that a
+ * ball is narrower there than it is, so what it cleared is worked out for that height.
  *
  * @param levels the depths to answer at, in any order
  * @returns [{ z, loops }] sorted deepest first — see clearedAt in regions.js
  *   for how a query lands on a slice
  */
 export function clearedStack(earlier, levels, options = {}) {
-  const zs = [...new Set(levels)].filter((z) => Number.isFinite(z)).sort((a, b) => a - b);
+  const tolerance = options.tolerance ?? 0.01;
   // deepest first, which is also smallest first: the area only grows as the
   // question moves up the part
-  const outside = options.stock ? outsideOf(options.stock, options.tolerance ?? 0.01) : [];
-  // Between two heights nothing was cut at, the answer does not change, and a
-  // program has a handful of heights where a rest pass asks at dozens — an
-  // adaptive rough is a few deep levels and its step-up passes ask every
-  // fraction of a diameter between them. So a slice is reused for as long as
-  // the same moves are at or below it *and* none of them is within reach of the
-  // cutter's flank, where the radius it counts at depends on the height asked.
-  const byKey = new Map();
+  const zs = [...new Set(levels)].filter((z) => Number.isFinite(z)).sort((a, b) => a - b);
+  const outside = options.stock ? outsideOf(options.stock, tolerance) : [];
+  const programs = programsOf(earlier);
   // How far above a cut level metal can still stand beside the swath: a ball or
   // bull nose leaves the shape of its own flank at the edge of every pass, up to
   // the height of that flank. Read by whoever enters from "the stock stands at
   // most here" — see regions.js standingTopAt.
-  let flank = 0;
-  for (const { cl, tool } of earlier ?? []) {
-    if (cl && tool?.diameter > 0) flank = Math.max(flank, profileTable(tool).edge);
+  const flank = Math.max(0, ...programs.map(({ profile }) => profile.edge));
+  // two arcs drawn along one wall at two levels cross and cross again: without the crumbs
+  const joined = (loops, more) => cleanLoops(unionLoops([...(loops.length ? loops : outside), ...more]), 0.001);
+  let settled = [];
+  let upTo = programs.map(() => -Infinity);
+  let loops = [];
+  const slices = [];
+  for (const z of zs) {
+    const clear = programs.map(({ profile }) => z + SAME_LEVEL - (profile.flat ? 0 : profile.edge));
+    const fresh = programs.flatMap((program, i) => sweptBetween(program, upTo[i], clear[i], z, tolerance));
+    const close = programs.flatMap((program, i) => sweptBetween(program, clear[i], z + SAME_LEVEL, z, tolerance));
+    upTo = clear;
+    if (fresh.length) settled = joined(settled, fresh);
+    // Between two heights nothing was cut at the answer does not change, and it is the
+    // same array: what is made of it is remembered by it (regions.js worthSkippingOnce).
+    if (close.length) loops = joined(settled, close); else if (fresh.length || loops !== settled) loops = settled;
+    if (loops.length) slices.push({ z, loops, flank });
   }
-  const slices = zs.map((z) => {
-    const key = sliceKey(earlier, z);
-    if (!byKey.has(key)) byKey.set(key, clearedArea(earlier, z, options));
-    return { z, loops: byKey.get(key), flank };
-  });
-  return slices
-    .filter((slice) => slice.loops.length > 0)
-    .map((slice) => (outside.length
-      ? { z: slice.z, loops: unionLoops([...slice.loops, ...outside]), flank } : slice));
-}
-
-/**
- * What makes the cleared area at `z` different from the one at any other height:
- * how many of each program's cutting moves are at or below it, and the height
- * itself where one of them is close enough under it for the tool to be narrower
- * there than its full radius.
- */
-function sliceKey(earlier, z) {
-  let key = '';
-  for (const { cl, tool } of earlier ?? []) {
-    if (!cl || !(tool?.diameter > 0)) continue;
-    const tops = cutTopsOf(cl);
-    // the number of tops at or below z, by bisection
-    let lo = 0;
-    let hi = tops.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (tops[mid] <= z + SAME_LEVEL) lo = mid + 1; else hi = mid;
-    }
-    const flank = profileTable(tool).edge;
-    const close = lo > 0 && z - tops[lo - 1] < flank - 1e-9;
-    key += `${lo}${close ? `@${z}` : ''};`;
-  }
-  return key;
+  return slices;
 }
 
 const topsCache = new WeakMap();
 
-/** The heights each cutting move of `cl` counts from, sorted — see cuttingPathsBelow. */
+/** The heights each cutting move of `cl` counts from, sorted — see cuttingPaths. */
 function cutTopsOf(cl) {
   let tops = topsCache.get(cl);
   if (tops) return tops;
@@ -317,8 +352,8 @@ function radiusAtHeight(profile, height) {
 }
 
 /**
- * The cutting moves at or below `z`, chained into polylines and grouped by how
- * wide the tool was at `z` when it made them.
+ * The cutting moves that count from a height over `from` up to `to`, chained into
+ * polylines and grouped by how wide the tool was at `z` when it made them.
  *
  * Chained rather than buffered one segment at a time because the union of ten
  * thousand two-point capsules is the same shape as the union of a hundred
@@ -329,16 +364,15 @@ function radiusAtHeight(profile, height) {
  * the tool's tip. A flat cutter yields exactly one group, so this is the old
  * behaviour for the commonest case.
  *
- * A move counts only when **both** of its ends are at or below `z`: a plunge
+ * A move counts from the *higher* of its two ends: a plunge
  * from clearance down to depth passes through the height being asked about, but
  * it has not cleared the part of the column above where it stopped, and half of
- * a ramp is not a cleared floor. The radius is read at the *higher* of the two
- * ends, which is the narrower part of the tool and so the safe one.
+ * a ramp is not a cleared floor. The radius is read there too, which is the
+ * narrower part of the tool and so the safe one.
  *
  * @returns [{ radius, paths }] — paths are flat [x0,y0,x1,y1,…]
  */
-function cuttingPathsBelow(cl, z, tool) {
-  const profile = profileTable(tool);
+function cuttingPaths(cl, profile, z, from, to) {
   const groups = new Map();
   // A program holds a handful of distinct heights and a great many moves at
   // each, and reading the silhouette is a scan of its table — so it is read
@@ -348,8 +382,10 @@ function cuttingPathsBelow(cl, z, tool) {
     const key = Math.round((z - topZ) * 1000);
     let bucket = cache.get(key);
     if (bucket === undefined) {
-      // rounded down, so a bucket never claims more reach than the tool had
-      bucket = Math.floor(radiusAtHeight(profile, key / 1000) / RADIUS_BUCKET) * RADIUS_BUCKET;
+      const radius = radiusAtHeight(profile, key / 1000);
+      // rounded down, so a bucket never claims more reach than the tool had; its
+      // full width is one bucket as it is
+      bucket = radius >= profile.radius ? profile.radius : Math.floor(radius / RADIUS_BUCKET) * RADIUS_BUCKET;
       cache.set(key, bucket);
     }
     return bucket;
@@ -362,27 +398,26 @@ function cuttingPathsBelow(cl, z, tool) {
   let currentRadius = null;
   let prev = null;
   eachMove(cl, (op, x, y, moveZ, i, j, k, feed) => {
-    const point = [x, y, moveZ];
-    const cutting = op === OP.LINE && feed !== FEED.RAPID;
+    const cutting = op === OP.LINE && feed !== FEED.RAPID && prev;
     // A drill is a cut too, and the hole it leaves is exactly the tool: its one
     // move stands for the whole depth, so it counts wherever it ends up.
     const drilling = op === OP.DRILL;
-    const low = moveZ <= z + SAME_LEVEL;
-    if (drilling && low) {
-      pathsFor(bucketFor(moveZ)).push([x, y, x, y]);
+    const top = cutting ? Math.max(moveZ, prev[2]) : moveZ;
+    if (!(cutting || drilling) || !(top > from && top <= to)) {
       current = null;
-    } else if (cutting && low && prev && prev[2] <= z + SAME_LEVEL) {
-      const radius = bucketFor(Math.max(moveZ, prev[2]));
+    } else if (drilling) {
+      pathsFor(bucketFor(top)).push([x, y, x, y]);
+      current = null;
+    } else {
+      const radius = bucketFor(top);
       if (!current || radius !== currentRadius) {
         current = [prev[0], prev[1]];
         currentRadius = radius;
         pathsFor(radius).push(current);
       }
       current.push(x, y);
-    } else {
-      current = null;
     }
-    prev = point;
+    prev = [x, y, moveZ];
   });
   return [...groups.entries()]
     .map(([radius, paths]) => ({ radius, paths: paths.filter((p) => p.length >= 4) }))

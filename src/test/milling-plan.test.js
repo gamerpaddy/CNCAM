@@ -12,8 +12,7 @@ import { toolForSpec } from '../doc/feature-tools.js';
 import { createMachine } from '../doc/machines.js';
 import { createOperation, createTool } from '../doc/schema.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
-import { depthLevelsFor } from '../engine/stock.js';
-import { deductedBefore, clearedStack } from '../engine/rest.js';
+import { deductedBefore } from '../engine/rest.js';
 import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { verifyRun } from '../engine/verify.js';
@@ -96,16 +95,11 @@ function make(part, { rack = [], rackOnly = false, sizes = null } = {}) {
     };
     const op = { id: p.id, type: p.opType, tool, params, enabled: true };
     // what the app's regions-ui.js clearedByEarlier hands over
-    const levels = new Set(depthLevelsFor(params, part.mesh, tool));
-    if (p.opType === 'adaptive') {
-      for (const z of depthLevelsFor({ ...params, stepdown: params.stepUp * tool.diameter }, part.mesh, tool)) levels.add(z);
-    }
     const before = deductedBefore(op, [...ops, op]).map((o) => ({ cl: o.cl, tool: o.tool }));
-    const cleared = before.length ? clearedStack(before, [...levels], { tolerance: params.tolerance, stock: part.stock }) : [];
     const cl = generateToolpath({
       type: p.opType, name: p.id, tool, mesh: part.mesh, stock: part.stock, params, fixtures: [],
       earlier: ops.map(({ type, tool: t, params: q }) => ({ type, tool: t, params: q, enabled: true })),
-      regions: cleared.length ? { include: [], avoid: [], cleared, edgePaths: [] } : null,
+      regions: before.length ? { include: [], avoid: [], before, edgePaths: [] } : null,
     });
     ops.push({ ...op, cl });
   }

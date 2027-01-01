@@ -11,8 +11,7 @@ import {
   buildFaces, buildEdges, faceFootprint, edgeFootprint, edgePolylines, edgeAtPoint,
 } from '../geom/faces.js';
 import { fixtureKeepouts, resolveFixtures } from '../engine/fixtures.js';
-import { clearedStack, deductedBefore } from '../engine/rest.js';
-import { depthLevelsFor } from '../engine/stock.js';
+import { deductedBefore } from '../engine/rest.js';
 import { regionReachFor, POINT_OPS } from '../engine/op-reach.js';
 import { offsetLoops, unionWithHoles, unionLoops } from '../geom/clipper.js';
 
@@ -254,12 +253,12 @@ export function syncRegionOverlays(doc, viewport) {
 }
 
 /**
- * Resolve an op's picked faces into 2D loops for the generator.
- * `transform` maps model space into setup space, so regions land in the same
- * frame as the toolpaths.
- */
-/**
- * What the operations above this one in the same setup have already cleared.
+ * The programs of the operations above this one in the same setup, `[{ cl, tool }]`, for
+ * what they have already cleared.
+ *
+ * The programs and not the ground: working that out is a second of clipping on a large
+ * part, and this runs on the thread the window does. The engine does it where the
+ * operation is generated (engine/rest.js clearedFor).
  *
  * Read off their generated toolpaths, so it says what the program *does* rather
  * than what the settings imply. Two consequences, both of them deliberate:
@@ -274,37 +273,16 @@ export function syncRegionOverlays(doc, viewport) {
  * Disabled operations are skipped, because a disabled operation is not going to
  * run and its ground is still standing.
  */
-function clearedByEarlier(doc, op, setup, mesh, tool, stock) {
-  if (!setup) return [];
-  const earlier = [];
+function clearedByEarlier(doc, op, setup) {
+  const before = [];
   // Which passes count is rest.js's to say: all of them with rest machining
   // on, and the facing ones regardless for a roughing pass.
-  for (const previous of deductedBefore(op, setup.operations)) {
+  for (const previous of setup ? deductedBefore(op, setup.operations) : []) {
     const cl = doc.toolpaths.get(previous.id);
-    const previousTool = doc.project.tools.find((t) => t.id === previous.toolId);
-    if (cl && previousTool) earlier.push({ cl, tool: previousTool });
+    const tool = doc.project.tools.find((t) => t.id === previous.toolId);
+    if (cl && tool) before.push({ cl: { moves: cl.moves, count: cl.count }, tool });
   }
-  if (earlier.length === 0) return [];
-  // One area per depth this operation is going to cut at, because how much has
-  // already come off depends entirely on how deep you ask. Asking once, at the
-  // operation's own Bottom Z, was the whole of the old fault: at the bottom of
-  // a part nothing has been cleared but the margin outside it, so the deduction
-  // was a ring round the outside and every shallow level — where the earlier
-  // pass really had taken everything — got none. Switching rest machining on
-  // then made the program *longer*, because the pass had to route round that
-  // ring at each level: measured on the step plate, an identical ⌀12 pass
-  // repeated with rest machining on cut 11054mm against the 6310mm of the pass
-  // it was supposed to be cleaning up after.
-  // …at the levels the strategy will really cut at, which for an adaptive pass
-  // include the fine levels of its step-up passes: those above the first level
-  // it cuts itself are where a facing pass is what has been cleared.
-  const params = op.params;
-  const levels = new Set(depthLevelsFor(params, mesh, tool));
-  const step = Math.round(Math.max(0, params.stepUp ?? 0) * tool.diameter * 1000) / 1000;
-  if (op.type === 'adaptive' && step > 0.05) {
-    for (const z of depthLevelsFor({ ...params, stepdown: step }, mesh, tool)) levels.add(z);
-  }
-  return clearedStack(earlier, [...levels], { tolerance: op.params.tolerance ?? 0.01, stock });
+  return before;
 }
 
 /**
@@ -370,6 +348,11 @@ function enclosedBy(loops) {
   return outers.length > 1 ? unionLoops(outers) : outers;
 }
 
+/**
+ * Resolve an op's picked faces into 2D loops for the generator.
+ * `transform` maps model space into setup space, so regions land in the same
+ * frame as the toolpaths.
+ */
 export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = null, mesh = null,
   stock = null) {
   // `edgePaths` is the picked edges as they are — polylines in space, in
@@ -377,17 +360,14 @@ export function resolveRegions(doc, op, transformMeshFn, setup = null, tool = nu
   // nature; an operation that runs *along* what was picked needs the height too.
   // See geom/faces.js:edgePolylines.
   const out = {
-    include: [], avoid: [], cleared: [], edgePaths: [],
+    include: [], avoid: [], cleared: [], edgePaths: [], before: clearedByEarlier(doc, op, setup),
   };
-  let any = false;
+  let any = out.before.length > 0;
   // What this operation's cutter reaches, which is what every list below is
   // sized against — see engine/op-reach.js.
   const { cutRadius, includeGrow } = regionReachFor(op, tool);
   const tolerance = op.params?.tolerance ?? 0.01;
   const atPoints = POINT_OPS.has(op.type);
-
-  const cleared = clearedByEarlier(doc, op, setup, mesh, tool, stock);
-  if (cleared.length) { out.cleared.push(...cleared); any = true; }
 
   // The setup's clamps are already in setup space — they were measured off the
   // machine, not derived from the model — so they go straight in. They apply to

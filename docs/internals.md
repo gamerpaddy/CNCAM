@@ -1446,6 +1446,16 @@ against its own idea of the answer.
   held to a region counts for neither. Whether a cutter stands in such a place is asked at
   its own position, since in a channel as wide as itself it has a few tenths to stand in;
   how long the place is, of the ground, three points to the radius.
+- **Cleared ground** (`engine/rest.js`). What the passes ahead took off is read off their
+  programs: the cutting moves at or below a height, each as wide as its cutter is there. The
+  window hands the worker those programs (`regions.before`) and the engine works the ground
+  out where it is needed (`clearedFor`), from the deepest level up, so a move is given its
+  width once and not again at every level over it.
+- **Waterline laps** (`planLevels` in `strategies/waterline.js`). Full laps for the steepest
+  ground, halved where a stretch needs finer. How many full laps decides what the halves come
+  to, so every number up to twice the fewest is tried against the rings at up to 24 heights,
+  with what each point of them needs: its slope for the cusp, and a light step where the
+  roughing left stairs.
 - **Holes left to the drill** (`engine/hole-caps.js`). To a milling strategy a round
   hole is a way down that the cutter fits, so a roughing pass with a small cutter went
   down every one of them in a helix, ten times as long as the drill takes, and a
