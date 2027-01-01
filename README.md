@@ -226,11 +226,15 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
 
 ### Everything else
 
-* **Propose operations from the part.** Reads the model — the top, the enclosed
-  pockets, every round hole by size, the billet round the outline — and offers
-  the operations for them, in running order, as a checklist, with the cutters:
-  from your tools if you have any in the project, and otherwise made up, with
-  speeds for your material and your machine. An operation added by hand is given
+* **Propose operations from the part.** Reads the model — the top, the steps that
+  stand open, the pockets and windows, the gaps and corners a large cutter leaves,
+  the slopes, the chamfers drawn on it, every round hole by size, the billet round
+  the outline — and offers the operations that make *all* of it, in running order,
+  as a checklist, with the cutters. They are chosen together: a large one takes
+  most of the metal and a small one goes only where the large one could not, if
+  that is quicker than the small one alone. They come from your tools if you have
+  any in the project, and are otherwise made up, with speeds for your material and
+  your machine. What no cutter gets to is said. An operation added by hand is given
   one the same way. A made-up cutter says that it is one until you say you have
   it, and once there is a cutter of your own nothing is made up any more. A hole
   the size of a tapping drill offers the tap, switched off: a 5 mm hole is as

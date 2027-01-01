@@ -644,6 +644,21 @@ test('a blind hole is drilled to its own floor and spotted from its own surface,
     `the cone is sunk from the real surface: Z${spot[0].z.toFixed(3)}, wanted ${COUNTERBORE_FLOOR - 3}`);
 });
 
+test('a spot stops at the floor of a shallow hole, and goes on down a narrower one under it', () => {
+  // a 90° cone across a ⌀8 recess is 4mm deep, and the recess is one
+  const recess = makeRevolved([[0, 19], [4, 19], [4, 20], [20, 20], [20, 0], [0, 0]], 48);
+  const shallow = run('spot', SPOT, recess, { spotDiameter: 0 });
+  assert.eq(drillMoves(shallow).map((m) => m.z.toFixed(2)).join(), '19.00', notes(shallow));
+  assert.ok(/1 hole is shallower than that cone: the spot stops at the floor of it/.test(notes(shallow)), notes(shallow));
+  // the same over a ⌀6 hole that goes on down: to where the cone is as wide as that
+  const stepped = makeRevolved([[3, 0], [20, 0], [20, 20], [4, 20], [4, 19], [3, 19], [3, 0]], 48);
+  const through = drillMoves(run('spot', SPOT, stepped, { spotDiameter: 0 })).map((m) => m.z);
+  assert.ok(through.length > 0);
+  for (const z of through) assert.ok(z > 16 - 0.02, `down to Z${z.toFixed(2)}, where the cone is ${(19 - z).toFixed(2)}mm wide of its axis at the floor`);
+  // and a hole deep enough is spotted as it always was
+  assert.eq(drillMoves(run('spot', SPOT, TAPPED, { spotDiameter: 0 })).map((m) => m.z.toFixed(1)).join(), '17.5');
+});
+
 test('a hole in the floor of a counterbore is spotted once something has cut the counterbore, and not before', () => {
   const FLOOR = 12;
   const stepped = makeRevolved([[3, 0], [20, 0], [20, 20], [6, 20], [6, FLOOR], [3, FLOOR], [3, 0]], 48);

@@ -209,8 +209,10 @@ may go besides. The ground is the whole of the difference between the two, so
 everything below holds for both.
 
 **Each piece of ground is cut once.** The depth is shared out
-evenly and every flat of the part gets a level of its own, and a level used to
-clear all of the ground it could reach whatever the levels beside it were about to
+evenly and every flat of the part the cutter gets over has a level of its own (a
+floor smaller than the cutter, such as the ring of a counterbore, is asked for with
+the drop cutter: `stock.js` `floorReached`), and a level used to clear all of the
+ground it could reach whatever the levels beside it were about to
 do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
 them apart. As few levels as the stepdown allows are cut whole, chosen for the
 least area, and each one between two of those cuts only the ground the level below
@@ -251,6 +253,11 @@ size: the levels cut its floors with nothing left on them, and the passes go rou
 every wall where it ends — on the pocket's floor, and on each shelf above it. A
 zigzag facing pass comes on to the billet and leaves it clear of the edge, and in
 between turns round *on* it.
+
+**A spot is as deep as its cone and no deeper than the hole.** A cone as wide as a
+shallow recess has its point in the floor of it, so it stops there, or goes on down a
+narrower hole under that floor for as far as the point is the narrower of the two
+(`holes.js` `coneRoom`).
 
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
@@ -1343,6 +1350,26 @@ against its own idea of the answer.
   triangles, by slicing — the same way the strategies find holes, so a
   proposal is never a feature the generator cannot see. It sets no picks: an
   empty include list means "machine everything", which is what is wanted.
+
+  The plan is for the whole part, so it starts from the room the part leaves in its
+  billet (`engine/spaces.js`): which of it stands open to the side, which is closed
+  in, and what a disc of each size on sale cannot sweep of either. Open ground or a
+  slope anywhere: one roughing pass over everything, the floors with the same cutter
+  (`levelOnly`), one finisher for the slopes (rings, rows or levels by how steep most
+  of them are), the outline. Nothing open: pockets are entered from above, and the
+  outline, which then frees the part, is last. What the first cutter leaves is a
+  corner, a corner drawn sharp or a gap, and each names the largest cutter that
+  clears it; `Cutters` picks one or two from those by minutes, at the cube of the
+  diameter for clearing and a fixed price for a tool change. A cutter is not sent
+  into a gap less than `ROOM` wider than itself: it keeps an allowance off both walls.
+  A hole is drilled, bored from ⌀16 up, and milled where a narrower one goes on from
+  its floor or it is shallow with a flat one.
+
+  `milling-plan.test.js` makes the plans the way the app does and lays the billet
+  against the part. Three hundred random parts through the same loop found most of
+  what is special-cased here and in the strategies, each one a cut that looked right
+  in the list; a plan may leave corners drawn sharp and the cone of a drill point,
+  which are said, and nothing else.
 - **Recognition of a turned part** (`engine/turned-features.js`). From the two
   profiles the strategies plan from (`turningProfile`, `boreProfile`), and with
   `enclosedRecesses` from turning itself for the grooves, for the same reason. A
@@ -1387,7 +1414,19 @@ against its own idea of the answer.
   test-step-plate for the same surface. `levelOnly` keeps it to that ground
   (`onlyLevel`): elsewhere the cutter counts as passing, so rows and laps end at the
   foot of a slope as they do at a wall, and a ball with rest machining on follows
-  with the slopes alone.
+  with the slopes alone. A shelf narrower than half the cutter counts as that ground
+  too, though its axis never stands over it. Ground that is left out as finished still
+  counts as the head of the wall under it. The axis goes a radius past the billet,
+  because the lower edge of a slope is cut by the side of the cutter that hangs over it;
+  the 5-axis finisher shares the window and does not, standing square to the surface.
+- **Where the roughing never was** (`engine/standing.js`). A finisher takes the part
+  for all there is but for the steps a roughing leaves, and a channel as wide as the
+  roughing's cutter, which does not go in with its allowance, stands to the top of the
+  billet. Worked out from the part and the cutters of the passes ahead, since whoever
+  plans a finisher has no toolpath but its own. Hops go over what may stand there, a
+  pass over the floors leaves such ground to a clearing pass and says so, and any other
+  warns of it. `at` errs to metal and `missed` to none, so that a hop is never too low
+  and a warning never false: an operation held to a region counts for neither.
 - **Holes left to the drill** (`engine/hole-caps.js`). To a milling strategy a round
   hole is a way down that the cutter fits, so a roughing pass with a small cutter went
   down every one of them in a helix, ten times as long as the drill takes, and a
@@ -1477,8 +1516,10 @@ src/
           revolution), lathe profiles inside and out, setup orientation, stock,
           clearance/entry heights, per-strategy operation defaults, fixtures
           (clamp keep-outs), leads/linking + pass ordering, machining regions,
-          drawing placement (where an imported DXF sits on the billet), removal
-          simulation, and strategies/
+          drawing placement (where an imported DXF sits on the billet), what is
+          on the part (features, the room round it in spaces.js, the chamfers
+          drawn on it in edge-breaks.js) and what the passes ahead leave of the
+          billet (rest.js, standing.js), removal simulation, and strategies/
   workers/ worker pool + job worker, occt import worker
   post/   G-code post engine (Phase 1)
   test/   unit tests (browser + node; ui.test.js runs in the browser only)

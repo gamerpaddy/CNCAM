@@ -11,6 +11,8 @@ import {
   makeRamp, makeBox, makeBoss, makePocketBlock, makeSteppedBore, makeRoundedPocketBlock, makeRevolved, makeMilled, rectLoop,
 } from './fixtures.js';
 import { walkLine } from '../engine/strategies/surface-passes.js';
+import { simulateRemoval } from '../engine/simulate.js';
+import { verifyRun } from '../engine/verify.js';
 
 const BALL = { number: 1, type: 'ball', diameter: 6, flutes: 2, fluteLength: 24, spindleRpm: 9000, feedCut: 800, feedPlunge: 300 };
 const FLAT = { ...BALL, type: 'flat' };
@@ -257,6 +259,27 @@ test('level ground only: the floors and shelves are finished and the slopes are 
   assert.ok(none.cl.notes.some((note) => note.level === 'warn' && /no level ground/.test(note.text)),
     none.cl.notes.map((note) => note.text).join(' / '));
   assert.ok(!none.cl.notes.some((note) => /buried across its width/.test(note.text)), 'nor is it warned off steps it never meets');
+});
+
+test('a shelf narrower than half the cutter is level ground too, and is cut from beside it', () => {
+  const shelf = makeMilled([rectLoop(0, 0, 50, 40)], 14, [{ loops: [rectLoop(46, -1, 51, 41)], floor: 6 }]);
+  const tool = { ...FLAT, diameter: 12 };
+  const run = finish('parallel3d', shelf, tool, { levelOnly: true }, { earlier: ROUGH });
+  const along = run.moves.filter(({ a, b, cut }) => cut && Math.abs(a[2] - 6) < 0.01 && Math.abs(b[2] - 6) < 0.01
+    && Math.abs(a[0] - 52) < 0.02 && Math.abs(b[0] - 52) < 0.02).reduce((sum, { a, b }) => sum + Math.abs(b[1] - a[1]), 0);
+  assert.ok(along > 38, `${along.toFixed(1)}mm along a shelf of 40`);
+});
+
+test('a part as large as its billet is finished right out to its edges', () => {
+  // the lower edge of a slope is cut by the side of the cutter that hangs over it
+  for (const [type, tool] of [['parallel3d', { ...FLAT, diameter: 12 }], ['parallel3d', BALL], ['scallop', BALL]]) {
+    const run = finish(type, makeRamp(40, 40, 7), tool);
+    const stock = { kind: 'box', min: run.min, max: run.max };
+    const sim = simulateRemoval({ stock, ops: [{ cl: run.cl, tool }], maxCells: 60_000, logEvents: false });
+    const { excess } = verifyRun({ sim, mesh: run.mesh, stock, tolerance: 0.15 });
+    const most = excess.reduce((a, b) => Math.max(a, b), 0);
+    assert.ok(most < 0.2, `${type} ${tool.type}: ${most.toFixed(2)}mm left standing`);
+  }
 });
 
 test('a wall is finished along its foot whether or not the ground over it is finished already', () => {

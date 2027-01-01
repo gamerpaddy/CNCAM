@@ -43,6 +43,15 @@ const PARTS = {
     { loops: [rect(5, 5, 42, 40, 5)], floor: 5 }, { loops: [rect(52, 8, 58, 37, 3)], floor: 6 }])),
   counterbore: () => inBillet(makeMilled([rect(0, 0, 40, 30)], 12, [
     { loops: [circle(20, 15, 6)], floor: 7 }, { loops: [circle(20, 15, 3)], floor: 0 }])),
+  // a flat floor is not a drill's work, and an end mill does not go into a gap as wide as itself
+  'shallow recesses and a narrow slot': () => inBillet(makeMilled([rect(0, 0, 60, 45)], 12, [
+    { loops: [circle(12, 12, 5)], floor: 10 }, { loops: [circle(12, 32, 4)], floor: 9 }, { loops: [rect(28, 8, 52, 16, 4)], floor: 6 }])),
+  // a counterbore that opens into a step by a mouth narrower than itself
+  'counterbore in the edge of a step': () => inBillet(makeMilled([rect(0, 0, 60, 45)], 14, [
+    { loops: [rect(36, -1, 61, 46)], floor: 8 }, { loops: [circle(31.5, 22, 6.25)], floor: 5 }])),
+  // nothing of the billet stands round it
+  'as large as its billet': () => inBillet(makeMilled([rect(0, 0, 50, 40)], 12, [
+    { loops: [rect(30, -1, 51, 41)], floor: 6 }, { loops: [circle(14, 20, 3)], floor: 0 }]), { margin: 0 }),
   'chamfered plate': () => inBillet(makeChamfered(50, 36, 10, 1)),
   'ring with one broken edge': () => inBillet(makeRevolved([[8, 0], [18, 0], [18, 5], [15, 8], [8, 8], [8, 0]], 96)),
   ramp: () => inBillet(makeRamp(30, 24, 5)),
@@ -115,6 +124,20 @@ test('what stands open is roughed once and finished with the same cutter, and wh
   assert.eq(types('shelf and holes').join(), 'face,adaptive,parallel3d,contour2d,spot,drill,drill');
   assert.eq(types('two pockets').join(), 'face,pocket,pocket,contour2d', 'a large cutter, a small one for the slot, and the outline last');
   assert.eq(types('window').join(), 'face,pocket,contour2d');
+});
+
+test('a cutter has room in what it is sent into, a flat floor is milled, and nothing is proposed that has nothing to cut', () => {
+  const plan = (name) => {
+    const part = PARTS[name]();
+    return recogniseFeatures(part.mesh, { stock: part.stock }).proposals.filter((p) => p.enabled);
+  };
+  const recess = plan('shallow recesses and a narrow slot');
+  const mills = recess.filter((p) => p.opType === 'bore');
+  assert.eq(mills.map((p) => p.label).join(' / '), 'Mill 1 shallow hole of ⌀8 / Mill 1 shallow hole of ⌀10');
+  assert.ok(!recess.some((p) => p.opType === 'drill' || p.opType === 'spot'), recess.map((p) => p.id).join());
+  const slot = recess.filter((p) => p.opType === 'pocket');
+  assert.ok(slot.length > 0 && slot.every((p) => p.toolSpec.maxDiameter <= 7.2), `⌀${slot.map((p) => p.toolSpec.maxDiameter)} in a slot of 8`);
+  assert.ok(!plan('as large as its billet').some((p) => p.id === 'outline'), 'no outline where there is no billet outside it');
 });
 
 test('two cutters where they are quicker than one: the small one only goes where the large one could not', () => {

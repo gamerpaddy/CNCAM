@@ -4,7 +4,9 @@ import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { depthPasses, depthLevelsFor, withFlatLevels } from '../engine/stock.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import { buildGcode } from '../post/index.js';
-import { makeBox, makeStepped, makePocketBlock, makeTube } from './fixtures.js';
+import {
+  makeBox, makeStepped, makePocketBlock, makeTube, makeMilled, rectLoop, circleLoop,
+} from './fixtures.js';
 
 const TOOL = {
   number: 1, diameter: 6, spindleRpm: 10000, feedCut: 800, feedPlunge: 300,
@@ -40,6 +42,24 @@ test('depthPasses shares the depth out evenly and always ends at bottomZ', () =>
     assert.ok(step <= 3 + 1e-9 && step > 1, `pass ${i} was ${step}mm`);
   }
   assert.eq(depthPasses(5, 5, 2).length, 1);
+});
+
+// Smaller than the cutter's own disc, a floor used to be taken for the bottom of a
+// fillet: nowhere a cutter gets to, so no level for it. The ring a counterbore leaves
+// round the hole that goes on down is as small, and any cutter gets over that.
+test('a floor smaller than the cutter gets a level where the cutter can get over it, and only there', () => {
+  const tool = { ...TOOL, diameter: 8 };
+  const params = { topZ: 12, bottomZ: 0, stepdown: 6, stockToLeave: 0 };
+  const plate = (cuts) => makeMilled([rectLoop(0, 0, 40, 30)], 12, cuts);
+  const has = (levels, z) => levels.some((at) => Math.abs(at - z) < 1e-6);
+  // a ring 1.5 wide round a ⌀8.5 hole, 8.6 down
+  const counterbore = plate([{ loops: [circleLoop(20, 15, 5.75)], floor: 3.4 }, { loops: [circleLoop(20, 15, 4.25)], floor: 0 }]);
+  assert.ok(has(depthLevelsFor(params, counterbore, tool), 3.4), depthLevelsFor(params, counterbore, tool).join());
+  // the same floor at the bottom of a hole the cutter does not go down
+  const narrow = plate([{ loops: [circleLoop(20, 15, 3.5)], floor: 3.4 }]);
+  assert.ok(!has(depthLevelsFor(params, narrow, tool), 3.4), depthLevelsFor(params, narrow, tool).join());
+  // and with the allowance on its walls it does not go down the first one either
+  assert.ok(!has(depthLevelsFor({ ...params, stockToLeave: 2 }, counterbore, tool), 5.4));
 });
 
 // The stepdown shares the depth out evenly and knows nothing about the part, so

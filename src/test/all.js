@@ -89,6 +89,7 @@ import './order.test.js';
 import './features.test.js';
 import './spaces.test.js';
 import './milling-plan.test.js';
+import './standing.test.js';
 import './finishing-extra.test.js';
 import './waterline.test.js';
 import './surface-passes.test.js';
