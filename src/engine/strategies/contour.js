@@ -390,7 +390,9 @@ export function generateContour({
   if (!cutAnything && offBillet > 0) {
     cl.warn('contour produced no passes — the billet does not reach past the part on the '
       + `side the cutter works (${side}), so there is no stock for it to remove. Give the stock `
-      + 'some margin, or choose the other side.');
+      + 'some margin, or choose the other side'
+      + (dropped > 0 ? `. ${plural(dropped, 'opening')} in it ${dropped === 1 ? 'is' : 'are'} too narrow `
+        + `for this ⌀${tool.diameter} cutter` : '') + '.');
   } else if (!cutAnything) {
     // A pick that leaves the pass nowhere to go is not a heights problem, and
     // sending somebody to the Heights tab for it wastes their time in the one

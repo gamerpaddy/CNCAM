@@ -30,6 +30,11 @@ const ROUND_IT = 25;
 export const SMALLEST = 4;
 /** An end mill is run in a gap no narrower than this many of its diameters. */
 const GAP_FOR = 1 / 0.9;
+/**
+ * …and does not get into one that is not this much wider than it is, mm: an allowance on
+ * either wall, and some way to go between them.
+ */
+export const ROOM = 0.8;
 /** The smallest cutter for a rounded corner. A tighter one is as good as sharp, mm. */
 const LEAST_FOR_CORNER = 2;
 /** What the outlines are read to, and how round a corner is swept: well inside a crumb, mm. */
@@ -155,8 +160,9 @@ class Spaces {
   }
 
   /**
-   * What is closed in on all sides: `[{ z, through, area, loops, width }]`, one for
-   * each mouth, whatever steps it goes down in — `z` the deepest of its floors.
+   * What is closed in on all sides: `[{ z, through, area, loops, ways }]`, one for
+   * each mouth, whatever steps it goes down in — `z` the deepest of its floors, `ways`
+   * the openings it has in the underside, each as loops like `loops`, which is the mouth.
    */
   #findPockets() {
     let above = [];
@@ -165,10 +171,10 @@ class Spaces {
       for (const loops of layer.pockets) {
         const area = areaOf(loops);
         const same = above.find((p) => areaOf(intersectLoops(p.at, loops)) > area * 0.5);
-        const pocket = same?.pocket ?? { area, loops, z: layer.floor, through: false };
+        const pocket = same?.pocket ?? { area, loops, z: layer.floor, through: false, ways: [] };
         if (!same) this.pockets.push(pocket);
         // a floor of its own, or the way right through
-        if (layer.through) pocket.through = true;
+        if (layer.through) { pocket.through = true; pocket.ways.push(loops); }
         else if (layer.ends && areaOf(intersectLoops(loops, layer.under)) > SMALLEST) pocket.z = layer.floor;
         here.push({ at: loops, pocket });
       }
@@ -277,14 +283,15 @@ class Spaces {
       const twin = out.find((n) => n.what === what && n.size === size && Math.hypot(n.at[0] - at[0], n.at[1] - at[1]) < 1);
       if (twin) twin.depth = Math.max(twin.depth, depth); else out.push({ what, size, width, depth, at });
     };
-    const look = (index, place, been) => {
+    // A corner is a sliver of the cutter that left it, and a smaller one leaves less of
+    // it; a gap is as wide as it is, and left whole until something fits.
+    const isGap = (layer, place, been) => place.area > 0.5
+      && (this.shareLeft(layer, kind, place, 0.75 * been) >= 0.9 || this.#widthOf(place) > 0.4 * been);
+    const look = (index, place, been, gap = isGap(this.layers[index], place, been)) => {
       const layer = this.layers[index];
       const depth = this.#depthOf(index, kind, place, been);
       if (!depth) return;
       const leaves = (s) => this.shareLeft(layer, kind, place, s);
-      // A corner is a sliver of the cutter that left it, and a smaller one leaves less of
-      // it; a gap is as wide as it is, and left whole until something fits.
-      const gap = place.area > 0.5 && (leaves(0.75 * been) >= 0.9 || this.#widthOf(place) > 0.4 * been);
       if (!gap) {
         const clears = smaller.find((s) => s >= LEAST_FOR_CORNER && s < been && leaves(s) < 1e-3);
         add(clears ? 'corner' : 'sharp', clears ?? null, 0, depth, place);
@@ -297,8 +304,15 @@ class Spaces {
     };
     this.layers.forEach((layer, index) => {
       if (!layer.ends) return;
-      for (const piece of this.leftovers(layer, kind, cutter)) {
-        for (const place of this.#endingHere(layer, piece)) look(index, place, cutter);
+      for (const piece of this.leftovers(layer, kind, cutter + ROOM)) {
+        // By the whole of it: the floor of a counterbore is a ring round the hole that goes
+        // on down, and as narrow as a corner.
+        const wide = isGap(layer, piece, cutter);
+        for (const place of this.#endingHere(layer, piece)) {
+          // room it has not got in a gap, and does not need in a corner
+          if (wide && place.area > 0.5) look(index, place, cutter, true);
+          else for (const rest of this.leftIn(layer, kind, place, cutter)) look(index, rest, cutter);
+        }
       }
     });
     return out;

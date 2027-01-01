@@ -22,6 +22,12 @@ const TAKES_ALL_IT_FITS = new Set([...CLEARS_ALL, 'pocket', 'parallel3d', 'scall
 const SKIMS = new Set(['face', 'spot', 'drill', 'tap', 'chamfer', 'engrave', 'vcarve', 'pencil', 'command']);
 
 const heldToAPlace = (op) => (op.regions?.include?.length ?? 0) + (op.regions?.avoid?.length ?? 0) > 0;
+const allowanceOf = (op) => Math.max(0, op.params?.stockToLeave ?? 0);
+
+/** All round, 16 ways: cos and sin. */
+const ROUND = Array.from({ length: 16 }, (_, k) => [Math.cos((k * Math.PI) / 8), Math.sin((k * Math.PI) / 8)]);
+/** How many rings are asked between the axis and the furthest a cutter may be off it. */
+const RINGS = 5;
 
 /**
  * How low these passes got at a place, for a cutter of radius `r` standing there, as
@@ -30,16 +36,17 @@ const heldToAPlace = (op) => (op.regions?.include?.length ?? 0) + (op.regions?.a
  * All of the ground under the cutter has to have been under theirs. Where theirs is the
  * wider one it is enough that it stood anywhere near enough to cover it; where it is
  * the narrower one, it has to have been all round the edge of it.
+ *
+ * @param slack (op) => how much under the edge of this cutter may have been missed, mm
  */
-function loweredBy(mesh, r, ops) {
-  const ring = Array.from({ length: 8 }, (_, k) => [Math.cos((k * Math.PI) / 4), Math.sin((k * Math.PI) / 4)]);
+function loweredBy(mesh, r, ops, slack = () => 0) {
   const passes = ops.map((op) => {
     const own = op.tool.diameter / 2;
     const q = op.params ?? {};
     return {
-      spare: own - r,
+      spare: own - r + slack(op),
       bottom: Number.isFinite(q.bottomZ) ? q.bottomZ : -Infinity,
-      drop: createDropCutter(mesh, { type: 'flat', diameter: 2 * (own + Math.max(0, q.stockToLeave ?? 0)) }),
+      drop: createDropCutter(mesh, { type: 'flat', diameter: 2 * (own + allowanceOf(op)) }),
     };
   });
   return (x, y, enough = -Infinity) => {
@@ -47,12 +54,15 @@ function loweredBy(mesh, r, ops) {
     for (const { spare, bottom, drop } of passes) {
       let here = drop(x, y);
       if (spare > 0.05) {
-        for (const [dx, dy] of ring) {
-          if (here <= enough) break;
-          here = Math.min(here, drop(x + dx * spare, y + dy * spare));
+        for (let ring = 1; ring <= RINGS && here > enough; ring++) {
+          const off = (spare * ring) / RINGS;
+          for (const [dx, dy] of ROUND) {
+            here = Math.min(here, drop(x + dx * off, y + dy * off));
+            if (here <= enough) break;
+          }
         }
       } else if (spare < -0.05) {
-        for (const [dx, dy] of ring) here = Math.max(here, drop(x + dx * spare, y + dy * spare));
+        for (const [dx, dy] of ROUND) here = Math.max(here, drop(x + dx * spare, y + dy * spare));
       }
       low = Math.min(low, Math.max(here, bottom));
       if (low <= enough) break;
@@ -67,12 +77,16 @@ function loweredBy(mesh, r, ops) {
  * @param earlier the passes ahead of it, `[{ type, tool, params, regions, enabled }]`, or
  *   null when they are not known
  * @param top how high the billet stands at most
- * @returns `{ at, missed }`:
+ * @returns `{ at, missed, leftAt }`:
  *   `at(x, y)` how high the metal may stand under the cutter there, the steps of a slope
  *   aside: `top` where none of them is known to have been, which is everywhere when one
  *   was held to a region;
  *   `missed(x, y, z)` how much stands over `z` that none of them can have taken, mm, and
- *   0 wherever that is not known for certain
+ *   0 wherever that is not known for certain. What an allowance leaves along a wall is
+ *   not missed;
+ *   `leftAt(leftover)` the same for a pass that leaves such ground to another, as a
+ *   `(x, y, z) => boolean` that may be asked everywhere: whether more stands there than
+ *   the steps of `leftover` mm the pass expects
  */
 export function standingStock({ mesh, tool, earlier, top }) {
   const r = tool.diameter / 2;
@@ -86,15 +100,32 @@ export function standingStock({ mesh, tool, earlier, top }) {
   let been = null;
   const missed = (x, y, z) => {
     if (!accounted || !(top > z)) return 0;
-    been ??= loweredBy(mesh, r, before.filter((op) => TAKES_ALL_IT_FITS.has(op.type)));
+    been ??= loweredBy(mesh, r, before.filter((op) => TAKES_ALL_IT_FITS.has(op.type)),
+      (op) => 1.5 * allowanceOf(op) + 0.1);
     return Math.max(0, Math.min(top, been(x, y, z)) - z);
   };
-  return { at, missed };
+  const leftAt = (leftover) => {
+    if (!accounted) return () => false;
+    const cell = r / 6;
+    const answers = new Map();
+    return (x, y, z) => {
+      const [i, j] = [Math.round(x / cell), Math.round(y / cell)];
+      const key = `${i},${j},${Math.round(z * 100)}`;
+      let answer = answers.get(key);
+      if (answer === undefined) {
+        answer = missed(i * cell, j * cell, z) > leftover + r / 2;
+        answers.set(key, answer);
+      }
+      return answer;
+    };
+  };
+  return { at, missed, leftAt };
 }
 
 /**
  * Say so when a finishing pass runs into ground the roughing never got to, which it
- * then takes at its full height and the full width of its cutter.
+ * then takes at its full height and the full width of its cutter — or, where the pass
+ * leaves that ground alone, that somebody else has to cut it.
  *
  * A place longer than the cutter is wide, that is. What stands in an inside corner is
  * met by a part of its edge for a moment, and every finishing pass does that.
@@ -103,8 +134,12 @@ export function standingStock({ mesh, tool, earlier, top }) {
  * @param survey the surface the pass is over, see surface-passes.js surveySurface
  * @param options.finishing the mark of the nodes it cuts
  * @param options.leftover the steps it expects, mm
+ * @param options.leaves (x, y) => the height of the floor where the pass left it out for
+ *   that reason, and null where it did not
  */
-export function noteMissed(cl, standing, survey, { finishing, leftover, tool }) {
+export function noteMissed(cl, standing, survey, {
+  finishing, leftover, tool, leaves = null,
+}) {
   if (!standing) return;
   const { nx, ny, x0, y0, h, z, doing } = survey;
   const r = tool.diameter / 2;
@@ -115,8 +150,10 @@ export function noteMissed(cl, standing, survey, { finishing, leftover, tool }) 
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const k = j * every * nx + i * every;
-      if (doing[k] !== finishing) continue;
-      const mm = standing.missed(x0 + i * every * h, y0 + j * every * h, z[k]);
+      const [x, y] = [x0 + i * every * h, y0 + j * every * h];
+      const floor = leaves ? leaves(x, y) : doing[k] === finishing ? z[k] : null;
+      if (floor === null) continue;
+      const mm = standing.missed(x, y, floor);
       if (mm > leftover + r / 2) over[j * cols + i] = mm;
     }
   }
@@ -143,13 +180,19 @@ export function noteMissed(cl, standing, survey, { finishing, leftover, tool }) 
       if (j < rows - 1) open.push(at + cols);
     }
     const long = Math.hypot(box[2] - box[0] + 1, box[3] - box[1] + 1) * every * h;
-    if (long <= tool.diameter) continue;
+    if (long <= tool.diameter && !leaves) continue;
     places++;
     longest = Math.max(longest, long);
     most = Math.max(most, deep);
   }
   if (!places) return;
-  cl.warn(`the roughing before this never got into ${plural(places, 'place')} of this surface, `
+  const where = `${plural(places, 'place')} of this surface`;
+  if (leaves) {
+    cl.info(`${where} ${places === 1 ? 'is' : 'are'} left out, where the roughing before this never got in and `
+      + `up to ${most.toFixed(1)}mm of metal stands: that is for a clearing pass with a smaller cutter, with Rest machining on`);
+    return;
+  }
+  cl.warn(`the roughing before this never got into ${where}, `
     + `${places === 1 ? '' : 'the longest '}${Math.round(longest)}mm long: its cutter does not fit there, and up to `
     + `${most.toFixed(1)}mm of metal is left for this pass to take in one go. Put a clearing pass with a smaller `
     + 'cutter ahead of it, with Rest machining on');

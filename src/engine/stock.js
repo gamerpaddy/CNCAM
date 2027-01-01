@@ -15,6 +15,7 @@
 
 import { computeBounds, flatLevels } from '../geom/mesh.js';
 import { offsetLoops } from '../geom/clipper.js';
+import { createDropCutter } from '../geom/drop-cutter.js';
 
 export const STOCK_KINDS = ['box-margin', 'box', 'cylinder', 'tube'];
 
@@ -411,11 +412,69 @@ export function depthLevelsFor(params, mesh, tool = null) {
     // so a floor 3mm under a pass counted as cleared and the finishing cutter
     // sized for 0.3mm met ten times that.
     leaves: Math.max(0, params.stockToLeave ?? 0),
-    // a floor the cutter does not fit on is not a floor it can be given a pass
-    // for — the pass would find nowhere legal to put the tool centre and emit
-    // nothing, which is a level's worth of nothing on every part with a fillet
+    // A floor the cutter does not get over is not one it can be given a pass for:
+    // the pass would find nowhere legal to put the tool centre and emit nothing, a
+    // level's worth of nothing on every part with a fillet. One larger than the
+    // cutter is taken to have room for it, and a smaller one is asked.
     minFlatArea: Math.PI * radius * radius,
+    reached: radius > 0 && mesh
+      ? (flat) => floorReached(mesh, 2 * (radius + Math.max(0, params.stockToLeave ?? 0)), flat) : null,
   });
+}
+
+/** A level face smaller than this is a sliver of the tessellation, mm². */
+const LEAST_FLOOR = 4;
+/** Where a cutter may stand to be over a point: on it, half way out and nearly at its rim. */
+const OVER_A_POINT = [[0, 0], ...[[0.5, 6], [0.95, 12]].flatMap(([far, ways]) => Array.from({ length: ways },
+  (_, k) => [far * Math.cos((2 * Math.PI * k) / ways), far * Math.sin((2 * Math.PI * k) / ways)]))];
+const floorsAsked = new WeakMap();
+
+/**
+ * Does a cutter get over a floor that is smaller than itself?
+ *
+ * The ring a counterbore leaves round the hole that goes on down, a ledge along the edge
+ * of the part: no cutter stands on those, and any does over the open side of them. By
+ * their size they were no floors at all, and up to a whole stepdown of metal was left on
+ * them without a word — 2.2mm on the counterbore of a ⌀8.5 hole, behind a ⌀8.
+ *
+ * Asked of a few points of it, each with the cutter standing anywhere over it, and kept:
+ * a part is asked about by everything that plans a pass over it.
+ */
+function floorReached(mesh, diameter, { z, area }) {
+  if (!(area >= LEAST_FLOOR)) return false;
+  if (!floorsAsked.has(mesh.positions)) floorsAsked.set(mesh.positions, new Map());
+  const asked = floorsAsked.get(mesh.positions);
+  const size = diameter.toFixed(3);
+  if (!asked.has(size)) asked.set(size, { drop: createDropCutter(mesh, { type: 'flat', diameter }), answers: new Map() });
+  const { drop, answers } = asked.get(size);
+  const key = Math.round(z * 1000);
+  if (!answers.has(key)) {
+    let reached = 0;
+    for (const { points, area: share } of samplesOf(mesh, z)) {
+      for (const [x, y] of points) {
+        if (OVER_A_POINT.some(([dx, dy]) => drop(x + (dx * diameter) / 2, y + (dy * diameter) / 2) <= z + 1e-3)) {
+          reached += share / points.length;
+        }
+      }
+      if (reached >= LEAST_FLOOR) break;
+    }
+    answers.set(key, reached >= LEAST_FLOOR);
+  }
+  return answers.get(key);
+}
+
+/** Points on the largest triangles of a level face: `[{ points, area }]`. */
+function samplesOf({ positions: p, indices }, z) {
+  const out = [];
+  for (let i = 0; i < indices.length; i += 3) {
+    const [a, b, c] = [indices[i] * 3, indices[i + 1] * 3, indices[i + 2] * 3];
+    if (Math.abs(p[a + 2] - z) > 2e-3 || Math.abs(p[b + 2] - z) > 2e-3 || Math.abs(p[c + 2] - z) > 2e-3) continue;
+    const area = Math.abs((p[b] - p[a]) * (p[c + 1] - p[a + 1]) - (p[b + 1] - p[a + 1]) * (p[c] - p[a])) / 2;
+    if (!(area > 1e-3)) continue;
+    const [x, y] = [(p[a] + p[b] + p[c]) / 3, (p[a + 1] + p[b + 1] + p[c + 1]) / 3];
+    out.push({ area, points: [[x, y], ...[a, b, c].map((v) => [(x + p[v]) / 2, (y + p[v + 1]) / 2])] });
+  }
+  return out.sort((a, b) => b.area - a.area).slice(0, 40);
 }
 
 /**
@@ -456,9 +515,11 @@ export function depthLevelsFor(params, mesh, tool = null) {
  *   a shallow angle the tessellation leaves horizontal slivers, and a level for
  *   one of those is a pass over a face that is not there. Defaults to nothing,
  *   so callers that have not measured the cutter still get every real flat.
+ * @param reached asked about the smaller ones, `({ z, area })`: whether the cutter
+ *   gets over this one all the same
  */
 export function withFlatLevels(depths, topZ, stepdown, {
-  flats = null, flatGap = DEFAULT_FLAT_GAP, minFlatArea = 0, leaves = 0,
+  flats = null, flatGap = DEFAULT_FLAT_GAP, minFlatArea = 0, leaves = 0, reached = null,
 } = {}) {
   if (!flats || flats.length === 0 || !(stepdown > 0)) return depths;
   // Two questions, and they are not the same one. `leaves` is how much may be
@@ -501,8 +562,8 @@ export function withFlatLevels(depths, topZ, stepdown, {
   // nothing above to take off, and `bottomZ` is already a pass.
   const wanted = flats
     .map((f) => (typeof f === 'number' ? { z: f, area: Infinity } : f))
-    .filter((f) => f.area >= minFlatArea)
     .filter((f) => f.z > bottomZ + 1e-3 && f.z < topZ - 1e-3)
+    .filter((f) => f.area >= minFlatArea || !!reached?.(f))
     .sort((p, q) => q.z - p.z);
 
   // The run of faces being treated as one, as the last of them and the level

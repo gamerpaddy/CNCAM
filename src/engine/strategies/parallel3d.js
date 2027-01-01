@@ -57,6 +57,12 @@ import {
  *   does: nothing is under the cutter past a radius from it, and what is under it
  *   there lies below Bottom Z. The outline says nothing more, and on a dense mesh
  *   working it out is most of the pass — 19 seconds of 24 on 131,000 triangles.
+ * @param options.overhang how far past the billet the axis may go, mm. An upright cutter
+ *   needs its radius there, to finish the foot of a slope that falls away to the edge, or a
+ *   shelf along it narrower than that radius: held to the footprint itself, a part as large
+ *   as its billet was left with up to 4mm standing along its lower edges. One that stands
+ *   square to the surface has its tip on it all the way out, and would only roll over the
+ *   edge, swinging the table round as it did
  * @returns null when no area is left after the region filter, else
  *   `{ area, boundary, limit, limited, box, insideArea, probeWith }` —
  *   `probeWith(surfaceAt)` is the `[x, y, z|null, offLimits]` probe over
@@ -64,7 +70,7 @@ import {
  *   strategy, the same for the 5-axis one)
  */
 export function finishingWindow({
-  mesh, stock, regions: given, params, radius: r, tolerance, heightAware = false, edgeKnown = false,
+  mesh, stock, regions: given, params, radius: r, tolerance, heightAware = false, edgeKnown = false, overhang = 0,
 }) {
   // What an earlier pass cleared is a fact about a *level*, and a window is flat.
   // Taken out of it as it stands, it asks the deepest level — the one that
@@ -74,8 +80,12 @@ export function finishingWindow({
   // and keeps the old meaning.
   const regions = heightAware && given?.cleared?.[0]?.loops
     ? { ...given, cleared: [] } : given;
-  // machining area: the stock footprint, narrowed by any picked regions
-  const area = applyRegionsToArea(stockOutline(stock, 0), regions, { radius: r, tolerance });
+  const boundary = params.parallelBoundary ?? 'part';
+  const extra = Math.max(0, params.boundaryExtra ?? 0);
+  // Machining area: the stock footprint, narrowed by any picked regions, and the
+  // overhang all round it.
+  const area = applyRegionsToArea(stockOutline(stock, boundary === 'stock' ? 0 : overhang), regions,
+    { radius: r, tolerance });
   if (area.length === 0) return null;
   /**
    * How far past the part the pass is allowed to run.
@@ -96,8 +106,6 @@ export function finishingWindow({
    *   part  — stay within a radius of the part (the default)
    *   stock — the old behaviour: the whole area, down to Bottom Z everywhere
    */
-  const boundary = params.parallelBoundary ?? 'part';
-  const extra = Math.max(0, params.boundaryExtra ?? 0);
   let limit = null;
   let extent = null;
   if (boundary !== 'stock' && edgeKnown) {
@@ -253,6 +261,7 @@ export function prepareFinish({
   // part's own boundary — shared with the 5-axis finish, see finishingWindow
   const scope = finishingWindow({
     mesh, stock, regions, params, radius: r, tolerance, heightAware: skipFinished, edgeKnown: !!exact,
+    overhang: r + Math.max(0, params.boundaryExtra ?? 0),
   });
   if (!scope) {
     cl.warn(`${label} has nothing left to machine after the region filter`);
@@ -474,6 +483,11 @@ export function noteLeftOut(cl, left, { cutAnything, what, most = 0.5 }) {
   return false;
 }
 
+/** A ring well inside a cutter's edge, in its radii: what a slope touches is the edge itself. */
+const TOWARDS_THE_RIM = Array.from({ length: 12 }, (_, k) => [
+  0.9 * Math.cos((k * Math.PI) / 6), 0.9 * Math.sin((k * Math.PI) / 6),
+]);
+
 export function generateParallel3d({
   mesh, tool, params: given, stock, regions, earlier = null,
 }) {
@@ -488,11 +502,16 @@ export function generateParallel3d({
   // left to a cutter that suits them. See `onlyLevel`.
   const levelOnly = params.levelOnly === true;
   let ground = null;
+  const level = (x, y, z) => Math.abs(ground(x, y) + prepared.stockToLeave - z) < 1e-3;
+  // Under the axis, or, on a shelf narrower than half the cutter, out towards the rim
+  // of it: the wall behind keeps the axis off the shelf altogether.
   const levelAt = (x, y, z) => {
     ground ??= surfaceProbe(mesh);
-    return Math.abs(ground(x, y) + prepared.stockToLeave - z) < 1e-3;
+    return level(x, y, z) || TOWARDS_THE_RIM.some(([dx, dy]) => level(x + dx * r, y + dy * r, z)
+      && prepared.surfaceAt(x + dx * r, y + dy * r) > z + 1e-3);
   };
-  const { visit, link } = levelOnly ? onlyLevel(prepared, levelAt) : prepared;
+  const left = levelOnly ? prepared.standing?.leftAt(clear.leftover) : null;
+  const { visit, link, leaves } = levelOnly ? onlyLevel(prepared, levelAt, left) : prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
   const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;   // flow's, where the ground is level
@@ -500,11 +519,15 @@ export function generateParallel3d({
   // what to say once the passes are down: what was left out as already finished,
   // or why there are none
   const wrapUp = (what) => {
-    const left = leftOut();
+    const spared = leftOut();
+    if (leaves || cl.count > 0) {
+      noteMissed(cl, prepared.standing, survey, {
+        finishing: DOING.FINISHING, leftover: clear.leftover, tool, leaves,
+      });
+    }
     if (cl.count > 0) {
-      noteLeftOut(cl, left, { cutAnything: true, what });
-      noteMissed(cl, prepared.standing, survey, { finishing: DOING.FINISHING, leftover: clear.leftover, tool });
-    } else if (!noteLeftOut(cl, left, { cutAnything: false, what, most: levelOnly ? 0.01 : 0.5 })) {
+      noteLeftOut(cl, spared, { cutAnything: true, what });
+    } else if (!noteLeftOut(cl, spared, { cutAnything: false, what, most: levelOnly ? 0.01 : 0.5 })) {
       // see engine/regions.js regionRefusal
       const why = regionRefusal(regions, r, tolerance);
       if (why) cl.warn(`${what} produced no passes — ${why}`);
@@ -599,19 +622,38 @@ export function generateParallel3d({
  * Nor does a link ride over what is not level. What the roughing left on a slope is
  * a staircase, and a flat cutter following the slope across a gap would plough
  * through it: 12mm wide and 3mm deep behind the default rough.
+ *
+ * And what the roughing never got into is left alone, level or not. It stands to the
+ * top of the billet, a slot as wide as the cutter and all of its depth, and a pass for
+ * light cuts on floors went down it in one.
+ *
+ * @param left (x, y, z) => whether that is so of a place, or null where nothing is known
  */
-function onlyLevel({ visit: whole, link }, levelAt) {
+function onlyLevel({ visit: whole, link }, levelAt, left) {
   const visit = (x, y) => {
     const p = whole(x, y);
     visit.doing = whole.doing;
+    if (p[2] === null) return p;
+    // nothing to do there, and not a wall: a lap along the foot of one would go in
+    if (left?.(x, y, p[2]) && levelAt(x, y, p[2])) { visit.doing = DOING.NOTHING; return [x, y, null, false]; }
     if (visit.doing === DOING.FINISHING && !levelAt(x, y, p[2])) visit.doing = DOING.PASSING;
     return p;
   };
   visit.doing = DOING.NOTHING;
   return {
     visit,
+    // the height of a place that was left alone, or null where it was not
+    leaves: left && ((x, y) => {
+      const [, , z] = whole(x, y);
+      return z !== null && left(x, y, z) && levelAt(x, y, z) ? z : null;
+    }),
     link: {
       ...link,
+      // over the top of what was left alone, and not through it
+      surfaceAt: !left || !(link.standsTo > -Infinity) ? link.surfaceAt : (x, y) => {
+        const z = link.surfaceAt(x, y);
+        return Number.isFinite(z) && left(x, y, z) ? Math.max(z, link.standsTo) : z;
+      },
       cuttableAt: (x, y) => { const p = visit(x, y); return visit.doing === DOING.FINISHING ? p[2] : null; },
     },
   };

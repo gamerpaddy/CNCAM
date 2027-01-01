@@ -150,10 +150,17 @@ function watchMove(log) {
       if (firstStep < 0) firstStep = step;
       log.push(step, cell, height, prev);
     },
-    /** The deepest any one cell was cut, and the step the move first touched metal. */
-    took() {
+    /**
+     * The deepest any one cell was cut, and the step the move first touched metal.
+     *
+     * @param met (cell) => whether the cutter met it, or only brushed it with its edge
+     */
+    took(met = null) {
       let depth = 0;
-      for (const [cell, before] of first) depth = Math.max(depth, Math.abs(before - last.get(cell)));
+      for (const [cell, before] of first) {
+        if (met && !met(cell)) continue;
+        depth = Math.max(depth, Math.abs(before - last.get(cell)));
+      }
       return { depth, step: firstStep };
     },
   };
@@ -301,9 +308,29 @@ function countBody(bodyCut, touch, step, note = null) {
   }
 }
 
+/**
+ * Which cells a cutter going from `a` to `b` came over, rather than along the edge of.
+ *
+ * A rapid down beside a finished wall touches it along a line, and a cell on that line
+ * belongs to the wall or to the air by a hundredth of a millimetre: one cell of it, once
+ * in a few hundred parts, was reported as a rapid 9mm into metal. So a cell counts from
+ * half its own width inside the cutter's edge.
+ */
+function cameOver({ width, cellSize, origin }, a, b, radius) {
+  const reach = radius - Math.min(cellSize / 2, radius / 4);
+  const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+  const length = dx * dx + dy * dy;
+  return (cell) => {
+    const x = origin[0] + (cell % width) * cellSize - a[0];
+    const y = origin[1] + Math.floor(cell / width) * cellSize - a[1];
+    const t = length > 1e-12 ? Math.max(0, Math.min(1, (x * dx + y * dy) / length)) : 0;
+    return (x - t * dx) ** 2 + (y - t * dy) ** 2 < reach * reach;
+  };
+}
+
 /** Add one watched rapid to the tally, if it took anything worth the name. */
-function countRapid(rapidCut, watch, note = null) {
-  const { depth, step } = watch.took();
+function countRapid(rapidCut, watch, note = null, met = null) {
+  const { depth, step } = watch.took(met);
   if (!(depth > RAPID_CUT_EPS)) return;
   note?.('rapid', step, depth);
   rapidCut.count++;
@@ -561,6 +588,7 @@ export function simulateRemoval({
           const rapid = feedClass === FEED.RAPID;
           // a rapid is judged over the whole move — see watchMove
           const watch = rapid ? watchMove(log) : null;
+          const from = prev;
           // a tilted tool, or one on its way to or from a tilt, is swept by
           // stamping; a vertical one by `cut`, exactly as it always was
           const tilted = shells && (prevAxis !== UP || axisNow !== UP);
@@ -611,7 +639,7 @@ export function simulateRemoval({
               engRatio.push(tilted && !rapid && took.rho > 0 ? Math.min(1, took.rho / radius) : 0);
             }
           }
-          if (watch) countRapid(rapidCut, watch, note);
+          if (watch) countRapid(rapidCut, watch, note, shells ? null : cameOver(grid, from, p, radius));
           if (mlKind) {
             mlKind[n] = rapid ? 2 : accEntry ? 1 : 0;
             mlWidth[n] = accTravel > 1e-9 ? Math.min(accSwath / accTravel, 2 * radius) : 0;

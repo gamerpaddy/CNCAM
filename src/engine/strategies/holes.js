@@ -136,6 +136,29 @@ export function opensHole({ type, cutter, params = {} }, diameter) {
 }
 
 /**
+ * How deep a cone may go into a hole before it is in the floor of it. Where a narrower
+ * hole goes on from that floor the point goes on down it, as far as it is the narrower of
+ * the two.
+ *
+ * @param holes every hole there is
+ * @param tipR how wide the point starts, and `slope` how fast it widens from there, mm a mm
+ */
+function coneRoom(hole, holes, tipR, slope) {
+  let room = Infinity;
+  let at = hole;
+  while (!at.runsOn) {
+    const floor = at;
+    const on = holes.find((o) => o.r < floor.r - 0.05 && Math.abs(o.top - floor.bottom) < 0.15
+      && Math.hypot(o.cx - floor.cx, o.cy - floor.cy) < 0.1);
+    const depth = hole.top - floor.bottom;
+    if (!on) return Math.min(room, depth);
+    room = Math.min(room, depth + Math.max(0, on.r - tipR) / slope);
+    at = on;
+  }
+  return room;
+}
+
+/**
  * Spot drilling: a shallow cone at every hole centre.
  *
  * Two jobs in one cut, which is why it is one operation. A twist drill wanders
@@ -263,6 +286,7 @@ export function generateSpot({
   let clipped = 0;
   let widest = 0;
   let flatter = 0;
+  let shallow = 0;
   for (const h of holes) {
     // the cone is as wide as asked, or as wide as the hole when nothing was
     // asked — which is the chamfer case
@@ -275,7 +299,12 @@ export function generateSpot({
     if ((wanted > 0 ? wanted : h.r * 2) > maxR * 2 + 1e-9) clipped++;
     widest = Math.max(widest, across);
     if (across / 2 <= tipR) flatter++;
-    const depth = Math.max(0, across / 2 - tipR) / Math.tan(half);
+    const cone = Math.max(0, across / 2 - tipR) / Math.tan(half);
+    // …and no deeper than the hole is: a ⌀6 cone is 3mm deep, and went 2mm into the
+    // floor of a recess 1mm deep.
+    const room = coneRoom(h, all, tipR, Math.tan(half));
+    if (cone > room + 1e-6) shallow++;
+    const depth = Math.min(cone, room);
     cl.drill(h.cx, h.cy, h.top - depth, { retractZ, peck: 0, dwell: params.dwell ?? 0 });
   }
   // What the cones actually came out at, not what was asked for.
@@ -283,6 +312,10 @@ export function generateSpot({
     ? `⌀${widest.toFixed(2)} with a ${angle}° point — as wide as this cutter goes`
     : `${wanted > 0 ? `⌀${wanted}` : 'to the hole diameter'} with a ${angle}° point`;
   cl.info(`${plural(holes.length, 'hole')} spotted ${across}`);
+  if (shallow > 0) {
+    cl.info(`${plural(shallow, 'hole')} ${verb(shallow, 'is', 'are')} shallower than that cone: the spot stops `
+      + `at the floor of ${shallow === 1 ? 'it' : 'each'}, and is narrower for it`);
+  }
   if (flatter > 0) {
     cl.warn(`${plural(flatter, 'spot')} ${verb(flatter, 'is', 'are')} no wider than the cutter's own `
       + `⌀${(tipR * 2).toFixed(2)} flat tip, so the tip only touches the surface`);

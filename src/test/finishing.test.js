@@ -535,19 +535,24 @@ test('and the boundary limit does not throw away the inside of the part', () => 
       type: 'parallel3d', name: 'p', tool: BALL, mesh: block.mesh, stock,
       params: { ...params, parallelBoundary },
     });
-    let n = 0;
+    // how far it cuts along the floor of the pocket
+    let onFloor = 0;
     let lowest = Infinity;
+    let last = [0, 0, 0];
     eachMove(cl, (op, x, y, z, i, j, k, feed) => {
+      const [px, py, pz] = last;
+      last = [x, y, z];
       if (op !== OP.LINE || feed === FEED.RAPID) return;
       lowest = Math.min(lowest, z);
-      if (x > 11 && x < 29 && y > 11 && y < 29) n++;
+      if (z < 8.001 && pz < 8.001 && x > 11 && x < 29 && y > 11 && y < 29) onFloor += Math.hypot(x - px, y - py);
     });
-    return { n, lowest };
+    return { onFloor, lowest };
   };
 
   const limited = inside('part');
   const whole = inside('stock');
-  assert.eq(limited.n, whole.n, 'the pocket is machined the same either way');
+  assert.ok(whole.onFloor > 80, `${whole.onFloor.toFixed(0)}mm along the floor`);
+  assert.close(limited.onFloor, whole.onFloor, 2, 'the floor of the pocket is machined the same either way');
   assert.close(limited.lowest, 8, 1e-6, 'and the pass still reaches the pocket floor');
 });
 

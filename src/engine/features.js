@@ -25,10 +25,11 @@
 
 import { computeBounds } from '../geom/mesh.js';
 import { offsetLoops, loopArea, loopsBounds } from '../geom/clipper.js';
+import { surfaceProbe } from '../geom/heightmap.js';
 import { findHoles, fitCircle, roomAroundHole } from './strategies/drill.js';
 import { tapDrillDiameter, opensHole } from './strategies/holes.js';
 import { drawnChamfers, slopedFaces } from './edge-breaks.js';
-import { readSpaces, SMALLEST } from './spaces.js';
+import { readSpaces, SMALLEST, ROOM } from './spaces.js';
 import { plural } from './text.js';
 
 /** Metric coarse threads and the pitch each is tapped at. */
@@ -41,6 +42,8 @@ const TAP_DRILL_TOLERANCE = 0.1;
 const SPOT_CLEARANCE = 0.4;
 /** Above this a hole is milled, not drilled. */
 const BORE_FROM = 16;
+/** A recess is milled from here up: below it there is no end mill that goes round in it, mm. */
+const RECESS_FROM = 3;
 /** Sizes an end mill comes in, mm. */
 export const MILL_SIZES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20];
 /** The end mill most of the metal comes off with, where nothing narrower is asked for, mm. */
@@ -60,6 +63,8 @@ const PICKING = 0.055;
 const PLACE = 0.05;
 /** One more tool in the program. */
 const ONE_MORE_TOOL = 0.35;
+/** Less metal than this is none, mm³. */
+const NOTHING = 0.5;
 /** What one operation fewer is worth: a shorter list to read and to check. */
 const ONE_MORE_PASS = 0.15;
 
@@ -262,12 +267,16 @@ class Cutters {
     if (!wanted.length) return { passes: [], cannot, minutes: 0 };
     const smallest = Math.min(...wanted.map((n) => n.size));
     let best = null;
+    const leaves = (d) => spaces.volumeLeft(kind, d + ROOM, cutter + ROOM);
+    const least = leaves(smallest);
     for (const middle of [null, ...this.owned.filter((d) => d > smallest && d < cutter)]) {
-      const run = middle ? [middle, smallest] : [smallest];
-      let left = spaces.volumeLeft(kind, cutter);
+      // one that leaves nothing for the smallest to do is enough by itself
+      const enough = middle && leaves(middle) - least < NOTHING;
+      const run = !middle ? [smallest] : enough ? [middle] : [middle, smallest];
+      let left = spaces.volumeLeft(kind, cutter + ROOM);
       let minutes = PLACE * wanted.length;
       for (const d of run) {
-        const then = Math.min(left, spaces.volumeLeft(kind, d, cutter));
+        const then = Math.min(left, leaves(d));
         minutes += (PICKING * (left - then)) / d ** 3 + this.changeTo(d) + ONE_MORE_PASS;
         left = then;
       }
@@ -285,7 +294,7 @@ class Cutters {
     const least = Math.min(...this.after(this.main, spaces, 'closed').passes.map((p) => p.size), this.main);
     let best = null;
     for (const first of this.owned.filter((d) => d <= this.main && d >= least)) {
-      const left = spaces.volumeLeft('closed', first);
+      const left = spaces.volumeLeft('closed', first + ROOM);
       if (left > 0.9 * whole) continue;    // next to nowhere it goes
       const then = this.after(first, spaces, 'closed');
       const minutes = (CLEARING * (whole - left)) / first ** 3 + this.changeTo(first) + then.minutes;
@@ -298,14 +307,17 @@ class Cutters {
 /**
  * The round holes, sorted into how each is made: drilled, or cut out with an end mill.
  *
- * An end mill for the ones too large to drill and for a counterbore, whose floor is
- * flat where the smaller hole goes on down through it and a drill leaves a cone.
+ * An end mill for the ones too large to drill, for a counterbore, whose floor is flat
+ * where the smaller hole goes on down through it, and for a recess: a hole no deeper than
+ * it is wide with a level floor. A drill leaves a cone there, and in a recess the cone is
+ * most of the hole.
  *
- * @returns { holes, small, large, opened, beneath } — `small` the drilled ones and the
- *   counterbores, `large` the ones above the size that is drilled, `opened` how many an
- *   operation of the setup cuts out already, `beneath` how many open on the underside
+ * @returns { holes, small, large, opened, beneath } — `small` the drilled ones, the
+ *   counterbores and the recesses, `large` the ones above the size that is drilled,
+ *   `opened` how many an operation of the setup cuts out already, `beneath` how many
+ *   open on the underside
  */
-function readHoles({ all, covered }, existing) {
+function readHoles({ all, covered, floorAt }, existing) {
   const holes = all.filter((h) => !existing.some((e) => !e.restricted
     && opensHole({ type: e.type, cutter: e.toolDiameter, params: e.params }, h.r * 2))).map((h) => ({ ...h }));
   for (const h of holes) {
@@ -313,6 +325,9 @@ function readHoles({ all, covered }, existing) {
     // the one that goes on down from its floor
     h.below = holes.find((o) => o.r < h.r - 0.05 && Math.hypot(o.cx - h.cx, o.cy - h.cy) < 0.1
       && Math.abs(o.top - h.bottom) < 0.15) ?? null;
+    // a floor drawn level, which a drill leaves a cone in
+    h.flat = !h.runsOn && !h.below && Math.abs(floorAt(h.cx, h.cy) - h.bottom) < 0.05;
+    h.recess = h.flat && h.d >= RECESS_FROM && h.top - h.bottom <= h.d;
   }
   return {
     holes,
@@ -348,6 +363,7 @@ function readingOf(mesh) {
   const spaces = new Map();
   reading = {
     print, bounds, all, covered, chamfers,
+    floorAt: surfaceProbe(mesh, { walls: false }),
     slope: leanOf(leaning.filter((f) => !broken.has(f))),
     /** the room left in the part, with these holes filled */
     spacesWithout(holes, slopes) {
@@ -411,7 +427,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
   const roughing = !!stock?.max && (hasSlope || spaces.steps.length > 0);
   const cutters = new Cutters(sizes);
   // …and what is too narrow for the large cutter is a gap and not a step
-  const steps = spaces.floorsFor('open', cutters.main).length;
+  const steps = spaces.floorsFor('open', cutters.main + ROOM).length;
   if (roughing || outside) cutters.inUse.add(cutters.main);
   const drilledUpTo = small.length ? Math.max(...small.map((h) => h.d)) : 0;
   const leaveHoles = drilledUpTo > 0 ? { drilledUpTo } : {};
@@ -487,7 +503,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
         params: { stockToLeave: 0.3 },
       });
     }
-    const floors = spaces.floorsFor('all', rough);
+    const floors = spaces.floorsFor('all', rough + ROOM);
     if (floors.length) {
       add({
         id: 'floors',
@@ -547,7 +563,8 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
 
   // --- the outline: when there is billet outside the part ------------------
   const milledHoles = large.filter((h) => h.d > clearing * 1.1);
-  const throughWalls = roughing && (windows.length > 0 || milledHoles.some((h) => h.runsOn));
+  const throughWalls = roughing && (milledHoles.some((h) => h.runsOn)
+    || windows.some((w) => w.ways.some((way) => inscribedDiameter(way[0]) > after.cutter + ROOM)));
   const { passes: last, cannot } = roughing || outside ? cutters.after(after.cutter, spaces, after.kind) : { passes: [], cannot: [] };
   cannotReach(cannot);
   const gaps = last.flatMap((p) => p.needs).filter((n) => n.what === 'gap');
@@ -579,11 +596,12 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
 
   // --- holes: grouped by diameter, and the ones that are tapping drills ----
   const made = holes.filter((h) => !milledHoles.includes(h));
-  const isBored = (h) => h.d > BORE_FROM || !!h.below;
+  const kindOf = (h) => (h.below ? 'Counterbore' : h.recess ? 'Recess' : 'Bore');
+  const isBored = (h) => h.d > BORE_FROM || !!h.below || h.recess;
   const groups = new Map();
   for (const h of made) {
-    const key = `${h.d}${h.below ? ' counterbore' : ''}`;
-    const g = groups.get(key) ?? { diameter: h.d, counterbore: !!h.below, holes: [], through: 0 };
+    const key = `${h.d} ${isBored(h) ? kindOf(h) : 'drilled'}`;
+    const g = groups.get(key) ?? { diameter: h.d, kind: kindOf(h), holes: [], through: 0 };
     g.holes.push(h);
     if (h.runsOn || h.bottom <= bottom + 0.05) g.through++;
     groups.set(key, g);
@@ -595,7 +613,7 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
   const shared = made.some((h) => h.d > BORE_FROM && h.below);
   const spots = made.filter((h) => (shared || h.d <= BORE_FROM)
     && !made.some((o) => o !== h && o.top > h.top + 0.1 && Math.hypot(o.cx - h.cx, o.cy - h.cy) < 0.1));
-  if (small.length && spots.length) {
+  if (spots.length && made.some((h) => !isBored(h))) {
     // The spot drill has to go down to the highest hole on each centre, through
     // whatever stands round it: a hole in the floor of a 5mm pocket is not spotted
     // by a ⌀6 cutter, whatever it would do to a hole on the top face.
@@ -630,11 +648,12 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
       add({
         id: `bore-${g.diameter}`,
         group: 'Holes',
-        label: g.counterbore ? `Counterbore ${n} × ${size}` : `Bore ${n} × ${size} (${how})`,
-        name: `${g.counterbore ? 'Counterbore' : 'Bore'} ${size}`,
-        detail: g.counterbore
-          ? 'an end mill goes down it in a helix, and leaves its floor flat'
-          : 'too large to drill: an end mill goes down it in a helix',
+        label: g.kind === 'Bore' ? `Bore ${n} × ${size} (${how})`
+          : `${g.kind === 'Recess' ? `Mill ${n} shallow hole${n === 1 ? '' : 's'} of` : `Counterbore ${n} ×`} ${size}`,
+        name: `${g.kind} ${size}`,
+        detail: g.kind === 'Bore'
+          ? 'too large to drill: an end mill goes down it in a helix'
+          : 'an end mill goes down it in a helix, and leaves its floor flat',
         opType: 'bore',
         params: { boreDiameter: g.diameter, diameterTol: 0.1 },
         toolSpec: endMill(g.diameter * 0.6),
@@ -646,7 +665,10 @@ export function recogniseFeatures(mesh, { stock = null, existing = [], sizes = n
       group: 'Holes',
       label: `Drill ${n} × ${size} (${how})`,
       name: `Drill ${size}`,
-      detail: thread ? `${size} is the tapping drill for M${thread[0]}×${thread[1]}` : null,
+      detail: [
+        thread ? `${size} is the tapping drill for M${thread[0]}×${thread[1]}` : null,
+        g.holes.some((h) => h.flat) ? 'the point of the drill leaves a cone on a flat floor' : null,
+      ].filter(Boolean).join('; ') || null,
       opType: 'drill',
       // each op takes only its own size
       params: { diameterTol: 0.06 },
