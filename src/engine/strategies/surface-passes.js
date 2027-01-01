@@ -605,9 +605,10 @@ function settle(line, closed, hair, floorAt) {
 /**
  * A line held a hair off whatever it runs along, chord by chord.
  *
- * A point that comes out up the wall after all is moved off it a little at a time,
- * and where no little is enough — a slit of floor the cutter fits into at the nodes
- * and not between them — the line is broken rather than driven across.
+ * A point that comes out up the wall after all is moved off it a little at a time, off
+ * both walls in a corner, and where no little is enough — a slit of floor the cutter
+ * fits into at the nodes and not between them — the line is broken rather than driven
+ * across.
  *
  * @param moved [x, y, z, nx, ny][] — a place, its height, and the way off the wall
  * @param floorAt (x, y, z) => the height there, or null where the cutter would be up
@@ -616,14 +617,28 @@ function settle(line, closed, hair, floorAt) {
  */
 export function heldOff(moved, hair, floorAt) {
   const place = ([x, y, z, nx, ny]) => {
-    for (const off of [hair, 2 * hair, 4 * hair, 8 * hair, 16 * hair]) {
-      const at = [x + nx * off, y + ny * off];
-      const floor = floorAt(at[0], at[1], z);
-      if (floor !== null) return [at[0], at[1], floor];
+    for (const [ux, uy] of [[nx, ny], [nx - ny, ny + nx], [nx + ny, ny - nx]]) {
+      for (const off of [hair, 2 * hair, 4 * hair, 8 * hair, 16 * hair]) {
+        const at = [x + ux * off, y + uy * off];
+        const floor = floorAt(at[0], at[1], z);
+        if (floor !== null) return [at[0], at[1], floor];
+      }
     }
     return null;
   };
-  const kept = straightened(moved, hair / 2);
+  const kept = [];
+  let n = 0;
+  for (const p of straightened(moved, hair / 2)) {
+    const at = place(p);
+    const to = moved.indexOf(p, n);
+    // Two points say all there is to a straight side — until there is no place for one
+    // of them, and the whole side would go with it. Then the ones between speak as well.
+    if (kept.length && !(at && kept[kept.length - 1].at)) {
+      for (const q of moved.slice(n, to)) kept.push({ p: q, at: place(q) });
+    }
+    kept.push({ p, at });
+    n = to + 1;
+  }
   const pieces = [];
   let out = [];
   const cut = () => { if (out.length > 1) pieces.push(out); out = []; };
@@ -648,8 +663,7 @@ export function heldOff(moved, hair, floorAt) {
   };
   let before = null;
   let from = null;
-  for (const p of kept) {
-    const at = place(p);
+  for (const { p, at } of kept) {
     if (!at) { cut(); before = null; continue; }
     if (before) between(from, p, before, at, 9);
     out.push(at);

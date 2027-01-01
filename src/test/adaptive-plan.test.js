@@ -226,6 +226,52 @@ test('a gap hardly wider than the cutter is taken in thin slices', () => {
   assert.ok(levels.length >= 6, `in more than one go: ${levels.join(' ')}`);
 });
 
+test('a shelf just under Top Z is cut where the billet stands over Top Z', () => {
+  // The first slab goes down to Z13.5, and the shelf at Z14 comes after it. Over the shelf
+  // stood 6mm, the 4 above Top Z with it, and that was too much for a stepdown of 2.5: it
+  // was taken for metal a level above had not got to, and left to the top of the billet.
+  const mesh = makeMilled([rectLoop(0, 0, 60, 40)], 20, [
+    { loops: [rectLoop(20, -1, 61, 41)], floor: 14 }, { loops: [rectLoop(40, -1, 61, 41)], floor: 11 },
+  ]);
+  const stock = { kind: 'box', min: [0, 0, 0], max: [60, 40, 20] };
+  for (const topZ of [20, 16]) {
+    const cl = generateToolpath({
+      type: 'adaptive', name: 'a', tool: TOOL, mesh, stock,
+      params: {
+        topZ, bottomZ: 11, stepdown: 2.5, engagement: 0.15, widestBite: 0.45, stepUp: 0, clearanceHeight: 30,
+        stockToLeave: 0, rampAngle: 2, tolerance: 0.01, direction: 'climb', entryGap: 1,
+      },
+    });
+    const sim = simulateRemoval({ stock, ops: [{ cl, tool: TOOL }], maxCells: 60_000, logEvents: false });
+    const { excess } = verifyRun({ sim, mesh, stock, tolerance: 0.05 });
+    const left = excess.reduce((most, mm) => Math.max(most, mm), 0);
+    assert.ok(left < 0.1, `Top Z ${topZ}: ${left.toFixed(2)}mm is left. ${cl.notes.map((n) => n.text).join(' | ')}`);
+    assert.eq(sim.rapidCut.count, 0);
+  }
+});
+
+test('a pass with no room for its cutter says so, whatever keep-outs there are', () => {
+  const { mesh } = makePocketBlock({ size: 40, pocketSize: 5, height: 20, depth: 8 });
+  const stock = { kind: 'box', min: [0, 0, 0], max: [40, 40, 20] };
+  const ask = (tool, regions) => generateToolpath({
+    type: 'adaptive', name: 'a', tool, mesh, stock, regions,
+    params: { topZ: 20, bottomZ: 12, stepdown: 4, engagement: 0.15, clearanceHeight: 30, stockToLeave: 0, tolerance: 0.01 },
+  });
+  const avoid = { include: [], avoid: [[30, 30, 38, 30, 38, 38, 30, 38]], cleared: [], edgePaths: [] };
+  for (const regions of [null, avoid]) {
+    const cl = ask(TOOL, regions);
+    assert.eq(cl.count, 0);
+    assert.ok(cl.notes.some((n) => n.level === 'warn' && /a ⌀6 cutter does not fit beside the part anywhere/.test(n.text)),
+      cl.notes.map((n) => n.text).join(' | '));
+    assert.ok(!cl.notes.some((n) => /keep-outs|peak bite/.test(n.text)), cl.notes.map((n) => n.text).join(' | '));
+  }
+  // where it does fit, and the keep-out is what stops it, that is what is said
+  const over = { ...avoid, avoid: [[5, 5, 35, 5, 35, 35, 5, 35]] };
+  const shut = ask({ ...TOOL, diameter: 3 }, over);
+  assert.ok(shut.count === 0 && shut.notes.some((n) => /keep-outs on the Regions tab/.test(n.text)),
+    shut.notes.map((n) => n.text).join(' | '));
+});
+
 /** A roughing pass over a part with these places cut into a block, and what it leaves. */
 function roughed(cuts, { tool = TOOL, depth = 15, ...over } = {}) {
   const mesh = makeMilled([square(0, 0, 90, 60)], 20, cuts.map((loops) => ({ loops, floor: 20 - depth })));

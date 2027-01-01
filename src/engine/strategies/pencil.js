@@ -26,6 +26,9 @@ import { prepareFinish, emitOrdered } from './parallel3d.js';
 import { heldOff } from './surface-passes.js';
 import { regionsActive } from '../regions.js';
 
+/** How far round a crease may go on where it has come to a corner: a pocket's own, or a sharper or blunter one. */
+const TURNS = [90, -90, 60, -60, 120, -120, 30, -30].map((degrees) => (degrees * Math.PI) / 180);
+
 /**
  * Runs of cells put back together where a branch broke them.
  *
@@ -426,28 +429,49 @@ export function generatePencil({
    * about the radius of this cutter, at either end of every crease that runs out at an
    * edge of the part. A round cutter is down in the corner only where its axis is, so
    * the foot of an open step kept that much of what the bigger cutter had left.
+   *
+   * And round the corner, where it ends in one: the short side of a small pocket is all
+   * corner to the band, and nothing settled along it.
    */
   const onward = (line) => {
     let stride = g / 2;
-    for (let gone = 0; gone < R + g && stride > 0.02;) {
+    let way = headed(line);
+    let side = 0;               // where the side it is on began
+    for (let gone = 0; way && gone < R + g;) {
       const end = line[line.length - 1];
-      const way = headed(line);
-      if (!way) return;
-      const [ux, uy] = way;
-      const x = end[0] + ux * stride;
-      const y = end[1] + uy * stride;
       // the same corner, no more than a cell to either side, with the part under it still
       // and the way there neither up a wall nor down one
-      const p = settle(x + uy * g, y - ux * g, -uy, ux, 2 * g) ?? settle(x - uy * g, y + ux * g, uy, -ux, 2 * g);
-      if (p && Math.hypot(p[0] - x, p[1] - y) <= g && Math.abs(p[2] - end[2]) <= 3 * stride
-        && p[2] <= surfaceAt(p[0], p[1]) + stockToLeave + r && creased(p[0], p[1])) {
-        line.push(p);
-        gone += stride;
-        // up to another line, or round to where this one began
-        let met = line.slice(0, -12).some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.6 * g && Math.abs(p[2] - q[2]) < r / 2);
-        around(p, 0.6 * g, (k) => { met ||= of[k] !== now && of[k] > 0; });
-        if (met) return;
-      } else stride /= 2;
+      const next = ([ux, uy]) => {
+        const x = end[0] + ux * stride;
+        const y = end[1] + uy * stride;
+        const p = settle(x + uy * g, y - ux * g, -uy, ux, 2 * g) ?? settle(x - uy * g, y + ux * g, uy, -ux, 2 * g);
+        return p && Math.hypot(p[0] - x, p[1] - y) <= g && Math.abs(p[2] - end[2]) <= 3 * stride
+          && p[2] <= surfaceAt(p[0], p[1]) + stockToLeave + r && creased(p[0], p[1]) ? p : null;
+      };
+      let p = next(way);
+      if (!p) {
+        if (stride > 0.04) { stride /= 2; continue; }
+        stride = g / 2;
+        const before = way;
+        for (const turn of TURNS) {
+          const [c, s] = [Math.cos(turn), Math.sin(turn)];
+          way = [before[0] * c - before[1] * s, before[0] * s + before[1] * c];
+          p = next(way);
+          // that way and no other: what is found may be the side it has just come along
+          const gone = p ? Math.hypot(p[0] - end[0], p[1] - end[1]) : 0;
+          if (gone > stride / 2 && (p[0] - end[0]) * way[0] + (p[1] - end[1]) * way[1] > 0.9 * gone) break;
+          p = null;
+        }
+        if (!p) return;
+        side = line.length - 1;
+      }
+      line.push(p);
+      gone += stride;
+      // up to another line, or round to where this one began
+      let met = line.slice(0, -12).some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.6 * g && Math.abs(p[2] - q[2]) < r / 2);
+      around(p, 0.6 * g, (k) => { met ||= of[k] !== now && of[k] > 0; });
+      if (met) return;
+      way = headed(line.slice(side));
     }
   };
   const lengthOf = (line) => {

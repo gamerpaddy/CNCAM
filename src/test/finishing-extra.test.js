@@ -148,6 +148,34 @@ test('the pencil runs an open corner from one end of it to the other', () => {
   }
 });
 
+test('the pencil goes along all four sides of a pocket with corners of its own radius or less', () => {
+  // In such a corner the cutter touches both walls, and a place off the one is inside the
+  // other. The side that ends there was two points, and went with that one.
+  for (const [wide, long, corner] of [[10, 18, 2], [10, 18, 0], [14, 9, 3], [8, 22, 1]]) {
+    const mesh = makeMilled([rectLoop(0, 0, 50, 40)], 20, [{ loops: [rectLoop(20, 10, 20 + wide, 10 + long, corner)], floor: 8 }]);
+    const stock = { kind: 'box', min: [0, 0, 0], max: [50, 40, 20] };
+    const tool = { ...ball(6), type: 'bull', cornerRadius: 1, fluteLength: 20 };
+    const cl = run('pencil', mesh, stock, tool);
+    const said = `${wide} x ${long}, corners of ${corner}`;
+    const sides = { left: [0, 23], right: [0, 17 + wide], front: [1, 13], back: [1, 7 + long] };
+    const along = { left: 0, right: 0, front: 0, back: 0 };
+    let at = null;
+    eachMove(cl, (op, x, y, z, i, j, k, feed) => {
+      if (at && op === OP.LINE && feed !== FEED.RAPID && Math.abs(z - 8) < 0.02) {
+        for (const [side, [axis, where]] of Object.entries(sides)) {
+          if (Math.abs([x, y][axis] - where) < 0.06 && Math.abs(at[axis] - where) < 0.06) along[side] += Math.hypot(x - at[0], y - at[1]);
+        }
+      }
+      at = [x, y, z];
+    });
+    assert.ok(Math.min(along.left, along.right) >= long - 6.8, `${said}: ${JSON.stringify(along)}`);
+    assert.ok(Math.min(along.front, along.back) >= wide - 6.8, `${said}: ${JSON.stringify(along)}`);
+    for (const [x, y, z] of cuts(cl)) {
+      if (z < 19.9) assert.ok(x > 22.99 && x < 17.01 + wide && y > 12.99 && y < 7.01 + long, `${said}: in the wall at ${x},${y},${z}`);
+    }
+  }
+});
+
 test('the corners of a cross of channels are each gone along once', () => {
   const mesh = makeMilled([rectLoop(0, 0, 40, 40)], 20, [
     { loops: [rectLoop(-1, 15, 41, 25)], floor: 12 }, { loops: [rectLoop(15, -1, 25, 41)], floor: 12 },

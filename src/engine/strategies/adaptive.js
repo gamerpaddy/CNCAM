@@ -55,7 +55,7 @@ import {
 } from '../../geom/coverage.js';
 import { SilhouetteStack } from '../../geom/silhouette.js';
 import { surfaceProbe } from '../../geom/heightmap.js';
-import { depthLevelsFor, depthRefusal, stockOutline } from '../stock.js';
+import { depthLevelsFor, depthRefusal, stockOutline, stockReach } from '../stock.js';
 import { applyRegionsToArea, clearedEdgeAt, regionRefusal } from '../regions.js';
 import { orientLoop } from '../leads.js';
 import { cutSpanWithRamp, rampSlopeFor, RAMP_WARN_DEG } from '../linking.js';
@@ -335,8 +335,9 @@ export function generateAdaptive({
       // the flutes, it is kept out of this level's reach; anything shorter is cut
       // here, with the entries over it raised to clear it — see `topAt`.
       const above = unreachedAbove({
-        standing, z, stockHere, allowed, radius: r, grid, tolerance,
-        deepest: Math.min(fluteLengthOf(tool), DEPTH_OVER_STEPDOWN * Math.max(0.05, params.stepdown ?? 1)),
+        standing, z, stockHere, allowed, radius: r, grid, tolerance, topZ: params.topZ,
+        flutes: fluteLengthOf(tool),
+        deepest: DEPTH_OVER_STEPDOWN * Math.max(0.05, params.stepdown ?? 1),
       });
       if (above) {
         report.leftAbove = Math.max(report.leftAbove, above.height);
@@ -595,7 +596,7 @@ export function generateAdaptive({
       + 'where a level is too shallow to need it narrow' : '')
     + (report.fastest > 1 ? `, fed at up to ${report.fastest.toFixed(1)}x the feed of the tool `
       + 'where the bite thins the chip' : '');
-  cl.info(summary(report, tool, target, cl.merger, extra));
+  if (cutAnything) cl.info(summary(report, tool, target, cl.merger, extra));
   if (report.leftAbove > 0) {
     cl.warn(`stock up to ${report.leftAbove.toFixed(1)}mm tall was left standing where a `
       + 'level above could not reach it — cutting it lower down would take it deeper than '
@@ -637,7 +638,14 @@ export function generateAdaptive({
   if (!cutAnything) {
     // Naming the heights when a picked face is the reason sends the user to the
     // one tab that is not the problem — see engine/regions.js regionRefusal.
-    const why = regionRefusal(regions, r, tolerance) ?? depthRefusal(params, levels);
+    // And naming the regions when the part leaves the cutter nowhere to stand sends
+    // them to that tab for nothing.
+    const billet = stockReach(stock, r, tolerance);
+    const room = fine.some((z) => (
+      diffLoops(billet, offsetLoops(ground.get(z).shadow, r + stockToLeave, tolerance)).length > 0));
+    const why = (room ? regionRefusal(regions, r, tolerance) : null) ?? depthRefusal(params, levels)
+      ?? (room ? null : `a ⌀${tool.diameter} cutter does not fit beside the part anywhere between Top Z and `
+        + 'Bottom Z: a smaller one may, or the heights are not where the metal is');
     cl.warn(why
       ? `adaptive cleared nothing — ${why}`
       : 'adaptive cleared nothing — check the heights and the stock size');
@@ -2049,14 +2057,19 @@ class LevelCutter {
  * deeper cut and nothing else, as long as nothing comes down onto it at rapid
  * (see LevelCutter.topAt). Keeping all of it out left stock on the part that the
  * finishing pass after it would meet unannounced. So only what would take this
- * level deeper than `deepest` is kept out: a stepdown and a quarter, or the
- * flutes, whichever is less.
+ * level deeper than `deepest` is kept out, a stepdown and a quarter, or deeper than
+ * the flutes.
+ *
+ * The depth is counted from Top Z where the billet stands higher. What is over Top Z
+ * no level was going to take by itself, so the first to get to a place takes it with
+ * its own; counted in full, every shelf in the first slab of such a billet was one that
+ * "a level above could not reach", and was left standing to the top.
  *
  * @returns { keepout, height } — height above *this* level — or null when
  *   nothing like that is within reach
  */
 function unreachedAbove({
-  standing, z, stockHere, allowed, radius, grid, tolerance, deepest,
+  standing, z, stockHere, allowed, radius, grid, tolerance, topZ, flutes, deepest,
 }) {
   if (grid.width * grid.height !== standing.length) return null;
   // exactly the cells a cutter centred anywhere this level allows can touch —
@@ -2065,8 +2078,9 @@ function unreachedAbove({
   const left = new Uint8Array(stockHere.length);
   let height = 0;
   for (let k = 0; k < left.length; k++) {
+    if (!stockHere[k] || !reach[k]) continue;
     // a hair of slack, so a cell cut exactly to the limit is not over it
-    if (!stockHere[k] || !reach[k] || !(standing[k] - z > deepest + 1e-4)) continue;
+    if (!(Math.min(standing[k], topZ) - z > deepest + 1e-4) && !(standing[k] - z > flutes + 1e-4)) continue;
     left[k] = 1;
     height = Math.max(height, standing[k] - z);
   }
