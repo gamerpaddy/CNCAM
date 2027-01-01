@@ -13,7 +13,7 @@ import {
 import { MILL_SIZES } from '../engine/features.js';
 import { BORING_BARS, BAR_OVERHANG, boringBarFor } from '../engine/turned-features.js';
 import { suitsStrategy } from '../engine/tool-match.js';
-import { tipAngleOf, reachCheck } from '../engine/tool-geometry.js';
+import { tipAngleOf, reachCheck, shankRubs } from '../engine/tool-geometry.js';
 import { maxWidthFor } from '../engine/strategies/chamfer.js';
 
 const DIAMETER_MATCH = 0.05;
@@ -58,7 +58,7 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   const found = (tool) => ({ tool, created: false, note: 'in the rack' });
   const made = (type, over) => ({
     tool: build(type, over, tools, {
-      material, machine, workDiameter: spec.workDiameter, reach: spec.reach, deepOnlyIfInTheWay: spec.soft,
+      material, machine, workDiameter: spec.workDiameter, reach: spec.reach, along: spec.along, deepOnlyIfInTheWay: spec.soft,
     }), created: true, note: 'new',
   });
   const none = (what) => ({ tool: null, created: false, note: 'not in your tools', missing: what });
@@ -128,17 +128,21 @@ export function toolForSpec(spec, tools, { material, machine, rackOnly = ownsRac
   const square = (list) => (spec.square ? largest(list.filter((t) => t.type === 'flat')) : null) ?? largest(list);
   // One whose shank stays clear of any wall there can be beside it, and failing that, of
   // the walls of the place itself.
-  const long = (mm) => square(goesIn.filter((t) => !(mm > 0) || reachCheck(t, mm).ok));
-  const have = rackOnly
+  const long = (mm, list = goesIn) => square(list.filter((t) => !(mm > 0) || reachCheck(t, mm).ok));
+  // The size that was asked for, and one that does not rub where it goes round in a hole.
+  const size = millSizeFor(limit === Infinity ? 12 : limit);
+  const asked = goesIn.filter((t) => [size, limit].some((d) => Math.abs(t.diameter - d) <= DIAMETER_MATCH)
+    && (!spec.square || t.type === 'flat') && !(spec.along > 0 && shankRubs(t, spec.along)));
+  const have = long(spec.reach, asked) ?? (rackOnly
     ? long(spec.reach) ?? long(spec.depth) ?? (spec.soft ? square(goesIn) ?? pick([...mills], (a, b) => a.diameter - b.diameter) : null)
-    // a much smaller one made for something else is not the one that was preferred
-    : square(goesIn.filter((t) => (!(spec.reach > 0) || reachCheck(t, spec.reach).ok) && (!spec.soft || t.diameter >= limit / 2)));
+    // one of another size was made for something else, and is not what this was reckoned with
+    : null);
   if (have) return found(have);
   if (rackOnly) {
     return none((limit === Infinity ? 'an end mill' : `an end mill of ⌀${Math.round(limit * 10) / 10} or under`)
       + (goesIn.length ? ` that goes ${Math.ceil(spec.depth ?? spec.reach)} mm deep` : ''));
   }
-  return made('flat', { diameter: millSizeFor(limit === Infinity ? 12 : limit) });
+  return made('flat', { diameter: size });
 }
 
 /** The sizes a chamfer mill comes in, mm, and how far past the chamfer its tip goes (op-defaults.js chamfer). */
@@ -226,9 +230,13 @@ const trim = (v) => `${Math.round(v * 10) / 10}`;
  *
  * @param options.workDiameter on a lathe, what is spinning: the speed is the bar's
  * @param options.reach how deep it has to go, mm
+ * @param options.along …and how much of that with its shank along a wall, where one as wide
+ *   as the cutter rubs
  * @param options.deepOnlyIfInTheWay leave it as it comes unless its shank is wider than it is
  */
-function build(type, over, tools, { material, machine, workDiameter, reach = 0, deepOnlyIfInTheWay = false } = {}) {
+function build(type, over, tools, {
+  material, machine, workDiameter, reach = 0, along = 0, deepOnlyIfInTheWay = false,
+} = {}) {
   const tool = createTool(type);
   Object.assign(tool, defaultsForType(type, over), over);
   const cut = suggestCutting({
@@ -238,7 +246,8 @@ function build(type, over, tools, { material, machine, workDiameter, reach = 0, 
   Object.assign(tool, cut);
   tool.number = tools.reduce((n, t) => Math.max(n, t.number ?? 0), 0) + 1;
   tool.name = suggestName(tool);
-  if (reach > tool.fluteLength && !(deepOnlyIfInTheWay && reachCheck(tool, reach).ok)) lengthen(tool, reach);
+  const deep = Math.max(deepOnlyIfInTheWay && reachCheck(tool, reach).ok ? 0 : reach, along);
+  if (deep > tool.fluteLength) lengthen(tool, deep);
   tool.suggested = true;
   return tool;
 }

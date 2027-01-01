@@ -58,7 +58,7 @@ test('what a cutter leaves is a corner, a corner drawn sharp, or a gap, each wit
   assert.eq(by('sharp').length, 4);
   assert.ok(by('sharp').every((n) => n.size === null), 'nothing round makes a sharp corner');
   assert.eq(by('gap').length, 1);
-  assert.close(by('gap')[0].width, 6, 0.1);
+  assert.close(by('gap')[0].width(), 6, 0.1);
   assert.eq(by('gap')[0].size, 5, 'with room for the chip beside it');
   assert.ok(needs.every((n) => Math.abs(n.depth - 8) < 1e-6), `each is 8 deep: ${needs.map((n) => n.depth)}`);
   // a cutter that fits everywhere leaves nothing but the sharp corners
@@ -72,7 +72,7 @@ test('a gap no cutter fits says so, and an open one counts with the open ground'
   assert.eq(others.length, 0);
   assert.eq(gap.what, 'gap');
   assert.eq(gap.size, null, 'a 2mm cutter does not go down a 1.5mm slot');
-  assert.close(gap.width, 1.5, 0.1);
+  assert.close(gap.width(), 1.5, 0.1);
 });
 
 test('how much a cutter leaves is asked in the places the one before it left, and comes to the same', () => {

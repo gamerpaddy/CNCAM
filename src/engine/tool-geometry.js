@@ -469,6 +469,15 @@ export function shankWidthBetween(tool, low, high) {
 }
 
 /**
+ * Whether the shank runs along the wall of a hole this deep that the cutter goes round
+ * in: above the flutes it is as wide as they are, and not ground away behind them.
+ */
+export function shankRubs(tool, depth) {
+  const flute = fluteLengthOf(tool);
+  return depth > flute + 1e-9 && shankWidthBetween(tool, flute, depth) > (tool?.diameter ?? 6) / 2 - 0.01;
+}
+
+/**
  * Can this tool reach `depth` below the surface without the shank or the holder
  * fouling the wall of the cut?
  *

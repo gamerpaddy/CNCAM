@@ -17,7 +17,7 @@ import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { verifyRun } from '../engine/verify.js';
 import { OP, MOVE_STRIDE } from '../engine/cl.js';
-import { reachCheck } from '../engine/tool-geometry.js';
+import { reachCheck, shankRubs } from '../engine/tool-geometry.js';
 import { computeBounds } from '../geom/mesh.js';
 import {
   makeMilled, makeRevolved, makeRamp, makeChamfered, rectLoop as rect, circleLoop as circle,
@@ -69,6 +69,9 @@ const PARTS = {
   // nothing of the billet stands round it
   'as large as its billet': () => inBillet(makeMilled([rect(0, 0, 50, 40)], 12, [
     { loops: [rect(30, -1, 51, 41)], floor: 6 }, { loops: [circle(14, 20, 3)], floor: 0 }]), { margin: 0 }),
+  // the cutter made for the recess is not the one for a hole twice as wide and six times as deep
+  'shallow recess beside a deep bore': () => inBillet(makeMilled([rect(0, 0, 66, 44)], 40, [
+    { loops: [circle(22, 22, 12.5)], floor: 0 }, { loops: [circle(51, 22, 5.5)], floor: 34 }])),
   'chamfered plate': () => inBillet(makeChamfered(50, 36, 10, 1)),
   'ring with one broken edge': () => inBillet(makeRevolved([[8, 0], [18, 0], [18, 5], [15, 8], [8, 8], [8, 0]], 96)),
   ramp: () => inBillet(makeRamp(30, 24, 5)),
@@ -168,6 +171,42 @@ test('two cutters where they are quicker than one: the small one only goes where
     params: { ...planned[1].params, restMachining: false },
   });
   assert.ok(minutes(planned) < 0.7 * minutes([{ cl: alone }]), `${minutes(planned).toFixed(2)} min against ${minutes([{ cl: alone }]).toFixed(2)}`);
+});
+
+/** What the plan for a part takes, by the id of each operation. */
+const cuttersOf = (ops) => Object.fromEntries(ops.map((o) => [o.id, o.tool.diameter]));
+
+test('a bore gets the cutter that is quickest for it, and not the one that was made for a smaller one', () => {
+  const part = PARTS['shallow recess beside a deep bore']();
+  const ops = make(part);
+  const sizes = cuttersOf(ops);
+  assert.ok(sizes['bore-11'] < 8 && sizes['bore-25'] === 12, JSON.stringify(sizes));
+  const bore = ops.find((o) => o.id === 'bore-25');
+  const slow = generateToolpath({
+    type: 'bore', name: 'slow', tool: ops.find((o) => o.id === 'bore-11').tool, mesh: part.mesh, stock: part.stock, fixtures: [],
+    regions: null, params: bore.params,
+  });
+  const ratio = estimateSeconds(bore.cl, 5000) / estimateSeconds(slow, 5000);
+  assert.ok(ratio < 0.6, `${ratio.toFixed(2)} of the time the smaller cutter takes`);
+  // 40mm down a hole it has to have flutes or a neck all the way: the shank goes round with it
+  assert.ok(!shankRubs(bore.tool, 40), `${bore.tool.name}, ${bore.tool.fluteLength} of flutes`);
+  assert.ok(!bore.cl.notes.some((n) => /rubs/.test(n.text)), bore.cl.notes.map((n) => n.text).join(' / '));
+});
+
+test('a large cutter for the outline where it pays, and the one of the pockets where it does not', () => {
+  const plate = (thick) => inBillet(makeMilled([rect(0, 0, 50, 36)], thick, [
+    { loops: [rect(12, 12, 38, 17, 2.2)], floor: thick / 2 }]), { top: 0 });
+  const thin = cuttersOf(make(plate(2)));
+  const thick = cuttersOf(make(plate(12)));
+  assert.ok(thin.outline === thin.pocket, `2mm: ${JSON.stringify(thin)}`);
+  assert.ok(thick.outline === 12 && thick.pocket < 5, `12mm: ${JSON.stringify(thick)}`);
+});
+
+test('a recess of ⌀3 is not picked out with a ⌀1, and a gap a cutter goes in is not gone over with a smaller one', () => {
+  const recess = make(inBillet(makeMilled([rect(0, 0, 30, 24)], 10, [{ loops: [circle(15, 12, 1.5)], floor: 8 }])));
+  assert.eq(cuttersOf(recess)['bore-3'], 2);
+  const slot = make(inBillet(makeMilled([rect(0, 0, 50, 36)], 8, [{ loops: [rect(12, 14, 36, 19.5, 2.7)], floor: 3 }])));
+  assert.eq(slot.filter((o) => o.type === 'pocket').map((o) => o.tool.diameter).join(), '5');
 });
 
 test('the small cutter for a slot stays in it: not on the wall of the hole beside it, nor deeper than the slot', () => {

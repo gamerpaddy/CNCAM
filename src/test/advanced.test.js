@@ -435,8 +435,14 @@ test('estimating a program is linear in its length, not quadratic', () => {
   // the clock itself, not estimateSeconds: that one remembers its answers
   const time = (p) => { const t = performance.now(); moveTimes(p); return performance.now() - t; };
   // the quickest of a few, so that neither the JIT warming up nor a collection
-  // landing on one of them is what is being measured
-  const best = (p) => Math.min(...Array.from({ length: 5 }, () => time(p)));
-  const ratio = (best(many) + 0.1) / (best(few) + 0.1);
+  // landing on one of them is what is being measured, and turn about, so that the other
+  // tests running beside this one slow both alike
+  let quickFew = Infinity;
+  let quickMany = Infinity;
+  for (let i = 0; i < 12; i++) {
+    quickFew = Math.min(quickFew, time(few));
+    quickMany = Math.min(quickMany, time(many));
+  }
+  const ratio = (quickMany + 0.1) / (quickFew + 0.1);
   assert.ok(ratio < 8, `1000x the events cost ${ratio.toFixed(1)}x the time`);
 });

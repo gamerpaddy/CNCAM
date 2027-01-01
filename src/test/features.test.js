@@ -19,7 +19,7 @@ import { generateToolpath } from '../engine/toolpath.js';
 import { OP, MOVE_STRIDE } from '../engine/cl.js';
 import { makePocketAndHole, makeRevolved, makePocketBlock, makeMilled, rectLoop, circleLoop } from './fixtures.js';
 import { roomAroundHole } from '../engine/strategies/drill.js';
-import { reachCheck } from '../engine/tool-geometry.js';
+import { reachCheck, shankRubs } from '../engine/tool-geometry.js';
 
 async function sample(name, margin = 1) {
   const mesh = meshFromSoup(parseSTL(await loadSampleBuffer(name)));
@@ -294,6 +294,22 @@ test('a cutter that is made goes as deep as it is asked to: an end mill by a nec
   // one that was made and is too short is not the one for a deeper slot
   const second = toolForSpec({ family: 'flat', maxDiameter: 5, reach: 22.4 }, [plain], { rackOnly: false });
   assert.ok(second.created && reachCheck(second.tool, 22.4).ok);
+});
+
+test('a cutter that was made is taken again for its own size only, and a square one where a corner is to be square', () => {
+  const made = (spec, have = []) => toolForSpec({ family: 'flat', square: true, ...spec }, have, { material: 'aluminium', rackOnly: false });
+  const small = made({ maxDiameter: 6 }).tool;
+  assert.eq(made({ maxDiameter: 6 }, [small]).tool, small);
+  assert.eq(made({ maxDiameter: 10 }, [small]).tool.diameter, 10, 'the 6 goes in as well, and takes three times as long');
+  // going round in a hole deeper than its flutes, its shank is at the wall: it needs a neck
+  const along = made({ maxDiameter: 6, along: 30 }, [small]);
+  assert.ok(along.created && !shankRubs(along.tool, 30) && shankRubs(small, 30), along.tool.name);
+  assert.eq(made({ maxDiameter: 6, along: 30 }, [small, along.tool]).tool, along.tool);
+  // somebody's own: the flat that is smaller before the bull nose that is as large as can be
+  const own = [
+    { ...createTool('bull'), id: 'bull', number: 1, diameter: 12, cornerRadius: 2 }, { ...createTool('flat'), id: 'flat', number: 2, diameter: 10 }];
+  assert.eq(toolForSpec({ family: 'flat', square: true, maxDiameter: 12 }, own).tool, own[1]);
+  assert.eq(toolForSpec({ family: 'flat', maxDiameter: 12 }, own).tool, own[0]);
 });
 
 test('two operations that take one size of cutter ask for one that is long enough for both', () => {

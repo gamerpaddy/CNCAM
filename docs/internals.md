@@ -1387,15 +1387,26 @@ against its own idea of the answer.
   clears it; `Cutters` picks a run of up to three sizes from those by minutes, at the
   cube of the diameter for clearing and a fixed price for a tool change, and every place
   has to meet one that is stiff enough to go to the bottom of it. A pass is held to the
-  floors its cutter is stiff enough for (`bottomZ`). A cutter is not sent
-  into a gap less than `ROOM` wider than itself: it keeps an allowance off both walls.
+  floors its cutter is stiff enough for (`bottomZ`). Roughing does not get into a gap
+  less than `ROOM` wider than its cutter, because it keeps an allowance off both walls;
+  a pocket and an outline are cut to size and go in with a tenth (`been`, `GAP_FOR`).
+
+  With nothing to rough, the outline, the pockets and the bores pick their cutters
+  together (`choose`): each tool change is paid once, so what is quickest for one
+  depends on what the others take. A 2 mm plate is cut out with the ⌀4 its slot was
+  made with, a 12 mm one with a ⌀12, which then does the bores. Outlines go by the area
+  of the wall over the diameter to the power 1.3, bores by the length of the helix
+  `bore.js` would really take. Both were measured with ⌀2 to ⌀16; before, the cutter made
+  for a small recess was used again for everything it went into, and a ⌀25 bore beside
+  one took three times as long. Over 600 random parts it is 8% off the time to cut them.
 
   Each says how deep it goes, twice: `depth` between the walls of the place itself, and
   `reach` below the top of the part, which is as deep as there can be a wall beside it.
   A cutter that is made up for a proposal is given that reach (`lengthen` in
   `doc/feature-tools.js`): a neck behind the flutes of an end mill, longer flutes on a
-  drill. One of the user's own is picked by it, and is said to be missing when only
-  short ones go in. Before that a ⌀5 went 23 mm down a gap with its ⌀6 shank in both
+  drill. A bore says `along` as well: there the whole length goes round against the
+  wall, and a shank as wide as the cutter rubs (`shankRubs`). One of the user's own is
+  picked by it, and is said to be missing when only short ones go in. Before that a ⌀5 went 23 mm down a gap with its ⌀6 shank in both
   walls: `sim.bodyCut` finds it, and every plan that is tested is asked.
 
   A hole is drilled, bored from ⌀16 up, and milled where a narrower one goes on from

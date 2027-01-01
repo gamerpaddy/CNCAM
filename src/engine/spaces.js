@@ -29,12 +29,17 @@ const ROUND_IT = 25;
 /** A floor, a pocket or a leftover smaller than this is not one, mm². */
 export const SMALLEST = 4;
 /** An end mill that cuts to size is run in a gap no narrower than this many of its diameters. */
-export const GAP_FOR = 1 / 0.9;
+export const GAP_FOR = 1 / 0.92;
 /**
  * …and one that leaves an allowance does not get into a gap that is not this much wider
  * than it is, mm: the allowance on either wall, and some way to go between them.
  */
 export const ROOM = 0.8;
+/**
+ * How narrow a place is that a cutter got into which has been over this kind of ground:
+ * all of it is roughed, and a pocket or an outline is cut to size.
+ */
+export const been = (kind, cutter) => (kind === 'all' ? cutter + ROOM : Math.min(cutter + ROOM, cutter * GAP_FOR));
 /** The smallest cutter for a rounded corner. A tighter one is as good as sharp, mm. */
 const LEAST_FOR_CORNER = 2;
 /** What the outlines are read to, and how round a corner is swept: well inside a crumb, mm. */
@@ -274,8 +279,8 @@ class Spaces {
    * @param sizes the diameters there are
    * @returns [{ what, size, width, depth, floor, at }] — `what` is 'gap', 'corner' or
    *   'sharp'; `size` the largest cutter that clears it (null when none does, and always for
-   *   a sharp corner), `width` how wide a gap is, `depth` how far down it goes, `floor` to
-   *   what height
+   *   a sharp corner), `width()` how wide a gap is (asked for, because it takes longer to
+   *   find out than all the rest), `depth` how far down it goes, `floor` to what height
    */
   needs(kind, cutter, sizes) {
     const smaller = [...sizes].filter((s) => s < cutter - 1e-6).sort((a, b) => b - a);
@@ -290,7 +295,7 @@ class Spaces {
     // A corner is a sliver of the cutter that left it, and a smaller one leaves less of
     // it; a gap is as wide as it is, and left whole until something fits.
     const isGap = (layer, place, been) => place.area > 0.5
-      && (this.shareLeft(layer, kind, place, 0.75 * been) >= 0.9 || this.#widthOf(place) > 0.4 * been);
+      && (this.shareLeft(layer, kind, place, 0.75 * been) >= 0.9 || this.#isWider(place, 0.4 * been));
     const look = (index, place, been, gap = isGap(this.layers[index], place, been)) => {
       const layer = this.layers[index];
       const depth = this.#depthOf(index, kind, place, been);
@@ -298,17 +303,17 @@ class Spaces {
       const leaves = (s) => this.shareLeft(layer, kind, place, s);
       if (!gap) {
         const clears = smaller.find((s) => s >= LEAST_FOR_CORNER && s < been && leaves(s) < 1e-3);
-        add(clears ? 'corner' : 'sharp', clears ?? null, 0, depth, layer.floor, place);
+        add(clears ? 'corner' : 'sharp', clears ?? null, () => 0, depth, layer.floor, place);
         return;
       }
       const fits = smaller.find((s) => s < been && leaves(s * GAP_FOR) < 0.15);
-      add('gap', fits ?? null, this.#gapOf(layer, kind, place, been), depth, layer.floor, place);
+      add('gap', fits ?? null, () => this.#gapOf(layer, kind, place, been), depth, layer.floor, place);
       if (!fits) return;
       for (const rest of this.leftIn(layer, kind, place, fits)) look(index, rest, fits);
     };
     this.layers.forEach((layer, index) => {
       if (!layer.ends) return;
-      for (const piece of this.leftovers(layer, kind, cutter + ROOM)) {
+      for (const piece of this.leftovers(layer, kind, been(kind, cutter))) {
         // By the whole of it: the floor of a counterbore is a ring round the hole that goes
         // on down, and as narrow as a corner.
         const wide = isGap(layer, piece, cutter);
@@ -357,15 +362,8 @@ class Spaces {
     return (lo + hi) / 2;
   }
 
-  /** The widest circle that goes into a leftover. */
-  #widthOf(piece) {
-    const { min, max } = loopsBounds(piece.loops);
-    let lo = 0;
-    let hi = Math.min(max[0] - min[0], max[1] - min[1]) / 2 + CRUMB;
-    while (hi - lo > 0.02) {
-      const mid = (lo + hi) / 2;
-      if (offsetLoops(piece.loops, -mid, SWEPT_TO).length) lo = mid; else hi = mid;
-    }
-    return 2 * ((lo + hi) / 2 + CRUMB);
+  /** Whether a circle this wide goes into a leftover. */
+  #isWider(piece, width) {
+    return width <= 2 * CRUMB || offsetLoops(piece.loops, CRUMB - width / 2, SWEPT_TO).length > 0;
   }
 }
