@@ -368,9 +368,9 @@ adaptive or Z-level rough there is a skin of 0.3 mm on the wall and air beside
 it, and seven laps with a ramp between each spent up to two thirds of their
 length cutting nothing. So with *Deep laps after roughing* on, which a new
 contour has, `contour.js` `roughedSkin` asks whether the rough can have left
-anything but its allowance — it went from this Top Z to this Bottom Z, was not
-held to a region, and its cutter fitted everywhere this one goes — and
-`skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
+anything but its allowance — it went from this Top Z to this Bottom Z, and its
+cutter fitted, and was let go by the clamps and the regions it had, everywhere this
+one goes — and `skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
 quarter of the load of an unroughed pass allow, from as high as the wall itself
 stands. An inside corner meets the skin of the wall ahead square on, so a loop
 with one goes no deeper than makes that as heavy as the slot. Each lap comes down
@@ -420,7 +420,11 @@ which is a question of nesting and not of whose middle is nearest (`columnsOf`).
 column runs from where a feature begins to where it ends, runs into another or comes
 apart, and what comes of that waits until the columns above it are cut. Within one the
 tool stays down: along the surface on a slope, by a short ramp along the wall where
-there is none, and every such step is asked of the exact drop cutter first.
+there is none, and every such step is asked of the exact drop cutter first. A ring that
+a clamp cuts open ends at the edge of it, as the next one does, so the step there goes
+along that edge (`wayRound`) and not up over the clamp, once more at every level.
+Where metal still stands beside the wall a lead would be a cut through it, so the ring
+goes without, and the program says how many did.
 
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
@@ -1450,7 +1454,9 @@ against its own idea of the answer.
   maximum: a first version took the envelope and traced the outside of the
   part). The crease is the middle of the band that residue makes, thinned to a
   line; on a line square to it the pencil sits where the cutter's height bends
-  upward most sharply, which is where it touches both faces. Scallop's distance
+  upward most sharply, which is where it touches both faces. At its end it goes on for
+  as long as there is such a place, round a corner as well: the short side of a pocket
+  little wider than the cutter is all corner to the band. Scallop's distance
   field is measured over the *part's* surface (over the geometric mean of that and
   the tool's own path where the surface curves away), by 16-neighbour shortest
   paths from an edge closed in on by the drop cutter; contours by marching squares
@@ -1488,8 +1494,13 @@ against its own idea of the answer.
   plans a finisher has no toolpath but its own. Hops go over what may stand there, a
   pass over the floors leaves such ground to a clearing pass and says so, and any other
   warns of it, where the place is longer than the cutter is wide. `at` errs to metal and
-  `missed` to none, so that a hop is never too low and a warning never false: an operation
-  held to a region counts for neither. Whether a cutter stands in such a place is asked at
+  `missed` to none, so that a hop is never too low and a warning never false. A clamp keeps
+  a roughing cutter its own radius off and a smaller finisher only its own, so the band
+  between the two stands to the top of the billet round every clamp; a region does the same
+  along its edge. The app hands over where the operations ahead were kept out
+  (`operationsBefore` in `app/actions/program.js`), `roomOf` asks whether the cutter was
+  let stand at a place, and one whose region is not known in places counts for neither
+  answer. Whether a cutter stands in such a place is asked at
   its own position, since in a channel as wide as itself it has a few tenths to stand in;
   how long the place is, of the ground, three points to the radius.
 - **Cleared ground** (`engine/rest.js`). What the passes ahead took off is read off their

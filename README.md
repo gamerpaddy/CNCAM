@@ -168,8 +168,9 @@ A library of cutters organised by family (flat, ball, bull nose, drill, spot
 drill, tap, thread mill, chamfer and V bit, face mill, turning insert, boring
 bar, parting and grooving blade, threading tool), each with starting feeds and speeds. New tools come from a
 wizard that asks only the questions that apply to the shape you picked. Every
-cutter is drawn to scale from its own numbers. Your own tools are saved in the
-browser, and the whole library imports and exports as JSON.
+cutter is drawn to scale from its own numbers, a relieved neck included, and the
+shank above it is kept out of walls deeper than the flutes. Your own tools are
+saved in the browser, and the whole library imports and exports as JSON.
 
 ### Machines
 

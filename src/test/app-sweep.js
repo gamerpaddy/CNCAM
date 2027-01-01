@@ -969,15 +969,22 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         check('and the count goes', $('.tb-count').hidden);
         check('the status line sums the program up', /2 operations · ≈/.test($('.status-summary').textContent),
           $('.status-summary').textContent);
-        const op = setup.operations[0];
+        const [rough, op] = setup.operations;
         doc.updateItem(op.params, { stepdown: (op.params.stepdown ?? 2) + 1 }, 'sweep');
         await settle();
-        check('an edited operation counts as waiting', $('.tb-count').textContent === '1');
+        check('an edited operation counts as waiting', $('.tb-count').textContent === '1', $('.tb-count').textContent);
         check('and its row says its path is stale', !!treeRow(op.name)?.querySelector('.tree-badge.stale'));
         const t0 = performance.now();
         await actions.generate();
         check('Generate recomputes only what changed', /1 unchanged/.test(status()), status());
         note(`incremental generate: ${(performance.now() - t0).toFixed(0)}ms`);
+        // the outline goes by what the roughing ahead of it cleared, so an edit of that is an edit of both
+        doc.updateItem(rough.params, { stepdown: (rough.params.stepdown ?? 2) + 1 }, 'sweep');
+        await settle();
+        check('an edit of the roughing counts the outline behind it as well', $('.tb-count').textContent === '2',
+          $('.tb-count').textContent);
+        await actions.generate();
+        check('and Generate recomputes both', /Generated 2 toolpaths/.test(status()), status());
 
         // an operation that cannot be generated is not counted as waiting on it
         const spare = addPreset('3mm flat 2FL');
@@ -1942,7 +1949,9 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         const was = doc.toolpaths.get(outline.id);
         const other = doc.toolpaths.get(rough.id);
         const said = 'the line belongs to whoever spoke last';
-        doc.updateItem(outline.params, { stepdown: outline.params.stepdown / 2 }, 'edit stepdown');
+        // (along a wall that has been roughed it is the flutes that say how deep a lap goes,
+        // and the stepdown by itself would change nothing)
+        doc.updateItem(outline.params, { deepLaps: false, stepdown: outline.params.stepdown / 2 }, 'edit stepdown');
         c.ui.setStatus(said);
         check('an edit is followed by its path', await waitFor(() => doc.toolpaths.get(outline.id) !== was, 20000));
         await waitFor(() => !actions.generating());
