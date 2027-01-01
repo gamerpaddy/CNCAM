@@ -12,10 +12,11 @@
 // changes crossed, not the length of the program, and reverse costs the same as
 // forward.
 
-import { MOVE_STRIDE, OP, FEED, syncFeed, rapidSeconds, feedRate, descentOf, isTilted } from './cl.js';
+import { MOVE_STRIDE, OP, FEED, isTilted } from './cl.js';
+import { moveTimes } from './motion.js';
 import { inheritedColumns, settleThrough, cutFromSimulation } from './workpiece.js';
 import {
-  profileTable, bladeHalfWidth, threadFlankRise, bodyCylinders,
+  profileTable, bladeHalfWidth, threadFlankRise, bodyCylinders, tipLengthOf,
 } from './tool-geometry.js';
 import { isRoundStock } from './stock.js';
 import { toolShells } from './five/tilt-kernel.js';
@@ -149,10 +150,17 @@ function watchMove(log) {
       if (firstStep < 0) firstStep = step;
       log.push(step, cell, height, prev);
     },
-    /** The deepest any one cell was cut, and the step the move first touched metal. */
-    took() {
+    /**
+     * The deepest any one cell was cut, and the step the move first touched metal.
+     *
+     * @param met (cell) => whether the cutter met it, or only brushed it with its edge
+     */
+    took(met = null) {
       let depth = 0;
-      for (const [cell, before] of first) depth = Math.max(depth, Math.abs(before - last.get(cell)));
+      for (const [cell, before] of first) {
+        if (met && !met(cell)) continue;
+        depth = Math.max(depth, Math.abs(before - last.get(cell)));
+      }
       return { depth, step: firstStep };
     },
   };
@@ -300,9 +308,29 @@ function countBody(bodyCut, touch, step, note = null) {
   }
 }
 
+/**
+ * Which cells a cutter going from `a` to `b` came over, rather than along the edge of.
+ *
+ * A rapid down beside a finished wall touches it along a line, and a cell on that line
+ * belongs to the wall or to the air by a hundredth of a millimetre: one cell of it, once
+ * in a few hundred parts, was reported as a rapid 9mm into metal. So a cell counts from
+ * half its own width inside the cutter's edge.
+ */
+function cameOver({ width, cellSize, origin }, a, b, radius) {
+  const reach = radius - Math.min(cellSize / 2, radius / 4);
+  const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+  const length = dx * dx + dy * dy;
+  return (cell) => {
+    const x = origin[0] + (cell % width) * cellSize - a[0];
+    const y = origin[1] + Math.floor(cell / width) * cellSize - a[1];
+    const t = length > 1e-12 ? Math.max(0, Math.min(1, (x * dx + y * dy) / length)) : 0;
+    return (x - t * dx) ** 2 + (y - t * dy) ** 2 < reach * reach;
+  };
+}
+
 /** Add one watched rapid to the tally, if it took anything worth the name. */
-function countRapid(rapidCut, watch, note = null) {
-  const { depth, step } = watch.took();
+function countRapid(rapidCut, watch, note = null, met = null) {
+  const { depth, step } = watch.took(met);
   if (!(depth > RAPID_CUT_EPS)) return;
   note?.('rapid', step, depth);
   rapidCut.count++;
@@ -475,15 +503,10 @@ export function simulateRemoval({
     const rings = prisms.length ? toolRings(tool) : null;
     const stampGap = shells ? stampSpacing(radius, cellSize) : 0;
     const d = cl.moves;
-    let feeds = { cut: 600, plunge: 200 };
+    // what each move takes on this machine, corners and acceleration and all —
+    // the same clock the estimate on the panel reads
+    const clock = moveTimes(cl, rapidFeed);
     let prev = null;
-    // Events are recorded in move order, so a cursor finds the current feeds in
-    // constant time. Re-scanning the whole event list on every move made this
-    // quadratic in the length of the program — invisible on a test fixture and
-    // the dominant cost on a real one.
-    const feedEvents = cl.events.filter((e) => e.type === 'feeds');
-    feedEvents.sort((a, b) => a.index - b.index);
-    let feedCursor = 0;
     // What each *move* took, as opposed to each step (a long move is several).
     // The feed optimiser works in CL moves, because that is what a feed word is
     // attached to. kind: 0 a cut, 1 an entry (plunge, ramp, descent), 2 a rapid,
@@ -497,9 +520,6 @@ export function simulateRemoval({
       let accTravel = 0;
       let accDepth = 0;
       let accEntry = false;
-      while (feedCursor < feedEvents.length && feedEvents[feedCursor].index <= n) {
-        feeds = feedEvents[feedCursor++];
-      }
       const o = n * MOVE_STRIDE;
       const opcode = d[o];
 
@@ -520,7 +540,6 @@ export function simulateRemoval({
               lerp(prev, to, (s - 1) / subs), lerp(prev, to, s / subs), cutter, stockTop, columns);
           }
           countRapid(rapidCut, watch, note);
-          seconds += moveSeconds(prev, to, FEED.RAPID, feeds, rapidFeed);
         }
         const took = cut(heights, mask, log, step, grid,
           [x, y, retractZ], [x, y, zBottom], cutter, stockTop, columns);
@@ -532,7 +551,7 @@ export function simulateRemoval({
         // floor, so there is no radial width to report — only how deep it went
         load.push(2 * radius, took.depth, radius, false);
         if (mlKind) { mlKind[n] = 3; mlDepth[n] = took.depth; mlWidth[n] = 2 * radius; }
-        seconds += drillSeconds(retractZ, zBottom, feeds.plunge, rapidFeed);
+        seconds += clock[n];      // the approach, the pecks and the way out
         prev = [x, y, retractZ];
         prevAxis = UP;
         step++;
@@ -569,6 +588,7 @@ export function simulateRemoval({
           const rapid = feedClass === FEED.RAPID;
           // a rapid is judged over the whole move — see watchMove
           const watch = rapid ? watchMove(log) : null;
+          const from = prev;
           // a tilted tool, or one on its way to or from a tilt, is swept by
           // stamping; a vertical one by `cut`, exactly as it always was
           const tilted = shells && (prevAxis !== UP || axisNow !== UP);
@@ -609,7 +629,7 @@ export function simulateRemoval({
               if (took.depth > accDepth) accDepth = took.depth;
               if (entry) accEntry = true;
             }
-            seconds += moveSeconds(a, b, d[o + 7], feeds, rapidFeed);
+            seconds += clock[n] / subs;
             step++;
             times.push(seconds);
             tip.push(b[0], b[1], b[2]);
@@ -619,7 +639,7 @@ export function simulateRemoval({
               engRatio.push(tilted && !rapid && took.rho > 0 ? Math.min(1, took.rho / radius) : 0);
             }
           }
-          if (watch) countRapid(rapidCut, watch, note);
+          if (watch) countRapid(rapidCut, watch, note, shells ? null : cameOver(grid, from, p, radius));
           if (mlKind) {
             mlKind[n] = rapid ? 2 : accEntry ? 1 : 0;
             mlWidth[n] = accTravel > 1e-9 ? Math.min(accSwath / accTravel, 2 * radius) : 0;
@@ -1055,12 +1075,15 @@ export function simulateTurning({
     // The radius a drill *tool* sweeps on its ordinary moves, and zero for
     // everything else — an insert cuts with its nose, not with its shank.
     const drillR = tool?.type === 'drill' || tool?.type === 'spot' ? cycleR : 0;
+    // …and how far its point runs ahead of that. A hole is only full size behind
+    // the point: drawn flat, a centre drill's cone came out a pocket as wide as
+    // the drill, and a hole drilled to the end of the part came out through it.
+    const point = drillR > 0 ? tipLengthOf(tool) : 0;
     const d = cl.moves;
-    let feeds = { cut: 120, plunge: 80 };
+    // A synchronised pass runs at pitch × rpm, whatever the insert's feeds say;
+    // the clock knows, and it is the one the estimate reads. See motion.js.
+    const clock = moveTimes(cl, rapidFeed, { cut: 120, plunge: 80 });
     let prev = null;
-    const feedEvents = cl.events.filter((e) => e.type === 'feeds');
-    feedEvents.sort((a, b) => a.index - b.index);
-    let feedCursor = 0;
     // Threading passes are marked, and the mark carries the pitch. Reading it
     // here is what makes the pitch *visible*: a thread pass is one straight
     // move at one radius, so without the form the only thing changing the pitch
@@ -1070,21 +1093,10 @@ export function simulateTurning({
     threadEvents.sort((a, b) => a.index - b.index);
     let threadCursor = 0;
     let pitch = 0;
-    // and the spindle, because a synchronised pass's speed is pitch × rpm
-    const spindleEvents = cl.events.filter((e) => e.type === 'spindle');
-    spindleEvents.sort((a, b) => a.index - b.index);
-    let spindleCursor = 0;
-    let rpm = 0;
 
     for (let n = 0; n < cl.count && !truncated; n++) {
-      while (feedCursor < feedEvents.length && feedEvents[feedCursor].index <= n) {
-        feeds = feedEvents[feedCursor++];
-      }
       while (threadCursor < threadEvents.length && threadEvents[threadCursor].index <= n) {
         pitch = Math.max(0, threadEvents[threadCursor++].pitch ?? 0);
-      }
-      while (spindleCursor < spindleEvents.length && spindleEvents[spindleCursor].index <= n) {
-        rpm = Math.max(0, spindleEvents[spindleCursor++].rpm ?? 0);
       }
       const o = n * MOVE_STRIDE;
       // X in CL data is a radius; Z runs along the bar. See engine/lathe.js.
@@ -1102,8 +1114,6 @@ export function simulateTurning({
         continue;
       }
 
-      const moveSecs = turnSeconds(prev, target, isDrill ? FEED.PLUNGE : d[o + 7],
-        feeds, rapidFeed, syncFeed(pitch, rpm));
       const length = Math.hypot(target[0] - prev[0], target[1] - prev[1]);
       const pieces = Math.max(1, Math.min(MAX_SUB_STEPS, Math.ceil(length / pieceLength)));
       // A helix seen in one plane is its groove once a pitch, and which pitch it
@@ -1128,11 +1138,10 @@ export function simulateTurning({
         // turret. Asking the tool first is what let a centre drill programmed
         // with a turning insert fall through to `turnCut` along X0 — an
         // external pass at radius zero, which takes the whole bar with it.
-        const took = isDrill
-          ? boreCut(surface, mask, into, step, grid, a, b, cycleR, cycleR, true, 0)
+        const took = isDrill || (internal && drillR > 0)
+          ? drillInto(surface, mask, into, step, grid, a, b, cycleR, point)
           : internal
-            ? boreCut(surface, mask, into, step, grid, a, b,
-              drillR > 0 ? drillR : nose, drillR > 0 ? drillR : half, drillR > 0, pitch, form)
+            ? boreCut(surface, mask, into, step, grid, a, b, nose, half, pitch, form)
             : turnCut(surface, mask, into, step, grid, a, b, nose, half, bar.radius, pitch, form);
         // A thread is cut a few hundredths at a time and is never deeper than
         // the V of its own insert, which is 0.87 of its pitch. A pass that takes
@@ -1154,7 +1163,7 @@ export function simulateTurning({
         load.push(0, took, 0,
           alongZ && !isDrill && d[o + 7] !== FEED.RAPID && pitch === 0,
           Math.hypot(b[0] - a[0], b[1] - a[1]));
-        seconds += moveSecs / pieces;
+        seconds += clock[n] / pieces;
         times.push(seconds);
         trackX.push(b[0]);
         trackZ.push(b[1]);
@@ -1339,15 +1348,47 @@ function turnCut(surface, mask, log, step, grid, p0, p1, nose, half, barRadius, 
 }
 
 /**
- * The same, from the inside: a boring bar or a drill opening the hole outward.
+ * A drill going down the axis: its own size, and a point in front of that.
+ *
+ * It only ever widens toward its shank, so what a piece of the move leaves is the
+ * drill standing at the deep end of that piece, and one pass over the cells is all
+ * of it. `r` is how far off the axis the move is, which for a drill is nothing.
+ *
+ * @param half the drill's radius
+ * @param point how far the tip runs ahead of its full size; 0 for a flat end
+ */
+function drillInto(surface, mask, log, step, grid, p0, p1, half, point) {
+  const { zMin, dz, count } = grid;
+  const tip = Math.min(p0[1], p1[1]);
+  const top = Math.max(p0[1], p1[1]);
+  const i0 = clampIndex(Math.floor((tip - dz - zMin) / dz), count);
+  const i1 = clampIndex(Math.ceil((top + point + dz - zMin) / dz), count);
+  let deepest = 0;
+  for (let i = i0; i <= i1; i++) {
+    const cell = count + i;
+    if (mask[cell] === 0) continue;
+    // a cell is the metal around its own Z, half a cell each way
+    const up = zMin + i * dz - tip;
+    if (up < (point > 0 ? 0 : -dz)) continue;
+    const width = point > 0 && up < point ? (half * up) / point : half;
+    const cutTo = Math.min(Math.max(width, p0[0], p1[0]), surface[i]);
+    const before = surface[cell];
+    if (cutTo <= before + MIN_CHANGE) continue;
+    if (cutTo - before > deepest) deepest = cutTo - before;
+    surface[cell] = cutTo;
+    log.push(step, cell, cutTo, before);
+  }
+  return deepest;
+}
+
+/**
+ * The same as turnCut, from the inside: a boring bar opening the hole outward.
  *
  * Every sign is the other way round. The bore *grows*, the tool's nose sits on
  * the far side of the surface from where an external one would, and a cell
- * already bored bigger than this pass can reach is the one to skip. A drill is
- * the degenerate case — a flat of its own radius, which is what a hole is.
+ * already bored bigger than this pass can reach is the one to skip.
  */
-function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, isDrill, pitch = 0,
-  form = NO_FORM) {
+function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, pitch = 0, form = NO_FORM) {
   const { zMin, dz, count } = grid;
   const dr = p1[0] - p0[0];
   const dZ = p1[1] - p0[1];
@@ -1371,16 +1412,12 @@ function boreCut(surface, mask, log, step, grid, p0, p1, nose, half, isDrill, pi
       const zi = zMin + i * dz;
       const e = Math.abs(zi - z);
       let cutTo;
-      if (pitch > 0 && !isDrill) {
+      if (pitch > 0) {
         if (e > pitch / 2) continue;           // see turnCut
         cutTo = threadFloor(zi, r, pitch, -1, form);
-      } else if (form.vee && !isDrill) {
+      } else if (form.vee) {
         if (e > half) continue;
         cutTo = r - e * form.rise;
-      } else if (isDrill) {
-        // a drill cuts its own diameter for the whole length it has reached
-        if (e > dz) continue;
-        cutTo = Math.max(half, r);
       } else if (e <= half) {
         cutTo = r;
       } else if (nose > 0 && e < nose) {
@@ -1429,29 +1466,6 @@ function threadFloor(z, at, pitch, side, form = NO_FORM) {
 
 /** What a tool that is not a threading insert passes for its form. */
 const NO_FORM = Object.freeze({ vee: false, rise: THREAD_FLANK, phase: 0 });
-
-/**
- * How long a turning move takes, in seconds.
- *
- * @param synced mm/min for a spindle-synchronised move (pitch × rpm), or 0.
- *   It outranks the tool's feeds: a threading pass has no feedrate of its own,
- *   and reading one off the insert is what made a short thread take an hour on
- *   the clock. See cl.js `syncFeed`.
- */
-function turnSeconds(p0, p1, feedClass, feeds, rapidFeed, synced = 0) {
-  const distance = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
-  if (distance === 0) return 0;
-  // The cross slide and the carriage have their own rapid rates and run at once
-  // — the same axis-limited G0 the mill uses, with X standing in for XY.
-  if (feedClass === FEED.RAPID) {
-    return rapidSeconds(Math.abs(p1[0] - p0[0]), p1[1] - p0[1], rapidFeed);
-  }
-  // No descent term: on a lathe the tool is a corner working in one plane, and
-  // "down" is along the bar rather than into it — a Z move is a cut, not a
-  // plunge. `feedRate` still answers the two classes that matter here.
-  const rate = synced > 0 ? synced : feedRate(feedClass, feeds);
-  return (distance / Math.max(1, rate)) * 60;
-}
 
 /**
  * 1 where the cell is inside the stock footprint, 0 outside (round bar).
@@ -1869,21 +1883,6 @@ const MAX_MOVE_PIECES = 512;
 
 function lerp(a, b, t) {
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-}
-
-function moveSeconds(a, b, feedClass, feeds, rapidFeed = 3000) {
-  if (feedClass === FEED.RAPID) {
-    return rapidSeconds(Math.hypot(b[0] - a[0], b[1] - a[1]), b[2] - a[2], rapidFeed);
-  }
-  const dist = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-  // the same rule the post writes and the estimate counts on — see cl.js feedRate
-  const rate = feedRate(feedClass, feeds, descentOf(a, b));
-  return (dist / rate) * 60;
-}
-
-function drillSeconds(retractZ, zBottom, plunge, rapidFeed = 3000) {
-  const depth = Math.max(0, retractZ - zBottom);
-  return (depth / plunge) * 60 + rapidSeconds(0, depth, rapidFeed);
 }
 
 /**

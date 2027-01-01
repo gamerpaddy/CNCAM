@@ -21,7 +21,9 @@
 // more than the stepover asked for and the two families meet in the middle
 // instead of overlapping by whatever was left over.
 
-import { offsetNormalized, loopArea, unionWithHoles } from '../geom/clipper.js';
+import {
+  offsetNormalized, cleanLoops, diffLoops, loopArea, unionWithHoles,
+} from '../geom/clipper.js';
 import { pointInLoops, distanceToLoops } from '../geom/inside.js';
 import { rampSlopeFor } from './linking.js';
 
@@ -44,10 +46,13 @@ function medialDepth(loops, step, tolerance) {
   // handful of simple loops where the original may have thousands of vertices.
   // Measured on the sloped part's step-up levels, the probes were the largest
   // single cost of generating the program (1.5s of 4.2s).
+  // And coarsely drawn, for the same reason: the answer is wanted to a sixty-fourth
+  // of a stepover, and it is a question about the middle of the region.
+  const coarse = Math.max(tolerance, Math.min(0.03, step / 64));
   let base = loops;                 // the region eroded by `lo`
   let lo = 0;                       // known to leave something
   const leaves = (d) => {
-    const ring = offsetNormalized(base, -(d - lo), tolerance);
+    const ring = cleanLoops(offsetNormalized(base, -(d - lo), coarse), coarse);
     if (!leavesBand(ring)) return false;
     base = ring;
     lo = d;
@@ -99,14 +104,21 @@ function leavesBand(ring) {
  */
 export function concentricRings(loops, step, tolerance, radius = 0) {
   if (loops.length === 0) return [];
-  const depth = medialDepth(loops, step, tolerance);
+  // Everything inside the region's own edge is worked out from a plainer drawing
+  // of it. The edge is chorded to the finishing tolerance — it is a wall — and
+  // carries a point every few hundredths round each corner of the part, every
+  // one of which is offset, compared and intersected again for each ring. The
+  // rings inside it cut stock: a line's width either way is nothing to them,
+  // and they are what most of the generation time went on.
+  const plain = cleanLoops(loops, tolerance);
+  const depth = medialDepth(plain, step, tolerance);
   // A region no wider than one pass is one pass: eroding it at all empties it.
   if (!(depth > 1e-6) || depth <= radius + 1e-9) return [loops];
   const n = Math.min(MAX_RINGS, Math.max(1, Math.ceil(depth / step - 1e-9)));
   const spacing = depth / n;
   const rings = [loops];
   for (let k = 1; k <= n; k++) {
-    const ring = offsetNormalized(loops, -k * spacing, tolerance);
+    const ring = cleanLoops(offsetNormalized(plain, -k * spacing, tolerance), tolerance);
     // The last one lands *on* the medial axis, where the region is a curve
     // rather than an area, so an empty answer there is the shape running out
     // and not an error.
@@ -115,6 +127,42 @@ export function concentricRings(loops, step, tolerance, radius = 0) {
   }
   return rings;
 }
+
+/**
+ * What rings further apart than the cutter's radius leave between them.
+ *
+ * Two rings a spacing apart meet as long as the spacing is under the diameter,
+ * and still the region has places neither reaches: where it is too narrow for a
+ * further ring, the last one goes round the middle of it with more than a radius
+ * to spare on either side, and a spine of stock stands down that middle — where
+ * the part comes close to the edge of the billet, in the corner the two make.
+ * Found rather than reasoned about: what each ring's cutter does not reach
+ * inside it, less what the ring after it does. The outline of that is itself a
+ * line a cutter centre may walk, and a cutter walking it clears it.
+ *
+ * @param rings from concentricRings, `spacing` apart
+ * @returns [k] => loops to be cut between ring k and ring k + 1, mostly none
+ */
+export function spinesOf(rings, radius, fine) {
+  const tolerance = Math.max(fine, 0.02);        // of stock, not of the part
+  return rings.map((ring, k) => {
+    let core = offsetNormalized(ring, -(radius - 2 * tolerance), tolerance);
+    if (core.length === 0) return [];
+    const next = rings[k + 1];
+    if (next?.length) core = diffLoops(core, offsetNormalized(next, radius - tolerance, tolerance));
+    // Two cutters wide and no wider is one lap, which meets itself in the middle:
+    // concentricRings says so, and there is no ring further in to have missed it.
+    else if (offsetNormalized(ring, -(radius + 1e-3), tolerance).length === 0) return [];
+    // the hair along a shared edge is not a spine
+    const thick = core.length ? offsetNormalized(core, -MIN_SPINE / 2, tolerance) : [];
+    return thick.length
+      ? cleanLoops(offsetNormalized(thick, MIN_SPINE / 2, tolerance), tolerance).filter((loop) => loopArea(loop) > 0)
+      : [];
+  });
+}
+
+/** The narrowest spine worth a pass, in mm. */
+const MIN_SPINE = 0.04;
 
 /**
  * The ring on the medial axis, as the one pass it is.

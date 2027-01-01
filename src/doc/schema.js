@@ -20,7 +20,10 @@ export function uid(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${(counter++).toString(36)}`;
 }
 
-export function createProject(name = 'Untitled') {
+/** What a project is called until somebody, or its first part, names it. */
+export const UNTITLED = 'Untitled';
+
+export function createProject(name = UNTITLED) {
   const machines = defaultMachines();
   return {
     version: PROJECT_VERSION,
@@ -392,6 +395,15 @@ export function createOperation(type = 'contour2d') {
       contourOutline: 'part',
       pattern: 'zigzag',  // raster pattern for face/parallel3d/finish5
       angleDeg: 0,        // raster direction
+      // parallel3d: work the angle out instead (surface-passes.js quickestAngle).
+      // Off here, so that an older project keeps the angle it was saved with.
+      angleAuto: false,
+      // parallel3d: the stepover of a flat-ended cutter on level ground behind a
+      // roughing pass, where it leaves no cusp to be spaced for (0 = the same)
+      stepoverFlat: 0,
+      // parallel3d: finish the level ground alone, and the walls standing on it,
+      // and leave the slopes to a cutter that suits them
+      levelOnly: false,
       // 5-axis finishing (beta): how the cutter leans from the surface. Lead is
       // back along the feed, tilt to the side of it, both measured from the
       // surface normal ('normal') or from vertical ('fixed'); the lean never
@@ -425,7 +437,7 @@ export function createOperation(type = 'contour2d') {
       chamferWidth: 0.5,
       chamferClearance: 0.3,
       chamferPasses: 1,
-      chamferEdges: 'all',    // 'outer' | 'holes' | 'all'
+      chamferEdges: 'all',    // 'all' | 'drawn' | 'outer' | 'holes'
       // Bore: which holes, and what is already there to open up.
       boreDiameter: 0,        // 0 = every hole this cutter fits inside
       preDrilled: 0,          // existing hole diameter; 0 = boring from solid
@@ -482,6 +494,10 @@ export function createOperation(type = 'contour2d') {
       // Rest machining: skip what the operations before this one already took
       // off. See engine/rest.js.
       restMachining: false,
+      // Round holes up to this diameter are drilled: milling goes over them as if
+      // they were filled, and spotting takes them and no others. 0 is off. See
+      // engine/hole-caps.js.
+      drilledUpTo: 0,
       // Engraving: cut at a depth below the surface rather than at one Z.
       // See engine/strategies/engrave.js.
       engraveFollow: true,

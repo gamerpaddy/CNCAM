@@ -75,6 +75,109 @@ function patchClipper(proto) {
   };
 }
 
+/**
+ * The two steps the sweep spends most of its time in, doing what they did with less.
+ *
+ * At every height a corner is at, they go over every edge that is there. One compared
+ * neighbours in the order they will be in at the next height, with a new point made for
+ * each pair in case they cross, which at most heights none do; and both found their
+ * helpers by name in a library of hundreds on every step. Two thirds of a rest pass was
+ * these two. What comes out is the same, point for point (clipper.test.js).
+ */
+function patchSweep(proto) {
+  const { Clipper, IntersectNode, IntPoint2 } = ClipperLib;
+  const { Round: round } = Clipper;
+  const topX = (e, y) => (y === e.Top.Y ? e.Top.X : e.Bot.X + round(e.Dx * (y - e.Bot.Y)));
+
+  proto.BuildIntersectList = function (topY) {
+    const first = this.m_ActiveEdges;
+    let crossing = false;
+    let left = -Infinity;
+    for (let e = first; e !== null; e = e.NextInAEL) {
+      e.PrevInSEL = e.PrevInAEL;
+      e.NextInSEL = e.NextInAEL;
+      const x = topX(e, topY);
+      e.Curr.X = x;
+      if (x < left) crossing = true;
+      left = x;
+    }
+    this.m_SortedEdges = null;
+    if (!crossing) return;
+    // a bubble sort, because what is wanted is the swaps: each is a crossing
+    this.m_SortedEdges = first;
+    for (let swapped = true; swapped && this.m_SortedEdges !== null;) {
+      swapped = false;
+      let e = this.m_SortedEdges;
+      while (e.NextInSEL !== null) {
+        const next = e.NextInSEL;
+        if (e.Curr.X > next.Curr.X) {
+          const node = new IntersectNode();
+          node.Edge1 = e;
+          node.Edge2 = next;
+          this.IntersectPoint(e, next, node.Pt);
+          if (node.Pt.Y < topY) node.Pt = new IntPoint2(topX(e, topY), topY);
+          this.m_IntersectList.push(node);
+          this.SwapPositionsInSEL(e, next);
+          swapped = true;
+        } else {
+          e = next;
+        }
+      }
+      if (e.PrevInSEL === null) break;
+      e.PrevInSEL.NextInSEL = null;
+    }
+    this.m_SortedEdges = null;
+  };
+
+  const plain = proto.ProcessEdgesAtTopOfScanbeam;
+  proto.ProcessEdgesAtTopOfScanbeam = function (topY) {
+    if (this.StrictlySimple || ClipperLib.use_xyz) { plain.call(this, topY); return; }
+    let e = this.m_ActiveEdges;
+    while (e !== null) {
+      if (e.Top.Y !== topY) {
+        e.Curr.X = e.Bot.X + round(e.Dx * (topY - e.Bot.Y));
+        e.Curr.Y = topY;
+        e = e.NextInAEL;
+        continue;
+      }
+      const after = e.NextInLML;
+      if (after === null) {
+        // a local maximum, and none of its own if the other side of it runs level
+        const pair = this.GetMaximaPairEx(e);
+        if (pair === null || pair.Delta.Y !== 0) {
+          const before = e.PrevInAEL;
+          this.DoMaxima(e);
+          e = before === null ? this.m_ActiveEdges : before.NextInAEL;
+          continue;
+        }
+      }
+      if (after !== null && after.Delta.Y === 0) {
+        e = this.UpdateEdgeIntoAEL(e);
+        if (e.OutIdx >= 0) this.AddOutPt(e, e.Bot);
+        this.AddEdgeToSEL(e);
+      } else {
+        e.Curr.X = e.Top.X;
+        e.Curr.Y = topY;
+      }
+      e = e.NextInAEL;
+    }
+    this.ProcessHorizontals();
+    this.m_Maxima = null;
+    for (e = this.m_ActiveEdges; e !== null; e = e.NextInAEL) {
+      if (e.Top.Y !== topY || e.NextInLML === null) continue;
+      const op = e.OutIdx >= 0 ? this.AddOutPt(e, e.Top) : null;
+      e = this.UpdateEdgeIntoAEL(e);
+      if (op === null || e.WindDelta === 0) continue;
+      // output that shares an edge is joined later
+      const beside = [e.PrevInAEL, e.NextInAEL].find((other) => other !== null
+        && other.Curr.X === e.Bot.X && other.Curr.Y === e.Bot.Y && other.OutIdx >= 0
+        && other.Curr.Y === other.Top.Y && other.WindDelta !== 0
+        && ClipperLib.ClipperBase.SlopesEqual5(e.Curr, e.Top, other.Curr, other.Top, this.m_UseFullRange));
+      if (beside) this.AddJoin(op, this.AddOutPt(beside, e.Bot), e.Top);
+    }
+  };
+}
+
 /** Merge the minima added since the last sweep into the list, as the inserts would have. */
 function flushMinima(clipper) {
   const pending = clipper.pendingMinima;
@@ -134,11 +237,35 @@ function heapPop(heap) {
   return top;
 }
 
+/**
+ * Whether a·b is c·d, exactly, for whole numbers whose products a double does not hold.
+ *
+ * Two products that are equal round to the same double, and two that round to the same
+ * one are no further apart than its last place. Under 2^84 that is less than 2^32, so if
+ * they differ their last 32 bits do, and Math.imul has those.
+ *
+ * Clipper asks this of every three points in a row, and once anything is more than 474mm
+ * from the origin it did it in big integers made of arrays: a fifth of the time of a rest
+ * pass, since the ground outside the billet is stated a metre wide. They were not right
+ * either, for two points more than 2.7m apart.
+ */
+function sameProduct(a, b, c, d) {
+  return a * b === c * d && Math.imul(a, b) === Math.imul(c, d);
+}
+
+function patchSlopes(base) {
+  base.SlopesEqual3 = (e, f) => sameProduct(e.Delta.Y, f.Delta.X, e.Delta.X, f.Delta.Y);
+  base.SlopesEqual4 = (a, b, c) => sameProduct(a.Y - b.Y, b.X - c.X, a.X - b.X, b.Y - c.Y);
+  base.SlopesEqual5 = (a, b, c, d) => sameProduct(a.Y - b.Y, c.X - d.X, a.X - b.X, c.Y - d.Y);
+}
+
 // The port copies the base class's methods onto Clipper when it loads, so both
 // prototypes carry their own copy and both are patched.
 if (!ClipperLib.Clipper.prototype.pendingMinimaPatched) {
+  patchSlopes(ClipperLib.ClipperBase);
   patchClipper(ClipperLib.ClipperBase.prototype);
   patchClipper(ClipperLib.Clipper.prototype);
+  patchSweep(ClipperLib.Clipper.prototype);
   ClipperLib.Clipper.prototype.pendingMinimaPatched = true;
 }
 

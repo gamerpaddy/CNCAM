@@ -11,6 +11,9 @@
 //   * The rapid rate is most of the cycle time on a job with a lot of
 //     retracts, and assuming 3000 mm/min on a machine that does 15000 makes a
 //     ten minute estimate out of a four minute job.
+//   * The acceleration is what decides whether it ever *reaches* a feed. On a
+//     fine finishing pass over a small part a gentle machine spends a quarter of
+//     the time getting up to speed (engine/motion.js).
 //   * The spindle range decides whether "18000 rpm" is a speed or a wish.
 //
 // So a machine is a record you can edit and keep, and the posts become presets
@@ -19,6 +22,7 @@
 
 import { uid } from './schema.js';
 import { CHUCK_MODES } from '../engine/fixtures.js';
+import { DEFAULT_PATH_TOLERANCE } from '../engine/motion.js';
 
 export const MACHINE_KINDS = ['mill', 'turn'];
 
@@ -38,6 +42,8 @@ export const MACHINE_PRESETS = [
     travel: [400, 250, 180],
     rapidFeed: 6000,
     rapidFeedZ: 4000,
+    acceleration: 500,
+    accelerationZ: 400,
     maxFeed: 5000,
     spindleMin: 100,
     spindleMax: 8000,
@@ -55,6 +61,8 @@ export const MACHINE_PRESETS = [
     travel: [750, 750, 100],
     rapidFeed: 4000,
     rapidFeedZ: 2000,
+    acceleration: 400,
+    accelerationZ: 250,
     maxFeed: 3000,
     spindleMin: 6000,
     spindleMax: 24000,
@@ -72,6 +80,8 @@ export const MACHINE_PRESETS = [
     travel: [230, 130, 250],
     rapidFeed: 2500,
     rapidFeedZ: 1800,
+    acceleration: 250,
+    accelerationZ: 200,
     maxFeed: 1500,
     spindleMin: 200,
     spindleMax: 5000,
@@ -91,6 +101,8 @@ export const MACHINE_PRESETS = [
     travel: [400, 250, 180],
     rapidFeed: 6000,
     rapidFeedZ: 4000,
+    acceleration: 500,
+    accelerationZ: 400,
     maxFeed: 5000,
     spindleMin: 100,
     spindleMax: 10000,
@@ -112,6 +124,8 @@ export const MACHINE_PRESETS = [
     travel: [500, 400, 400],
     rapidFeed: 12000,
     rapidFeedZ: 10000,
+    acceleration: 2000,
+    accelerationZ: 2000,
     maxFeed: 8000,
     spindleMin: 60,
     spindleMax: 18000,
@@ -136,6 +150,8 @@ export const MACHINE_PRESETS = [
     travel: [110, 0, 500],
     rapidFeed: 5000,
     rapidFeedZ: 5000,
+    acceleration: 800,
+    accelerationZ: 800,
     maxFeed: 2000,
     spindleMin: 50,
     spindleMax: 2500,
@@ -157,6 +173,8 @@ export const MACHINE_PRESETS = [
     travel: [60, 0, 250],
     rapidFeed: 2000,
     rapidFeedZ: 2000,
+    acceleration: 250,
+    accelerationZ: 250,
     maxFeed: 600,
     spindleMin: 60,
     spindleMax: 2000,
@@ -185,6 +203,15 @@ export function createMachine(preset = {}) {
     travel: [...(merged.travel ?? base.travel)],
     rapidFeed: num(merged.rapidFeed, base.rapidFeed),
     rapidFeedZ: num(merged.rapidFeedZ, merged.rapidFeed ?? base.rapidFeedZ),
+    // How hard the axes can push, mm/s²: what the estimate and the simulation's
+    // clock plan the motion with (engine/motion.js). 0 is "not stated", and the
+    // clock goes back to distance over feed.
+    acceleration: num(merged.acceleration, base.acceleration),
+    accelerationZ: num(merged.accelerationZ, merged.acceleration ?? base.accelerationZ),
+    // How far off a corner the control may pass to keep moving, mm. A LinuxCNC
+    // program says it (G64 P); on GRBL it is a setting of the board, $11. 0 leaves
+    // the word out and the control at whatever it starts up in.
+    pathTolerance: num(merged.pathTolerance, DEFAULT_PATH_TOLERANCE),
     maxFeed: num(merged.maxFeed, base.maxFeed),
     spindleMin: num(merged.spindleMin, base.spindleMin),
     spindleMax: num(merged.spindleMax, base.spindleMax),

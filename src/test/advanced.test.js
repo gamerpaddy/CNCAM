@@ -2,6 +2,7 @@
 
 import { test, assert } from './runner.js';
 import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
+import { moveTimes } from '../engine/motion.js';
 import { CLBuilder, MOVE_STRIDE, OP, FEED, eachMove } from '../engine/cl.js';
 import { cutPerimeterWithTabs } from '../engine/tabs.js';
 import { effectiveCutting, cuttingReport } from '../engine/cutting.js';
@@ -431,8 +432,17 @@ test('estimating a program is linear in its length, not quadratic', () => {
   };
   const few = build(20000, 5);
   const many = build(20000, 5000);
-  const time = (p) => { const t = performance.now(); estimateSeconds(p); return performance.now() - t; };
-  time(few); time(many);                       // let the JIT settle
-  const ratio = (time(many) + 0.1) / (time(few) + 0.1);
+  // the clock itself, not estimateSeconds: that one remembers its answers
+  const time = (p) => { const t = performance.now(); moveTimes(p); return performance.now() - t; };
+  // the quickest of a few, so that neither the JIT warming up nor a collection
+  // landing on one of them is what is being measured, and turn about, so that the other
+  // tests running beside this one slow both alike
+  let quickFew = Infinity;
+  let quickMany = Infinity;
+  for (let i = 0; i < 12; i++) {
+    quickFew = Math.min(quickFew, time(few));
+    quickMany = Math.min(quickMany, time(many));
+  }
+  const ratio = (quickMany + 0.1) / (quickFew + 0.1);
   assert.ok(ratio < 8, `1000x the events cost ${ratio.toFixed(1)}x the time`);
 });

@@ -229,29 +229,31 @@ test('through the dispatcher, leaving ground out is never slower than cutting it
 });
 
 test('and where every stretch left out costs a retract and a re-entry, it cuts the whole surface', () => {
-  // A narrow tower, 20mm above its ledge. With no staying down across a gap, each
-  // row over the top is two retracts and two plunges back in from the plane over
-  // the billet — twenty-odd millimetres at plunge feed, each — to save ten
-  // millimetres of cutting along the top. That costs more than it saves, so the
-  // pass that cuts the whole surface is the quicker one, and it is the one that
-  // comes out, with the reason.
-  const tower = makeStepped({ base: 40, top: 10, baseHeight: 10, topHeight: 20 });
-  const stock = { kind: 'box', min: [-5, -5, 0], max: [45, 45, 32] };
-  const face = facePass(0, tower.mesh, stock, {
-    ...FACE_PARAMS, topZ: 32, bottomZ: 30, clearanceHeight: 40,
-  });
-  const params = { ...FINISH_PARAMS, topZ: 32, clearanceHeight: 40 };
-  const regions = afterFace(face, { mesh: tower.mesh, stock, params });
-  const options = { mesh: tower.mesh, stock, params: { topZ: 32, clearanceHeight: 40 } };
+  // Small finished patches dotted over a face. What is saved is what the cutter
+  // would have cut wholly inside one, a couple of millimetres across; what it costs
+  // is that every row through them is broken, and with no staying down across a gap
+  // each piece the face falls into is a retract and a plunge back in. That costs
+  // more than it saves, so the pass that cuts the whole surface is the quicker one,
+  // and it is the one that comes out, with the reason. (It used to be shown on a
+  // tower whose top was finished: a raster went up and down the tower on every row,
+  // and does not any more.)
+  const block = makeBox(40, 40, 10);
+  const stock = { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] };
+  const patches = [];
+  for (let x = 1; x < 30; x += 9) for (let y = 1; y < 30; y += 9) patches.push([x, y, x + 8, y, x + 8, y + 8, x, y + 8]);
+  const regions = { include: [], avoid: [], cleared: [{ z: 10, loops: patches }], edgePaths: [] };
+  const over = { topZ: 10, clearanceHeight: 20 };
+  const params = { ...FINISH_PARAMS, ...over };
+  const options = { mesh: block, stock, params: over };
   const skipping = finish('parallel3d', regions, options);
   const whole = finish('parallel3d', { ...regions, cleared: [] }, options);
   assert.ok(estimateSeconds(skipping) > estimateSeconds(whole),
     `the fixture is not one where skipping loses: ${estimateSeconds(skipping).toFixed(0)}s `
     + `against ${estimateSeconds(whole).toFixed(0)}s`);
   const chosen = generateToolpath({
-    type: 'parallel3d', name: 'p', tool: BALL, mesh: tower.mesh, stock, regions, params,
+    type: 'parallel3d', name: 'p', tool: BALL, mesh: block, stock, regions, params,
   });
-  assert.ok(cutsAbove(chosen, 29.99) > 0, 'it walks the top');
+  assert.eq(chosen.count, whole.count, 'it walks the whole of it');
   assert.ok(noteMatching(chosen, 'info', /would have taken longer/), 'and says why');
 });
 

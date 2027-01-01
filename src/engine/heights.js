@@ -164,7 +164,7 @@ export function roughingLeftover(earlier) {
     const q = previous.params ?? {};
     // A deep adaptive level leaves a step as tall as its stepdown on every
     // slope, and then goes back up them a fraction of a diameter at a time
-    // (strategies/adaptive.js stepUpPasses) — so what stands there afterwards is
+    // (strategies/adaptive.js stepUpLevels) — so what stands there afterwards is
     // that fraction, not the stepdown. Measured on the sloped and the clamp part
     // after the default ⌀6 adaptive (12mm stepdown, 0.25D step-up): finishing
     // entered and linked 12.5mm above the surface for nothing, and at 2.5mm no
@@ -212,7 +212,8 @@ export function clearOfRoughing(params, earlier) {
 
 /**
  * Say that the entry gap was raised, and why — see clearOfRoughing — and warn
- * when the steps are taller than `tool` may take at once (stepsTooTallFor).
+ * when the steps are taller than `tool` may take at once (stepsTooTallFor) —
+ * `tool` null for a pass that never cuts one.
  */
 export function roughingNote(cl, { params, leftover, raisedFrom }, tool) {
   if (raisedFrom != null) {
@@ -243,8 +244,9 @@ export function stepsTooTallFor(leftover, tool) {
   const mm = (v) => Math.round(v * 1000) / 1000;
   return `the roughing before this leaves steps up to ${mm(leftover)}mm tall on the slopes, and `
     + `this pass meets each one whole where a slope is shallow — up to ${mm(leftover)}mm at once, `
-    + `with the ⌀${tool.diameter} cutter buried across its width. Rough with a stepdown and `
-    + `allowance that come to no more than ${mm(radius)}mm, half this cutter, before finishing with it.`;
+    + `with the ⌀${tool.diameter} cutter buried across its width. Rough in lower steps first: the stepdown, `
+    + `or in an adaptive pass the intermediate levels, and the allowance on top of it to come to no more than ${mm(radius)}mm, `
+    + 'half this cutter.';
 }
 
 /**

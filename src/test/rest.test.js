@@ -9,6 +9,7 @@ import { test, assert } from './runner.js';
 import { generateToolpath } from '../engine/toolpath.js';
 import { eachMove, OP, FEED, CLBuilder } from '../engine/cl.js';
 import { clearedArea, clearedStack } from '../engine/rest.js';
+import { diffLoops, loopArea } from '../geom/clipper.js';
 import { makePocketBlock, makeStepped } from './fixtures.js';
 
 const BIG = {
@@ -142,6 +143,39 @@ test('what has been cleared depends on the depth it is asked about', () => {
 // nearly closes: what is left saves no cutting and cuts the region it comes out
 // of in two, which the walker then walks separately. Switching rest machining
 // on came out *longer* than leaving it off.
+test('each level is the one below it and what was cut between them, and comes to what it would from scratch', () => {
+  const stock = { kind: 'box', min: [-2, -2, 0], max: [42, 42, 11] };
+  const rough = generateToolpath({
+    type: 'adaptive', name: 'r', tool: BIG, mesh: block.mesh, stock,
+    params: { ...params, topZ: 11, bottomZ: 0, stepdown: 4, stepUp: 0.2, stepover: 0.2, stockToLeave: 0.2, tolerance: 0.01 },
+  });
+  const ball = { ...BIG, type: 'ball', number: 3 };
+  const round = generateToolpath({
+    type: 'waterline', name: 'w', tool: ball, mesh: block.mesh, stock,
+    params: { ...params, topZ: 10, bottomZ: 4, stepdown: 1, tolerance: 0.01 },
+  });
+  const before = [{ cl: rough, tool: BIG }, { cl: round, tool: ball }];
+  const levels = Array.from({ length: 23 }, (_, i) => i / 2);
+  const stack = clearedStack(before, levels, { tolerance: 0.01 });
+  assert.ok(stack.length > 15, `${stack.length} levels with something cleared`);
+  const area = (loops) => loops.reduce((sum, loop) => sum + loopArea(loop), 0);
+  for (const { z, loops } of stack) {
+    const scratch = clearedArea(before, z, { tolerance: 0.01 });
+    const apart = area(diffLoops(loops, scratch)) + area(diffLoops(scratch, loops));
+    assert.ok(apart < 0.15, `${apart.toFixed(3)}mm² apart at Z${z}, of ${area(scratch).toFixed(0)}`);
+  }
+});
+
+test('the ground is worked out by the engine from the programs ahead, where nobody handed it over', () => {
+  const first = run(BIG);
+  const byHand = run(SMALL, {
+    include: [], avoid: [], cleared: clearedStack([{ cl: first, tool: BIG }], [8, 6, 4, 10, block.floorZ], { tolerance: 0.05, stock: STOCK }),
+  });
+  const given = run(SMALL, { include: [], avoid: [], before: [{ cl: { moves: first.moves, count: first.count }, tool: BIG }] });
+  assert.ok(cutLength(given) < 0.5 * cutLength(run(SMALL)), 'it leaves out what is gone');
+  assert.close(cutLength(given), cutLength(byHand), 1, 'as it does when it is told where that is');
+});
+
 test('rest machining is never longer than not using it', () => {
   const first = run(BIG);
   const stack = clearedStack([{ cl: first, tool: BIG }], [10, 6, params.bottomZ]);
@@ -170,6 +204,27 @@ test('a pass repeated with rest machining on cuts next to nothing', () => {
   assert.ok(rest < plain * 0.25,
     `repeating a pass with rest machining on cut ${rest.toFixed(0)}mm `
     + `against ${plain.toFixed(0)}mm with it off — ${(100 * rest / plain).toFixed(0)}%`);
+});
+
+// "None fit a ⌀6mm tool, try a smaller cutter" sent somebody to buy one, and "the
+// keep-outs on the Regions tab" to a tab with nothing on it.
+test('a pass that finds its ground cleared says so, and not that its cutter is too large or kept out', () => {
+  for (const type of ['pocket', 'clear2d', 'adaptive']) {
+    const make = (regions, tool = BIG, mesh = block.mesh) => generateToolpath({
+      type, name: 'p', tool, mesh, stock: STOCK, params: { ...params, optimalLoad: 0.25, stepover: 0.4 }, regions,
+    });
+    const first = make(null);
+    const again = make({ include: [], avoid: [], before: [{ cl: { moves: first.moves, count: first.count }, tool: BIG }] });
+    const said = again.notes.filter((n) => n.level === 'warn').map((n) => n.text).join(' / ');
+    assert.ok(cutLength(again) < 0.02 * cutLength(first), `${type}: ${cutLength(again).toFixed(0)}mm`);
+    assert.ok(/the passes before it have already cleared all that/.test(said), `${type}: ${said}`);
+    assert.ok(!/smaller cutter|Regions tab/.test(said), `${type}: ${said}`);
+  }
+  // one that does not fit is too large whatever has been there before
+  const wide = { ...BIG, diameter: 26 };
+  const first = run(BIG);
+  const never = run(wide, { include: [], avoid: [], before: [{ cl: { moves: first.moves, count: first.count }, tool: BIG }] });
+  assert.ok(never.notes.some((n) => /none fit a ⌀26mm tool/.test(n.text)), never.notes.map((n) => n.text).join(' / '));
 });
 
 // The other half of the same change, and the half that costs a cutter rather

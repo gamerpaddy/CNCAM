@@ -331,6 +331,9 @@ function warnIfOverDepth(cl, tool, ap, what = 'this depth of cut') {
     + 'cutting edge). Reduce the stepdown, or the insert may break.');
 }
 
+/** The run-out a thread is content with, in pitches; what it asks for is a whole one. */
+const RUN_OUT_ENOUGH = 0.9;
+
 /** A recess narrower than this along the bar is a tessellation artefact. */
 const RECESS_MIN_DEPTH = 0.3;
 
@@ -1157,7 +1160,9 @@ export function grooveBites(width, blade, allowance = 0) {
   return { wallAllowance, cutWidth, inner, cuts, plunges: cuts + 1 };
 }
 
-export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
+export function generateTurnGroove({
+  mesh, tool, params, stock, fixtures, earlier = null,
+}) {
   const cl = startProgram(tool, params);
   const ctx = turningContext({ mesh, params, stock, tool, fixtures });
   const { bar, clearX, allowance } = ctx;
@@ -1172,11 +1177,12 @@ export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
     Number.isFinite(bar.zMax) ? bar.zMax : Infinity);
   const zLo = Math.min(ctx.zStart, zEnd);
   const width = zHi - zLo;
-  // Where the plunge starts: the bar for an outside groove, the bore for one
+  // Where the plunge starts: the metal over an outside groove, the bore for one
   // cut in a hole. Both are "the surface the blade meets first".
-  const from = internal
+  const beside = internal
     ? grooveBore(mesh, ctx, zLo, zHi)
     : Math.min(bar.radius, Math.max(radiusAtZ(ctx.profile, zHi), radiusAtZ(ctx.profile, zLo)));
+  const from = internal ? beside : Math.max(beside, metalOver(ctx, earlier, zLo, zHi));
   if (internal && !(from > 0)) {
     cl.warn(`there is no hole at Z${round(zLo)}–${round(zHi)} to cut an internal groove in — `
       + 'drill and bore it first, or untick "Inside a bore"');
@@ -1192,15 +1198,15 @@ export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
   // not a length of bar", and defaulting it to the whole part is a groove
   // nobody wants. The depth deserved the same answer and never got it.
   //
-  // It is measured off `from` — the surface the blade actually meets at this Z,
-  // which the strategy has just worked out — rather than off the stock, because
+  // It is measured off `beside` — the part's own surface at this Z, which the
+  // strategy has just worked out — rather than off the stock, because
   // a groove near the small end of a stepped shaft is cut into whatever is
   // there, not into the diameter the bar arrived as. Zero is still honoured
   // exactly as written, for anyone who does mean the centreline.
-  const defaultDepth = Math.min(2, Math.max(0.5, from * 0.2));
+  const defaultDepth = Math.min(2, Math.max(0.5, beside * 0.2));
   let floor = params.grooveRadius != null
     ? Math.max(0, params.grooveRadius)
-    : Math.max(0, internal ? from + defaultDepth : from - defaultDepth);
+    : Math.max(0, internal ? beside + defaultDepth : beside - defaultDepth);
   // …and no deeper than the blade stands out of its holder
   const stands = latheReachOf(tool);
   if (Math.abs(floor - from) > stands + 1e-6) {
@@ -1224,13 +1230,16 @@ export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
 
   const { wallAllowance, cutWidth, inner, cuts } = grooveBites(width, blade, allowance);
   const zHiCut = zHi - wallAllowance;
-  const centres = [];
-  for (let i = 0; i <= cuts; i++) {
-    centres.push(zHiCut - blade / 2 - (cuts === 0 ? 0 : (inner * i) / cuts));
-  }
-
   const peck = Math.max(0, params.peck ?? 0);
   const target = internal ? floor - allowance : floor + allowance;
+  let bites = [];
+  for (let i = 0; i <= cuts; i++) {
+    bites.push([zHiCut - blade / 2 - (cuts === 0 ? 0 : (inner * i) / cuts), target]);
+  }
+  // …unless it is a groove of the part's own whose sides are not square
+  const stairs = internal ? null
+    : bitesDownTheSides(ctx.profile, { zLo: zLo + wallAllowance, zHi: zHiCut, blade, floor, allowance, from });
+  if (stairs) bites = stairs.bites;
   // Leaving more than the groove is deep leaves the whole groove, and a plunge
   // "down" to a floor above the surface it starts from ran outward forever.
   if (allowance > 0 && !(internal ? target > from + 1e-6 : target < from - 1e-6)) {
@@ -1252,8 +1261,8 @@ export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
   // tall as the nose radius. Stepping the blade's face onto that wall at rapid
   // ran it 0.44mm into them. So it comes down the hole with the whole blade
   // still clear of the groove, and everything inside the groove's span is fed.
-  for (let i = 0; i < centres.length; i++) {
-    const z = centres[i];
+  for (let i = 0; i < bites.length; i++) {
+    const [z, to] = bites[i];
     if (i === 0 && internal) {
       safeToInternal(cl, safeX, Math.max(z, zHi + blade / 2 + RADIAL_GAP));
       cl.cut(safeX, 0, z, FEED.LEAD);
@@ -1266,20 +1275,206 @@ export function generateTurnGroove({ mesh, tool, params, stock, fixtures }) {
     } else {
       cl.rapid(off, 0, z);            // already at `off`; this is the step along
     }
-    plungeRadially(cl, { from, to: target, peck, internal, clear: from });
+    plungeRadially(cl, { from, to, peck, internal, clear: from });
     // out the way it came in, so the blade never drags along a wall
     cl.rapid(off, 0, z);
   }
-  if (centres.length > 0) cl.rapid(safeX, 0, centres[centres.length - 1]);
+  // …and the steps off the sides: down each of them to the middle of the floor, which
+  // is the one way a blade cuts that does not lean on the corner it is not cutting with
+  for (const side of stairs?.sides ?? []) {
+    cl.rapid(off, 0, side[0][0]);
+    for (const [z, r] of side) cl.cut(r, 0, z, FEED.PLUNGE);
+    cl.rapid(off, 0, side[side.length - 1][0]);
+  }
+  if (bites.length > 0) cl.rapid(safeX, 0, currentZ(cl));
 
-  cl.info(`${plural(centres.length, 'plunge')} of a ${blade}mm blade — a ${width.toFixed(2)}mm groove `
-    + `${depth.toFixed(2)}mm deep to ⌀${dia(floor)}`
+  if (stairs) {
+    cl.info('the sides of this groove are not square, so the blade steps down them and then follows '
+      + 'each of them to the floor');
+    if (stairs.left > 0) {
+      cl.warn(`a ${blade}mm blade does not go all the way down a groove this shape: up to ${round(stairs.left)}mm `
+        + `is left standing at Z${round(stairs.leftAt)}. A narrower blade gets further`);
+    }
+  }
+  cl.info(`${plural(bites.length, 'plunge')} of a ${blade}mm blade — a ${width.toFixed(2)}mm groove `
+    + `${(internal ? depth : beside - floor > 1e-6 ? beside - floor : depth).toFixed(2)}mm deep to ⌀${dia(floor)}`
     + (allowance > 0
       ? `, leaving ${allowance}mm on the floor${wallAllowance > 0 ? ' and both walls' : ''
       } (this pass cuts ${cutWidth.toFixed(2)}mm to ⌀${dia(internal ? target : target)})`
       : '')
     + (peck > 0 ? `, pecking ${peck}mm` : ''));
   return finishTurn(cl, ctx, tool, params.grooveInternal ? 'internal' : 'external');
+}
+
+/**
+ * How far out the metal stands over a stretch of the bar, by the time something is
+ * plunged into it.
+ *
+ * Turning comes in from the free end and cannot get behind what it has passed, so
+ * behind a head the bar is still the size of the head; and where nothing has turned
+ * the outside yet, it is the size it arrived. The blade used to start half a
+ * millimetre off the part's own surface whatever stood there, and stepped along the
+ * bar at rapid at that height: through a head in the one case and the skin of the bar
+ * in the other.
+ *
+ * @param earlier the enabled operations ahead of this one; null when the caller did
+ *   not say, and then the outside is taken to have been turned
+ */
+function metalOver({ profile, bar }, earlier, zLo, zHi) {
+  const { zMin, dz, r, samples } = profile;
+  let most = 0;
+  let where = 0;
+  for (let i = Math.max(0, Math.floor((zLo - zMin) / dz)); i < samples; i++) {
+    if (r[i] > most + 1e-6) { most = r[i]; where = i; }
+  }
+  if (Array.isArray(earlier)) {
+    const over = (op) => (op.type === 'turnRough' || op.type === 'turnFinish')
+      && !((op.params?.bottomZ ?? -Infinity) > zLo + 0.5) && !((op.params?.topZ ?? Infinity) < zHi - 0.5);
+    const turned = earlier.filter(over);
+    if (turned.length === 0) return bar.radius;
+    // Roughing gives every diameter a pass of its own, and a ridge has no diameter
+    // to give one to: what stands there is the pass above it
+    let from = where;
+    let to = where;
+    while (from > 0 && r[from - 1] > most - 0.02) from--;
+    while (to < samples - 1 && r[to + 1] > most - 0.02) to++;
+    const ridge = (to - from) * dz < 0.3 && !turned.some((op) => op.type === 'turnFinish');
+    most += Math.min(...turned.map((op) => Math.max(0, op.params?.stockToLeave ?? 0)));
+    if (ridge) most += Math.max(...turned.map((op) => op.params?.stepdown ?? 0));
+  }
+  return Math.min(bar.radius, most);
+}
+
+/**
+ * How far off a sloping side the steps the blade plunges down it may stand, mm: up
+ * from it or along the bar, whichever is less, so that a steep side takes as many
+ * plunges as it is wide and not as many as it is deep. The blade takes them off
+ * again on its way down the side itself.
+ */
+const STAIR = 0.8;
+
+/**
+ * The plunges for a groove whose sides are not square: each to the part under the
+ * blade there, and no deeper.
+ *
+ * A groove was a width and a floor, cut square whatever the part looked like between
+ * the two — so the V of a pulley and the ramp out of an undercut came off along with
+ * the metal over them. The part is asked instead, wherever the groove is the part's
+ * own: a floor deeper than anything the part has in this stretch is a groove that is
+ * not in the model, and is cut as it was typed.
+ *
+ * Each plunge goes where the most is still standing, and of the positions that leave
+ * no more than a stair there it takes the one that clears the most, until there is no
+ * more than a stair left anywhere the blade fits.
+ *
+ * @returns { bites: [z, radius][], sides: [z, radius][][], left, leftAt } — `sides`
+ *   the way down each side after them, `left` the most that is left standing where the
+ *   blade does not fit, 0 where it fits everywhere — or null when the groove is square
+ *   and needs none of this
+ */
+function bitesDownTheSides(profile, { zLo, zHi, blade, floor, allowance, from }) {
+  const { zMin, dz, r, samples } = profile;
+  // the walls themselves read a sample or two inside the groove
+  const lo = Math.max(0, Math.ceil((zLo - zMin) / dz) + 3);
+  const hi = Math.min(samples - 1, Math.floor((zHi - zMin) / dz) - 3);
+  if (hi - lo < 3) return null;
+  let least = Infinity;
+  let most = 0;
+  for (let i = lo; i <= hi; i++) { least = Math.min(least, r[i]); most = Math.max(most, r[i]); }
+  if (floor < least - 0.05 || most <= floor + 0.05) return null;
+
+  // what is near enough: a stair above the part, or a stair along the bar from it
+  const goal = new Float64Array(samples);
+  const near = Math.round(STAIR / dz);
+  for (let i = lo; i <= hi; i++) {
+    let beside = 0;
+    for (let k = Math.max(lo, i - near); k <= Math.min(hi, i + near); k++) beside = Math.max(beside, r[k]);
+    goal[i] = Math.max(floor, beside, r[i] + (r[i] > floor + 0.05 ? STAIR : 0)) + allowance;
+  }
+
+  // how deep the blade gets, centred on each sample: the highest of the part under it
+  const at = (i) => zMin + i * dz;
+  const half = Math.floor(blade / 2 / dz);
+  const first = Math.max(0, Math.ceil((zLo + blade / 2 - zMin) / dz - 1e-6));
+  const last = Math.min(samples - 1, Math.floor((zHi - blade / 2 - zMin) / dz + 1e-6));
+  if (last < first) return null;
+  const deep = new Float64Array(last - first + 1);
+  for (let c = first; c <= last; c++) {
+    let high = floor;
+    for (let i = Math.max(lo, c - half); i <= Math.min(hi, c + half); i++) high = Math.max(high, r[i]);
+    deep[c - first] = Math.min(from, high + allowance);
+  }
+
+  const cut = new Float64Array(samples).fill(from);
+  const beyond = new Uint8Array(samples);         // where no position of this blade gets any deeper
+  const bites = [];
+  for (let guard = 0; guard < 2000; guard++) {
+    let worst = -1;
+    let standing = 0.01;
+    for (let i = lo; i <= hi; i++) {
+      const over = cut[i] - goal[i];
+      if (!beyond[i] && over > standing) { standing = over; worst = i; }
+    }
+    if (worst < 0) break;
+    const from1 = Math.max(first, worst - half);
+    const to1 = Math.min(last, worst + half);
+    let deepest = Infinity;
+    for (let c = from1; c <= to1; c++) deepest = Math.min(deepest, deep[c - first]);
+    if (!(deepest < cut[worst] - 1e-3)) { beyond[worst] = 1; continue; }
+    // (no deeper than the blade can get there, where it cannot get within a stair)
+    const enough = Math.max(deepest, goal[worst]);
+    let best = -1;
+    let score = null;
+    for (let c = from1; c <= to1; c++) {
+      const d = deep[c - first];
+      if (d > enough + 1e-6) continue;
+      // Seven tenths of a blade is as much as is worth uncovering at once: two slots
+      // that only just meet leave a fin between them. Of as much, the deepest, and of
+      // as deep the one that laps further over what is cut.
+      const opens = uncovers(c);
+      const s = [-Math.min(opens, 0.7 * (2 * half + 1)), d, opens];
+      const k = score ? s.findIndex((v, n) => Math.abs(v - score[n]) > 1e-6) : 0;
+      if (best < 0 || (k >= 0 && s[k] < score[k])) { best = c; score = s; }
+    }
+    const to = deep[best - first];
+    bites.push([at(best), to]);
+    for (let i = best - half; i <= best + half; i++) if (i >= 0 && i < samples) cut[i] = Math.min(cut[i], to);
+  }
+  function uncovers(c) {
+    let n = 0;
+    for (let i = Math.max(lo, c - half); i <= Math.min(hi, c + half); i++) if (cut[i] > deep[c - first] + 1e-3) n++;
+    return n;
+  }
+  let left = 0;
+  let leftAt = 0;
+  for (let i = lo; i <= hi; i++) {
+    const over = cut[i] - Math.max(floor, r[i]) - allowance;
+    if (cut[i] > goal[i] + 0.05 && over > left) { left = over; leftAt = at(i); }
+  }
+  // The deepest first, in the solid; then out from it, each with one side of the blade
+  // in the slot the one before it opened
+  const start = bites.reduce((a, b) => (b[1] < a[1] - 1e-6 ? b : a))[0];
+  const side = (sign) => bites.filter(([z]) => Math.sign(z - start) === sign).sort((a, b) => sign * (a[0] - b[0]));
+
+  // The way down the sides is how deep the blade gets, all the way along: from each end
+  // to the middle of the deepest of it
+  let least1 = Infinity;
+  for (const d of deep) least1 = Math.min(least1, d);
+  let from2 = -1;
+  let to2 = -1;
+  deep.forEach((d, k) => { if (d <= least1 + 1e-3) { if (from2 < 0) from2 = k; to2 = k; } });
+  const middle = Math.round((from2 + to2) / 2);
+  const along = (a, b) => {
+    const step = a < b ? 1 : -1;
+    const path = [];
+    for (let k = a; k !== b + step; k += step) path.push([at(first + k), deep[k]]);
+    return path;
+  };
+  const sides = [along(deep.length - 1, middle), along(0, middle)]
+    .filter((path) => path.some(([, d]) => d > least1 + 0.02));
+  return {
+    bites: [...bites.filter(([z]) => z === start), ...side(1), ...side(-1)], sides, left, leftAt,
+  };
 }
 
 /**
@@ -1782,7 +1977,8 @@ export function generateTurnThread({ mesh, tool, params, stock, fixtures }) {
         ? `, ${round(short)}mm short of the end of the thread`
         : `, ${round(-short)}mm past the thread where ${round(lead * 0.5)}mm was wanted`)
       + '. Grip less of the bar, or shorten the thread.');
-  } else if (!runOut.clear) {
+  } else if (!runOut.clear && (leftHand ? to - zHi : zLo - to) < pitch * RUN_OUT_ENOUGH) {
+    // (hundredths short of a pitch is a relief that was drawn for this thread)
     cl.warn(`no run-out space: ${obstacleText(runOut.hit, internal)}, `
       + `${internal ? 'inside' : 'proud of'} the thread's own ⌀${dia(major)}, so `
       + `the pass stops at Z${round(to)} against it. Cut a relief groove at the `
@@ -2111,7 +2307,11 @@ export function generateTurnBore({
   }
 
   const finishR = Math.max(0, target - allowance);
-  if (!(finishR > pilot + 1e-6)) {
+  // The pass that takes the allowance back off, along the bore's own profile —
+  // see `cutAlongBore`. It has work wherever the part is wider than the pilot,
+  // which includes a hole drilled so close to size that no level fits between.
+  const finishing = Math.max(0, Math.round(params.finishPasses ?? 0));
+  if (!(finishR > pilot + 1e-6) && !(finishing > 0 && target > pilot + 1e-6)) {
     // Where the pilot was guessed, saying "the hole is already ⌀16" states as
     // fact the very thing that was assumed. Say what was assumed instead.
     cl.warn(known > 0
@@ -2137,14 +2337,40 @@ export function generateTurnBore({
   let passes = 0;
   // the widest pass that cut anything, which is what the hole is now
   let reached = pilot;
-  const levels = roughLevels(bore, {
+  // A hole that goes through is bored through. The nose used to stop with its
+  // front at the part's last face, which is a nose radius of its round short of
+  // cutting that face's edge to size: a ring as thick as everything that had been
+  // bored, on the far end of every through bore, for the parting blade to leave on.
+  const past = throughBore(bore, { zStop, nose, bar, drilled, side: chuckBlocks(ctx, 'internal') });
+  if (past.short > 0) {
+    cl.warn(`the hole goes through, but it is drilled to full size only as far as `
+      + `Z${round(drilled.full)}, so the bar stops at the part's last face and leaves a ring there `
+      + `up to ${round(nose)}mm long — drill ${round(past.short)}mm deeper to bore it through`);
+  }
+  const levels = finishR > pilot + 1e-6 ? roughLevels(bore, {
     barRadius: pilot, finishR, step, allowance, zLo: zStop, zHi, internal: true,
-  });
+  }) : [];
   for (const at of levels) {
-    if (cutOneBorePass(cl, { bore, at, zHi, zLo: zStop, allowance, nose, safeX, state })) {
+    if (cutOneBorePass(cl, {
+      bore, at, zHi, zLo: zStop, allowance, nose, safeX, state,
+      end: past.end, finishing: finishing > 0,
+    })) {
       passes++;
       reached = Math.max(reached, at);
     }
+  }
+  const roughed = passes;
+  let finished = 0;
+  if (finishing > 0) {
+    const wall = boreWall(bore, { zHi, zLo: zStop, pilot });
+    for (let i = 0; i < finishing; i++) {
+      if (!cutAlongBore(cl, {
+        wall, zHi, zLo: zStop, nose, safeX, state, end: past.end, tolerance: params.tolerance,
+      })) break;
+      finished++;
+      passes++;
+    }
+    if (finished > 0) for (const [, radius] of wall) reached = Math.max(reached, radius);
   }
   if (state.started) {
     cl.rapid(state.r, 0, zHi + nose);   // out along the hole, then in to safety
@@ -2158,8 +2384,12 @@ export function generateTurnBore({
   // What the passes reached, not what the profile's widest point asked for: a
   // groove in the wall is the widest point of a grooved bore and no boring pass
   // gets to it, so "to ⌀22.60" was said of a hole bored to ⌀19.60.
-  cl.info(`${pluralEs(passes, 'boring pass')} from ⌀${dia(pilot)} to ⌀${dia(reached)}`
-    + (allowance > 0 ? `, leaving ${allowance}mm on` : ''));
+  cl.info(roughed > 0
+    ? `${pluralEs(roughed, 'boring pass')} from ⌀${dia(pilot)} to ⌀${dia(reached)}`
+      + (finished > 0
+        ? `, the last ${allowance > 0 ? `${allowance}mm` : 'of it'} in ${pluralEs(finished, 'finishing pass')} along the bore`
+        : allowance > 0 ? `, leaving ${allowance}mm on` : '')
+    : `${pluralEs(finished, 'finishing pass')} along the bore, from ⌀${dia(pilot)} to ⌀${dia(reached)}`);
   for (const recess of hiddenBoreRecesses(bore, zStop, zHi)) {
     if (recess.depth <= allowance + 0.1) continue;
     cl.info(`⌀${dia(recess.radius)} at Z${recess.z.toFixed(2)} is not bored — it is `
@@ -2209,8 +2439,9 @@ function hiddenBoreRecesses(bore, zLo, zHi) {
 
 /**
  * The hole the drills before this operation made, where it reaches into
- * [zLo, zHi]: the widest of them, and how far down it is still that wide — or
- * null when none of them reaches this far, or nothing says what came before.
+ * [zLo, zHi]: the widest of them, and how far down it is still that wide, held to
+ * the range (`bottom`) and as drilled (`full`) — or null when none of them reaches
+ * this far, or nothing says what came before.
  *
  * @param earlier [{ type, tool, params }] — the enabled operations ahead of this
  *   one in its setup, in order; null when the caller did not say
@@ -2229,7 +2460,7 @@ function drilledHole(earlier, zLo, zHi) {
     const full = bottom + tipLengthOf(t);
     if (!best || radius > best.radius + 1e-9
       || (Math.abs(radius - best.radius) <= 1e-9 && full < best.bottom)) {
-      best = { radius, bottom: Math.max(full, zLo) };
+      best = { radius, bottom: Math.max(full, zLo), full };
     }
   }
   return best;
@@ -2256,16 +2487,23 @@ function boreTargetRadius(bore, zLo, zHi) {
  * One constant-radius boring pass: in along the hole until the wall closes in
  * on the tool, then out.
  */
-function cutOneBorePass(cl, { bore, at, zHi, zLo, allowance, nose, safeX, state }) {
+function cutOneBorePass(cl, {
+  bore, at, zHi, zLo, allowance, nose, safeX, state, end = null, finishing = false,
+}) {
   const { zMin, dz, r, samples } = bore;
   // walk from the mouth inward and stop where the bore is no longer big enough
   let stopZ = zHi;
+  let stopped = false;
   for (let i = samples - 1; i >= 0; i--) {
     const z = zMin + i * dz;
     if (z > zHi + 1e-9 || z < zLo - 1e-9) continue;
-    if (r[i] === 0 || r[i] - allowance < at - 1e-9) break;
+    if (r[i] === 0 || r[i] - allowance < at - 1e-9) { stopped = true; break; }
     stopZ = z;
   }
+  // The shoulder that stopped it is a finished surface too, and the finishing
+  // pass that comes down its face needs the same allowance there as on the wall.
+  if (finishing && stopped) stopZ += allowance;
+  const stopC = !stopped && end !== null ? end : stopZ + nose;
   if (!(zHi > stopZ + 1e-6)) return false;
 
   // the nose centre sits a radius *inside* the wall this pass leaves
@@ -2289,13 +2527,117 @@ function cutOneBorePass(cl, { bore, at, zHi, zLo, allowance, nose, safeX, state 
     cl.rapid(state.r, 0, startZ);
     cl.cut(centre, 0, startZ, FEED.PLUNGE);
   }
-  cl.cut(centre, 0, stopZ + nose);
+  cl.cut(centre, 0, stopC);
   // come off the wall before travelling back out of the hole
-  cl.rapid(centre - 0.3, 0, stopZ + nose);
+  cl.rapid(centre - 0.3, 0, stopC);
 
   state.started = true;
   state.r = centre - 0.3;
-  state.z = stopZ + nose;
+  state.z = stopC;
+  return true;
+}
+
+/** How far the nose centre goes past the far face of a bore that is open there, mm. */
+const BORE_OVERRUN = 0.1;
+
+/**
+ * Where a pass down a bore that goes right through ends: with the nose centre
+ * just past the part's last face, so that the wall is at size all the way to it.
+ *
+ * Only where there is nothing in front of the bar when it gets there — a tube, a
+ * hole of the part's own, or one drilled far enough that the drill's point is out
+ * of the way — and only where the chuck does not hold the part by this bore.
+ *
+ * @returns { end, short } — `end` the Z for the nose centre, null where the pass
+ *   ends as any other; `short` how much deeper the drill would have had to go
+ */
+function throughBore(bore, { zStop, nose, bar, drilled, side }) {
+  const none = { end: null, short: 0 };
+  // the last sample or two is the end face itself
+  const open = bore.r[0] > 0 || bore.r[1] > 0 || bore.r[2] > 0;
+  if (side || !open || zStop > bore.zMin + 1e-6) return none;
+  const end = bore.zMin - BORE_OVERRUN;
+  const short = drilled && !(bar.innerRadius > 0) ? drilled.full - (end - nose) : 0;
+  return short > 1e-6 ? { end: null, short } : { end, short: 0 };
+}
+
+/**
+ * The bore's wall as a bar going in from the mouth can follow it: [[z, r], …]
+ * from the mouth inward, ending on the face of the shoulder or the floor where the
+ * hole is down to the pilot, or where the range ends.
+ *
+ * Never wider than what is in front of it. A groove in the wall is behind the
+ * narrower bore between it and the mouth, and a bar led into it at the bore's
+ * own radius would be cutting with its back; it is crossed level, and what is
+ * left is said by `hiddenBoreRecesses`.
+ */
+function boreWall(bore, { zHi, zLo, pilot }) {
+  const out = [];
+  let narrowest = Infinity;
+  let solid = 0;
+  for (const [z, radius] of profileRange(bore, zLo, zHi).reverse()) {
+    if (!(radius > 1e-6)) {
+      // the end face reads as solid, and so does the sample beside it; more than that
+      // is a hole that opens somewhere else, and not one a bar gets to from here
+      if (out.length === 0 && ++solid <= 3) continue;
+      if (out.length) out.push([z, pilot]);   // a flat floor, faced in as far as the drill opened it
+      break;
+    }
+    narrowest = Math.min(narrowest, radius);
+    if (narrowest <= pilot + 1e-3) {
+      if (out.length) out.push([z, pilot]);
+      break;
+    }
+    out.push([z, narrowest]);
+  }
+  return out;
+}
+
+/**
+ * One finishing pass along the bore: in down the wall at finished size, and in
+ * toward the axis along the face of whatever shoulder ends it.
+ *
+ * The passes before this are parallel to the axis, at one radius each. They
+ * leave the allowance on a straight wall and a staircase on a taper or in a
+ * corner radius, and nothing took either off: the operation called itself done at
+ * 0.2mm under size on every bore it cut, with no other operation on the lathe
+ * that goes inside a hole.
+ *
+ * The CL names the nose's centre, which rolls along the inside of the wall: the
+ * outside of a shaft turned inside out, so it is that calculation with the radii
+ * negated.
+ *
+ * @returns whether it cut anything
+ */
+function cutAlongBore(cl, {
+  wall, zHi, zLo, nose, safeX, state, end = null, tolerance,
+}) {
+  if (wall.length < 2) return false;
+  // the front of the nose stops where the range does, unless the hole is open there
+  const path = inFrontOf(offsetProfile(wall.map(([z, r]) => [z, -r]), nose, Math.max(1e-3, tolerance ?? 0.01)),
+    end ?? zLo + nose).map(([z, r]) => [z, -r]);
+  if (path.length < 2) return false;
+  if (end !== null && path[path.length - 1][0] > end + 1e-9 && wall[wall.length - 1][0] < end + BORE_OVERRUN + 0.05) {
+    path.push([end, path[path.length - 1][1]]);
+  }
+  const startZ = zHi + nose;
+  const first = path[0][1];
+  if (!(first > 0)) return false;
+  if (!state.started) {
+    safeToInternal(cl, safeX, startZ);
+    const entry = Math.min(first - RADIAL_GAP, state.open - nose);
+    if (entry > safeX + 1e-9) cl.rapid(entry, 0, startZ);
+  } else {
+    cl.rapid(state.r, 0, startZ);
+  }
+  cl.cut(first, 0, startZ, FEED.PLUNGE);
+  for (const [z, r] of path) cl.cut(Math.max(0, r), 0, Math.min(z, startZ));
+  // off the wall and off the face it ended on, before travelling back out
+  const [endZ, endR] = path[path.length - 1];
+  state.started = true;
+  state.r = Math.max(0, endR - 0.3);
+  state.z = Math.min(startZ, endZ + 0.3);
+  cl.rapid(state.r, 0, state.z);
   return true;
 }
 

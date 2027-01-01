@@ -339,7 +339,7 @@ export function toolFromPreset(preset, number = 1) {
   const lathe = machineForType(type) === 'turn';
   // an ISO code in the preset is the authority on the geometry it encodes
   const fromCode = merged.insertCode ? parseInsertCode(merged.insertCode) : null;
-  const shankDiameter = shankFor(merged.diameter);
+  const shankDiameter = shankFor(merged.diameter, type, merged.tipAngle);
   return {
     id: uid('tool'),
     number,
@@ -391,12 +391,26 @@ export function toolFromPreset(preset, number = 1) {
   };
 }
 
-/** Nearest common collet size at or above the cutter diameter. */
-export function shankFor(diameter) {
+/**
+ * What a cutter of this size is held by: the nearest common collet size at or above its
+ * diameter. A drill and a spot drill are held by their own diameter, as they come: with a
+ * ⌀6 shank on a ⌀5 one, the shank was in the wall beside every hole next to a step. (A
+ * centre drill is a point on a body that is wider than it.)
+ */
+export function shankFor(diameter, type = 'flat', tipAngle = 0) {
+  if (type === 'drill' || (type === 'spot' && !(tipAngle > 0 && tipAngle < 75))) return diameter;
   for (const size of [3, 4, 6, 8, 10, 12, 16, 20]) {
     if (diameter <= size) return size;
   }
   return diameter;
+}
+
+/** What is left behind the flutes of a cutter that is ground away there, as a share of its diameter. */
+const NECK = 0.95;
+
+/** A neck of this length, as the stack of cylinders a shank starts with: none for a length of 0. */
+export function neckOf(diameter, length) {
+  return length > 0 ? [{ diameter: Math.round(NECK * diameter * 100) / 100, length }] : [];
 }
 
 /** Which machine a cutter family belongs to. */
@@ -528,10 +542,16 @@ export function coarsePitch(diameter) {
  *
  * @param workDiameter for lathe tools, the diameter of the bar being cut, which
  *   is what sets the surface speed. Ignored for milling.
+ * @param noseRadius for a turning insert, what its feed goes by: a big nose stands
+ *   a coarse feed and leaves it smooth, a small one does neither. A quarter of it a
+ *   turn is what the library's own roughers and finishers run at. Without it the
+ *   feed is the table's one figure for them all.
+ * @param machine the machine the cutter goes in, when there is one: a suggestion
+ *   is never for a speed its spindle does not have — see fitToMachine.
  */
 export function suggestCutting({
   type = 'flat', diameter = 6, flutes, tipAngle = 0, workDiameter = 30, pitch = 0,
-  material, radialEngagement,
+  material, radialEngagement, machine, noseRadius = 0,
 }) {
   // A spot drill is its own family now, but projects saved before it was still
   // hold theirs as short, blunt drills — and those are spot drills whatever
@@ -562,9 +582,10 @@ export function suggestCutting({
     // offering to break the tap.
     ? Math.round(rpm * (pitch > 0 ? pitch : coarsePitch(diameter)))
     : lathe
-      ? clampRound(rpm * spec.fz, 10, 600, 5)
+      ? clampRound(rpm * (family === 'turning' && noseRadius > 0
+        ? Math.min(0.3, Math.max(0.05, noseRadius / 4)) : spec.fz), 10, 600, 5)
       : clampRound(rpm * teeth * spec.fz * chipFactor * thinning * diameter, 20, 6000, 10);
-  return {
+  const suggestion = {
     flutes: teeth,
     fluteLength: Math.round(defaultFluteLength(type, diameter, tipAngle) * 10) / 10,
     spindleRpm: rpm,
@@ -578,8 +599,60 @@ export function suggestCutting({
     // a wizard-built drill came out slow.
     feedPlunge: PLUNGE_IS_THE_CUT.has(family) ? feedCut
       : Math.max(10, Math.round((feedCut * (lathe ? 0.8 : 0.35)) / 5) * 5),
-    shank: [{ diameter: shankFor(diameter), length: Math.max(25, diameter * 4) }],
+    shank: [{ diameter: shankFor(diameter, type, tipAngle), length: Math.max(25, diameter * 4) }],
     holder: [{ diameter: Math.max(25, diameter * 2.5), length: 50 }],
+  };
+  return { ...suggestion, ...fitToMachine({ type: family, pitch: pitch > 0 ? pitch : coarsePitch(diameter), ...suggestion }, machine) };
+}
+
+/**
+ * A cutter's speed and feeds brought inside what a machine can do, with the chip
+ * kept as it was.
+ *
+ * A spindle asked for 12200 rpm that tops out at 8000 turns at 8000, and the
+ * control says nothing. The feed worked out for 12200 goes on as programmed, so
+ * every tooth takes half as much again as it was meant to — on the smallest
+ * cutters in the drawer, which are the ones asked for the speed in the first
+ * place. So the feeds come down with the spindle.
+ *
+ * The same the other way round: an axis asked for more feed than it is allowed
+ * does not reach it, and the teeth rub at a speed chosen for a chip they are not
+ * getting. The spindle comes down with the feed, no further than it will turn.
+ *
+ * @param cutting { spindleRpm, feedCut, feedPlunge, type, pitch } — a tool, or
+ *   what an operation runs one at (engine/cutting.js effectiveCutting)
+ * @returns { spindleRpm, feedCut, feedPlunge }, or null when it fits as it is
+ */
+export function fitToMachine(cutting, machine) {
+  const rpm = cutting?.spindleRpm;
+  const feed = cutting?.feedCut;
+  if (!machine || !(rpm > 0) || !(feed > 0)) return null;
+  const most = machine.spindleMax > 0 ? machine.spindleMax : Infinity;
+  const least = machine.spindleMin > 0 ? machine.spindleMin : 0;
+  const fastest = machine.maxFeed > 0 ? machine.maxFeed : Infinity;
+  const plunge = cutting.feedPlunge > 0 ? cutting.feedPlunge : 0;
+
+  let scale = Math.min(1, most / rpm);
+  const overFeed = Math.min(1, fastest / (Math.max(feed, plunge) * scale));
+  const tapping = cutting.type === 'tap';
+  // a tap's feed is its pitch, so both come down together or the thread is torn
+  let speed = rpm * scale;
+  if (overFeed < 1) speed = tapping ? speed * overFeed : Math.max(speed * overFeed, Math.min(speed, least));
+  scale *= overFeed;
+  if (scale > 1 - 1e-9) return null;
+
+  // down, never up: rounding is not a reason to ask for more than the limit
+  const round = (v, step) => Math.max(1, Math.floor(v / step + 1e-9) * step);
+  const spindleRpm = round(speed, speed < most * (1 - 1e-9) && speed >= 1000 ? 10 : 1);
+  if (tapping && cutting.pitch > 0) {
+    const turning = Math.floor(spindleRpm * cutting.pitch);
+    return { spindleRpm, feedCut: turning, feedPlunge: turning };
+  }
+  const fine = (v) => round(v, v >= 200 ? 10 : v >= 20 ? 5 : 1);
+  return {
+    spindleRpm,
+    feedCut: fine(feed * scale),
+    feedPlunge: plunge > 0 ? fine(plunge * scale) : cutting.feedPlunge,
   };
 }
 
@@ -847,7 +920,8 @@ export function suggestName(tool) {
         ? `⌀${d} bar · ${stem}${hand}`
         : `${stem}${hand}`;
     }
-    case 'parting': return `${trim(tool.bladeWidth || tool.diameter)}mm parting blade`;
+    // …and one with a smallest bore goes down a hole, which is another drawer
+    case 'parting': return `${trim(tool.bladeWidth || tool.diameter)}mm ${tool.minBore > 0 ? 'internal grooving' : 'parting blade'}`;
     case 'threading': return `${trim(tool.bladeWidth || 1.5)}mm threading tool`;
     default: return `${d}mm flat ${tool.flutes ?? 2}FL`;
   }

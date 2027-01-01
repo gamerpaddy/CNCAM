@@ -261,7 +261,7 @@ export function renderTree(container, doc, app = {}) {
         nodes.push(operationRow(doc, setup, op, app));
       }
 
-      nodes.push(addRow(setup, app));
+      nodes.push(addRow(doc, setup, app));
     }
   }
 
@@ -279,9 +279,18 @@ export function renderTree(container, doc, app = {}) {
  * tree. Side by side, so a setup ends in one line of affordances rather than
  * two more rows that look like items in it.
  */
-function addRow(setup, app) {
+function addRow(doc, setup, app) {
   const turning = (setup.mode ?? 'mill') === 'turn';
+  // Offered in the open while the setup is empty, which is when it saves the most;
+  // after that it is on the setup's menu.
+  const propose = setup.operations.length === 0 && doc.project.models.length > 0;
   return el('div', { class: 'tree-add-row' }, [
+    ...(propose ? [el('button', {
+      type: 'button',
+      class: 'tree-add-op primary',
+      title: `Reads ${partIsReadFor(turning)}, and offers the operations for them`,
+      onclick: () => app.actions?.proposeOperations(setup),
+    }, [icon('wand', 13), 'Propose…'])] : []),
     el('button', {
       type: 'button',
       class: 'tree-add-op',
@@ -861,6 +870,11 @@ function menuForTool(doc, tool, app) {
   ];
 }
 
+/** What proposing looks for, for the machine the part is on. */
+const partIsReadFor = (turning) => (turning
+  ? 'the end, the outside, the hole and the grooves'
+  : 'the holes, pockets, slopes, top and outline');
+
 function menuForSetup(doc, setup, app) {
   const turning = (setup.mode ?? 'mill') === 'turn';
   return [
@@ -877,7 +891,7 @@ function menuForSetup(doc, setup, app) {
     },
     {
       label: 'Propose operations from the part…',
-      hint: 'Reads the holes, pockets, top and outline, and offers the operations for them',
+      hint: `Reads ${partIsReadFor(turning)}, and offers the operations for them`,
       onclick: () => app?.actions?.proposeOperations(setup),
     },
     {

@@ -2,11 +2,13 @@
 // thread (tests) and inside job-worker.js (app).
 
 import {
-  CLBuilder, MOVE_STRIDE, OP, FEED, eachMove, syncTrack, rapidRates, rapidSeconds, feedRate,
-  descentOf,
+  CLBuilder, OP, FEED, eachMove,
 } from './cl.js';
+import { estimateSeconds, TYPICAL_MACHINE } from './motion.js';
 import { fixtureTop } from './fixtures.js';
 import { clampParams, nonNumeric } from './param-limits.js';
+import { capHoles, LEAVES_DRILLED } from './hole-caps.js';
+import { billetTopAfter, clearedFor } from './rest.js';
 import { generateCommand } from './strategies/command.js';
 import { generateFace } from './strategies/face.js';
 import { generateContour } from './strategies/contour.js';
@@ -29,6 +31,10 @@ import {
   generateTurnFace, generateTurnRough, generateTurnFinish, generateTurnPart,
   generateTurnGroove, generateTurnThread, generateTurnDrill, generateTurnBore,
 } from './strategies/turning.js';
+
+// The clock itself is engine/motion.js; it is asked for here with everything else
+// a finished toolpath can be asked.
+export { estimateSeconds };
 
 const strategies = {
   // Not a strategy at all — a block of G-code you typed, placed in the running
@@ -137,7 +143,7 @@ export const OP_LABELS = {
   turnFinish: 'Finish turn',
   turnGroove: 'Groove',
   turnThread: 'Thread',
-  turnDrill: 'Centre drill',
+  turnDrill: 'Drill on the axis',
   turnBore: 'Bore',
   turnPart: 'Part off',
 };
@@ -196,10 +202,29 @@ function standingAboveTopZ(args) {
  *   turnBore   starts from the hole the drill ahead of it made
  *   turnFinish comes in from clear air unless the end of the bar has been faced
  *              back to where it starts (see turning.js barEndAfter)
+ *   turnGroove plunges from the bar where nothing has turned the outside yet, and
+ *              from the part's own surface where something has (see metalOver)
+ *   contour2d  takes only the allowance off a wall the roughing ahead of it reached,
+ *              in as few laps as the flutes allow (see contour.js roughedSkin)
  *   waterline, parallel3d, finish5   enter and link clear of the steps a roughing
  *              pass ahead of them leaves (see heights.js clearOfRoughing)
+ *   spot       goes down into a counterbore once something has cut it (see holes.js)
  */
-export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'waterline', 'parallel3d', 'finish5', 'pencil', 'scallop']);
+export const READS_EARLIER = new Set(['turnBore', 'turnFinish', 'turnGroove', 'contour2d', 'waterline', 'parallel3d',
+  'finish5', 'pencil', 'scallop', 'spot']);
+/** …and what it looks for among them, for one that does not mind the rest. */
+const READS_ONLY = {
+  contour2d: new Set(['adaptive', 'clear2d']),
+  spot: new Set(['adaptive', 'clear2d', 'pocket', 'bore', 'drill']),
+};
+
+/**
+ * Whether the path of a strategy depends on an operation of type `previous` ahead of
+ * it: whether that is part of its fingerprint, and whether the two may change places.
+ */
+export function readsEarlier(type, previous) {
+  return READS_EARLIER.has(type) && (READS_ONLY[type]?.has(previous) ?? true);
+}
 
 /**
  * The strategies whose Top Z is simply "where the cut starts" — as opposed to a
@@ -244,6 +269,18 @@ function clampTopToStock(args) {
 }
 
 /**
+ * The billet as the facing passes ahead left it, for an operation that is handed them.
+ *
+ * @returns { args, faced } — `faced` how far they took the top of it down, in mm
+ */
+function onFacedBillet(args) {
+  const top = args.stock?.max?.[2];
+  const now = billetTopAfter(args.stock, args.faced);
+  if (!(now < top)) return { args, faced: 0 };
+  return { args: { ...args, stock: { ...args.stock, max: [args.stock.max[0], args.stock.max[1], now] } }, faced: top - now };
+}
+
+/**
  * The strategies that come down onto Top Z at rapid, and so have to be told
  * where the metal over it really stands.
  *
@@ -268,6 +305,12 @@ const ENTERS_AT_STOCK_TOP = new Set(['pocket', 'clear2d', 'adaptive', 'slot']);
 const FINISHING_3D = new Set(['waterline', 'parallel3d', 'pencil', 'scallop', 'finish5']);
 const ROUGHS_BEFORE_FINISHING = new Set(['clear2d', 'adaptive', 'pocket']);
 
+/** Whether this is a finishing pass with nothing ahead of it that clears the billet. */
+function finishesUnroughed({ type, earlier }) {
+  return FINISHING_3D.has(type) && Array.isArray(earlier)
+    && !earlier.some((op) => ROUGHS_BEFORE_FINISHING.has(op.type));
+}
+
 /**
  * `params` with `entryTopZ` set, for a strategy that enters through the top of
  * the billet.
@@ -277,8 +320,8 @@ const ROUGHS_BEFORE_FINISHING = new Set(['clear2d', 'adaptive', 'pocket']);
 function enterThroughStockTop(args) {
   const top = args.stock?.max?.[2];
   const { topZ, bottomZ } = args.params ?? {};
-  if (!ENTERS_AT_STOCK_TOP.has(args.type) || !Number.isFinite(top) || !Number.isFinite(topZ)
-    || !(top > topZ + 0.05) || !(bottomZ < topZ)) {
+  if (!(ENTERS_AT_STOCK_TOP.has(args.type) || finishesUnroughed(args)) || !Number.isFinite(top)
+    || !Number.isFinite(topZ) || !(top > topZ + 0.05) || !(bottomZ < topZ)) {
     return { args, above: 0 };
   }
   return { args: { ...args, params: { ...args.params, entryTopZ: top } }, above: top - topZ };
@@ -349,7 +392,10 @@ function unreadableSetting({ type, params, tool }) {
 }
 
 /**
- * @param args { type, params, tool, stock, mesh?, fixtures? }
+ * @param args { type, params, tool, stock, mesh?, fixtures?, regions?, earlier?, faced? } —
+ *   `earlier` the settings of the operations ahead (READS_EARLIER), `regions.before` the
+ *   programs of the ones whose ground this one leaves out (rest.js deductedBefore) and
+ *   `faced` the facing ones among them (rest.js facedBefore), `[{ cl, tool }]`
  * @returns finished CL program { version, moves, count, events }
  */
 export function generateToolpath(given) {
@@ -415,8 +461,10 @@ export function generateToolpath(given) {
   // so. See engine/param-limits.js.
   const { params: held, notes: heldNotes } = clampParams(args.params, args.type);
   if (held !== args.params) args = { ...args, params: held };
-  const { args: lowerClamped, lowered } = clampTopToStock(clampSafeArgs(args));
-  const { args: clamped, above } = enterThroughStockTop(lowerClamped);
+  const { args: onBillet, faced } = onFacedBillet(args);
+  const { args: lowerClamped, lowered } = clampTopToStock(clampSafeArgs(onBillet));
+  const { args: entered, above } = enterThroughStockTop(lowerClamped);
+  const clamped = withClearedGround(entered);
   // A cut that ends above where it starts has no depth to take. The panel keeps
   // Bottom Z under Top Z, so this only meets a file that was edited by hand —
   // and the strategies read it as a cut *at* Bottom Z, so a Bottom Z of 1e9 was
@@ -427,11 +475,12 @@ export function generateToolpath(given) {
       + 'there is no depth to cut');
     return cl.finish();
   }
-  const cl = generate(clamped);
+  const drilled = LEAVES_DRILLED.has(clamped.type) ? clamped.params.drilledUpTo : 0;
+  const cl = generate(drilled > 0 ? { ...clamped, mesh: capHoles(clamped.mesh, drilled) } : clamped);
   if (heldNotes.length) {
     cl.notes = [...(cl.notes ?? []), ...heldNotes.map((text) => ({ level: 'warn', text }))];
   }
-  const below = ENTERS_AT_STOCK_TOP.has(clamped.type) ? 0 : standingAboveTopZ(clamped);
+  const below = above > 0 ? 0 : standingAboveTopZ(clamped);
   if (below > 0.05 && cl.count > 0) {
     const mm = (v) => Math.round(v * 1000) / 1000;
     cl.notes = [...(cl.notes ?? []), {
@@ -442,14 +491,12 @@ export function generateToolpath(given) {
         + 'operation before this one, or the tool rapids into it',
     }];
   }
-  if (FINISHING_3D.has(clamped.type) && Array.isArray(clamped.earlier) && cl.count > 0
-    && !clamped.earlier.some((op) => ROUGHS_BEFORE_FINISHING.has(op.type))) {
+  if (finishesUnroughed(clamped) && cl.count > 0) {
     cl.notes = [...(cl.notes ?? []), {
       level: 'warn',
-      text: 'Nothing before this pass clears the billet off the part, and a finishing pass '
-        + 'enters and links as though only the allowance of a roughing pass stood round the '
-        + 'part — so it rapids into the stock. Rough the part first (Z-level or adaptive '
-        + 'clearing), or accept that this cuts the billet itself.',
+      text: 'Nothing before this pass clears the billet off the part, so this one takes all of it, '
+        + 'as deep as it stands and across the whole width of the cutter wherever it is met. Rough '
+        + 'the part first (Z-level or adaptive clearing), or accept that this cuts the billet itself.',
     }];
   }
   if (above > 0.05 && cl.count > 0) {
@@ -464,14 +511,24 @@ export function generateToolpath(given) {
     }];
   }
   if (lowered > 0.001) {
+    const mm = (v) => Math.round(v * 1000) / 1000;
     cl.notes = [...(cl.notes ?? []), {
       level: 'info',
-      text: `Top Z is ${Math.round(lowered * 1000) / 1000}mm above the billet, so the cut `
-        + `starts at its top, Z${Math.round(clamped.params.topZ * 1000) / 1000}, rather than `
-        + 'feeding through air',
+      text: faced > 0
+        ? `The cut starts at Z${mm(clamped.params.topZ)}, where the facing ahead of it leaves the billet, `
+          + `and not at Top Z, ${mm(lowered)}mm above that`
+        : `Top Z is ${mm(lowered)}mm above the billet, so the cut starts at its top, `
+          + `Z${mm(clamped.params.topZ)}, rather than feeding through air`,
     }];
   }
   return cl;
+}
+
+/** What the programs handed over in `regions.before` cleared, worked out for where this one cuts. */
+function withClearedGround(args) {
+  const { regions } = args;
+  if (!regions?.before?.length) return args;
+  return { ...args, regions: { ...regions, cleared: [...(regions.cleared ?? []), ...clearedFor(args, regions.before)] } };
 }
 
 /**
@@ -482,7 +539,7 @@ export function generateToolpath(given) {
  * viewport. Cut distance separates "no passes at all" from "passes that are all
  * rapids", and the warnings say which it is and usually why.
  */
-export function toolpathStats(cl, rapidFeed = 3000) {
+export function toolpathStats(cl, machine = 3000) {
   let cuts = 0;
   let rapids = 0;
   let drills = 0;
@@ -519,13 +576,24 @@ export function toolpathStats(cl, rapidFeed = 3000) {
     cutLength,
     rapidLength,
     deepest,
-    seconds: estimateSeconds(cl, rapidFeed),
+    seconds: estimateSeconds(cl, machine),
     notes,
     warnings: notes.filter((n) => n.level === 'warn'),
     // a program with no cutting moves and no holes has not machined anything,
     // whatever else it emitted
     empty: cuts === 0 && drills === 0,
   };
+}
+
+/**
+ * Whether the machine gets through `a` before it gets through `b`.
+ *
+ * Asked of a machine with weight, because that is the whole question: two
+ * programs for the same ground are usually much the same length, and the one
+ * that starts and stops three hundred times is the slow one.
+ */
+function quicker(a, b) {
+  return estimateSeconds(a, TYPICAL_MACHINE) < estimateSeconds(b, TYPICAL_MACHINE);
 }
 
 /**
@@ -544,7 +612,7 @@ function generateContourFaster(args) {
   if (!Array.isArray(args.regions?.cleared) || args.regions.cleared.length === 0) return skipping;
   if (skipping.count === 0) return skipping;
   const plain = generateContour({ ...args, regions: { ...args.regions, cleared: [] } });
-  if (plain.count === 0 || !(estimateSeconds(plain) < estimateSeconds(skipping))) return skipping;
+  if (plain.count === 0 || !quicker(plain, skipping)) return skipping;
   plain.notes = [...(plain.notes ?? []), {
     level: 'info',
     text: 'skipping what the passes before cleared would have taken longer — leads, retracts '
@@ -578,7 +646,7 @@ function skippingWhenFaster(generate) {
     const stack = args.regions?.cleared;
     if (!Array.isArray(stack) || !stack[0]?.loops || skipping.count === 0) return skipping;
     const whole = generate({ ...args, regions: { ...args.regions, cleared: [] } });
-    if (whole.count === 0 || !(estimateSeconds(whole) < estimateSeconds(skipping))) return skipping;
+    if (whole.count === 0 || !quicker(whole, skipping)) return skipping;
     whole.notes = [...(whole.notes ?? []), {
       level: 'info',
       text: 'leaving out what the passes before this one finished would have taken longer — '
@@ -587,61 +655,4 @@ function skippingWhenFaster(generate) {
     }];
     return whole;
   };
-}
-
-/**
- * Estimated machining time in seconds.
- *
- * `rapidFeed` is either one rate or `{ xy, z }` — see rapidRates.
- */
-export function estimateSeconds(cl, rapidFeed = 3000) {
-  const rapid = rapidRates(rapidFeed);
-  let feeds = { cut: 600, plunge: 200 };
-  const feedEvents = cl.events.filter((e) => e.type === 'feeds');
-  feedEvents.sort((a, b) => a.index - b.index);
-  // events come out in move order, so a cursor beats re-scanning the list on
-  // every move — which made this quadratic, on a function the panels call for
-  // every operation on every render
-  let feedCursor = 0;
-  let seconds = 0;
-  let prev = null;
-  const d = cl.moves;
-  // A threading pass runs at pitch × rpm and at no other speed — see cl.js.
-  const sync = syncTrack(cl);
-  for (let n = 0; n < cl.count; n++) {
-    const o = n * MOVE_STRIDE;
-    while (feedCursor < feedEvents.length && feedEvents[feedCursor].index <= n) {
-      feeds = feedEvents[feedCursor++];
-    }
-    const synced = sync.at(n);
-    if (d[o] === OP.DRILL) {
-      // the approach to the hole's R plane, at rapid — the simulator counts the
-      // same move (see simulate.js), and the two clocks have to agree
-      if (prev) {
-        seconds += rapidSeconds(Math.hypot(d[o + 1] - prev[0], d[o + 2] - prev[1]),
-          d[o + 4] - prev[2], rapid);
-      }
-      // plunge down + rapid back up; pecking retracts are ignored (estimate)
-      const depth = Math.max(0, d[o + 4] - d[o + 3]);
-      seconds += (depth / feeds.plunge) * 60 + rapidSeconds(0, depth, rapid);
-      prev = [d[o + 1], d[o + 2], d[o + 4]];
-      continue;
-    }
-    const p = [d[o + 1], d[o + 2], d[o + 3]];
-    if (prev) {
-      const feedClass = d[o + 7];
-      if (feedClass === FEED.RAPID) {
-        seconds += rapidSeconds(Math.hypot(p[0] - prev[0], p[1] - prev[1]), p[2] - prev[2], rapid);
-      } else {
-        const dist = Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]);
-        // A ramp's speed depends on how steeply it descends — see cl.js feedRate.
-        // The estimate has to ask the same question the post answers, or the
-        // minutes on screen are not the minutes the machine takes.
-        const mmPerMin = synced > 0 ? synced : feedRate(feedClass, feeds, descentOf(prev, p));
-        seconds += (dist / mmPerMin) * 60;
-      }
-    }
-    prev = p;
-  }
-  return seconds;
 }

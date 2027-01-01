@@ -246,14 +246,16 @@ export class CLBuilder {
    *
    * @param level 'info' for something worth knowing, 'warn' for something that
    *   probably means the operation did not do what the user wanted
+   * @param about what a warning is about, when an operation after this one can be the
+   *   answer to it: see app/op-status.js ANSWERED
    */
-  note(level, text) {
-    this.notes.push({ level, text });
+  note(level, text, about) {
+    this.notes.push({ level, text, ...(about ? { about } : {}) });
     this.comment(text);
   }
 
   info(text) { this.note('info', text); }
-  warn(text) { this.note('warn', text); }
+  warn(text, about) { this.note('warn', text, about); }
 
   grow() {
     const next = new Float32Array(this.data.length * 2);

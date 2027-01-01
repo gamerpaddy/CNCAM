@@ -65,6 +65,12 @@ test('the shank is the collet size the cutter fits, never smaller than it', () =
   assert.eq(shankFor(6), 6);
   assert.eq(shankFor(6.35), 8);
   assert.ok(shankFor(50) >= 50, 'and something enormous keeps its own shank');
+  // a drill is held by what it is as wide as, and so is a spot drill; a centre drill is a
+  // point on a wider body
+  assert.eq(shankFor(5, 'drill'), 5);
+  assert.eq(shankFor(5, 'spot', 90), 5);
+  assert.eq(shankFor(5, 'spot', 60), 6);
+  assert.eq(suggestCutting({ type: 'drill', diameter: 5.5, material: 'aluminium' }).shank[0].diameter, 5.5);
 });
 
 test('a machine is only offered cutters it can hold', () => {

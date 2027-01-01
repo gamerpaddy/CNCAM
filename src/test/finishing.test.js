@@ -4,9 +4,13 @@ import { eachMove, OP, FEED, MOVE_STRIDE } from '../engine/cl.js';
 import { orientLoop, leadInPoints } from '../engine/leads.js';
 import { loopArea } from '../geom/clipper.js';
 import { buildHeightmap, buildToolKernel, dropCutter, clearanceProfile } from '../geom/heightmap.js';
+import { createDropCutter } from '../geom/drop-cutter.js';
 import { buildFaces, faceFootprint } from '../geom/faces.js';
-import { pointInLoops } from '../geom/inside.js';
-import { makeBox, makeMushroom, makePocketBlock, makeStepped, makeRamp } from './fixtures.js';
+import { pointInLoops, distanceToLoops } from '../geom/inside.js';
+import { fixtureLoops } from '../engine/fixtures.js';
+import {
+  makeBox, makeMushroom, makePocketBlock, makeStepped, makeRamp, makeMilled, rectLoop, circleLoop,
+} from './fixtures.js';
 import { profileSteps } from '../engine/strategies/waterline.js';
 
 const TOOL = { number: 1, diameter: 6, type: 'flat', spindleRpm: 10000, feedCut: 800, feedPlunge: 300 };
@@ -345,21 +349,30 @@ const MUSHROOM_PARAMS = {
 };
 
 test('a finishing raster stops climbing to clearance at every break', () => {
-  const { mesh } = makeMushroom();
+  // a plate with nine holes in it, each of them wider than the cutter
+  const holes = [10, 25, 40].flatMap((x) => [10, 25, 40].map((y) => ({ loops: [circleLoop(x, y, 4)], floor: 0 })));
+  const mesh = makeMilled([rectLoop(0, 0, 50, 50)], 10, holes);
   const run = (linkDistance) => generateToolpath({
     type: 'parallel3d', name: 'finish', tool: BALL, mesh,
-    stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 15] },
-    params: { ...MUSHROOM_PARAMS, linkDistance },
+    stock: { kind: 'box', min: [0, 0, 0], max: [50, 50, 10] },
+    params: { ...MUSHROOM_PARAMS, topZ: 10, linkDistance },
   });
   const never = lifts(run(0), 25);
   const linked = lifts(run(null), 25);
-  // A precondition, not the claim: the mushroom has to break enough for
-  // linking to be worth measuring. The number came down from 24 when the
-  // raster started sampling adaptively — the old fixed stride stopped short
-  // of the end of each row and left a fragment there that broke on its own.
+  // A precondition, not the claim: the plate has to break enough for linking to be
+  // worth measuring.
   assert.ok(never.toClearance > 10, `the shape has breaks to link: ${never.toClearance}`);
   assert.ok(linked.toClearance * 4 < never.toClearance,
     `expected far fewer full retracts, got ${linked.toClearance} of ${never.toClearance}`);
+});
+
+test('told to come up at every break, a raster still turns round at the end of a row with the cutter down', () => {
+  const cl = generateToolpath({
+    type: 'parallel3d', name: 'finish', tool: BALL, mesh: makeBox(40, 40, 10),
+    stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] },
+    params: { ...MUSHROOM_PARAMS, topZ: 10, linkDistance: 0 },
+  });
+  assert.eq(lifts(cl, 25).toClearance, 1, 'only the last one, home');
 });
 
 // The link is only worth having if it cannot gouge, and the hop is the half the
@@ -394,12 +407,60 @@ test('a region-excluded gap is never driven across', () => {
     params: { ...MUSHROOM_PARAMS, linkDistance: 50 },
     regions: { include: [], avoid: [[0, 18, 40, 18, 40, 22, 0, 22]] },
   });
+  // the whole cutter, and not its axis alone — round the end of the band it may go
+  const r = BALL.diameter / 2;
   let inside = 0;
   eachMove(cl, (op, x, y, z) => {
     if (op !== OP.LINE) return;          // rapids cross it at clearance, legally
-    if (y > 18 && y < 22 && z < 24) inside++;
+    const out = Math.hypot(Math.max(0 - x, 0, x - 40), Math.max(18 - y, 0, y - 22));
+    if (out < r - 2 * MUSHROOM_PARAMS.tolerance && z < 24) inside++;
   });
   assert.eq(inside, 0, 'no cutting move crosses the avoided band');
+});
+
+// The rows that meet a clamp end on its edge, and where that edge bends the line from
+// the end of one to the start of the next cuts the corner off it. Coarse rows, a round
+// clamp and a corner of a square one: measured up to 3.8mm in, and that one at rapid.
+test('the step over from row to row goes round a clamp, never across its corner', () => {
+  const tool = { ...TOOL, type: 'flat', diameter: 6 };
+  const r = tool.diameter / 2;
+  const clamps = [
+    { kind: 'cylinder', center: [20, 15], diameter: 12 },
+    { kind: 'box', center: [0, 30], size: [20, 14], rotationDeg: 30 },
+  ];
+  for (const [angleDeg, stepover] of [[0, 0.8], [90, 0.8], [37, 0.5]]) {
+    for (const type of ['parallel3d', 'scallop']) {
+      const cl = generateToolpath({
+        type, name: 'finish', tool: type === 'scallop' ? { ...tool, type: 'ball' } : tool, mesh: makeBox(40, 40, 10),
+        stock: { kind: 'box', min: [0, 0, 0], max: [40, 40, 10] },
+        params: {
+          topZ: 10, bottomZ: 0, stepover, clearanceHeight: 30, stockToLeave: 0, tolerance: 0.01,
+          pattern: 'zigzag', angleDeg, entryGap: 1, linkDistance: 30,
+        },
+        regions: { include: [], avoid: fixtureLoops(clamps) },
+      });
+      let worst = 0;
+      let cut = 0;
+      let at = null;
+      eachMove(cl, (op, x, y, z) => {
+        if (at && op !== OP.RAPID) cut += Math.hypot(x - at[0], y - at[1]);
+        if (at && Math.min(z, at[2]) < 29) {
+          const steps = Math.max(1, Math.ceil(Math.hypot(x - at[0], y - at[1]) / 0.1));
+          for (let n = 0; n <= steps; n++) {
+            const px = at[0] + ((x - at[0]) * n) / steps;
+            const py = at[1] + ((y - at[1]) * n) / steps;
+            for (const loop of fixtureLoops(clamps)) {
+              const out = pointInLoops([loop], px, py) ? 0 : distanceToLoops([loop], px, py);
+              worst = Math.max(worst, r - out);
+            }
+          }
+        }
+        at = [x, y, z];
+      });
+      assert.ok(cut > 200, `${type} at ${angleDeg} cut something: ${cut.toFixed(0)}mm`);
+      assert.ok(worst < 0.03, `${type} at ${angleDeg}° went ${worst.toFixed(3)}mm into a clamp`);
+    }
+  }
 });
 
 // --- faces & regions ---
@@ -439,13 +500,24 @@ test('an avoid region keeps the clearing path out of it', () => {
     },
     regions: { include: [], avoid },
   });
-  let worstX = Infinity;
+  // the region is grown by the tool radius, so cut centres stay 3mm clear of it —
+  // all the way along a move and not only where it ends, on both sides of the strip
+  let nearest = Infinity;
+  const sides = new Set();
+  let from = null;
   eachMove(cl, (op, x, y, z, i, j, k, feed) => {
-    if (op !== OP.LINE || feed === FEED.RAPID) return;
-    if (y > 0 && y < 40) worstX = Math.min(worstX, x);
+    if (from && op === OP.LINE && feed !== FEED.RAPID && Math.min(z, from[2]) < 10) {
+      const n = Math.ceil(Math.hypot(x - from[0], y - from[1])) || 1;
+      for (let s = 0; s <= n; s++) {
+        const [px, py] = [from[0] + ((x - from[0]) * s) / n, from[1] + ((y - from[1]) * s) / n];
+        nearest = Math.min(nearest, Math.hypot(Math.max(0 - px, 0, px - 15), Math.max(0 - py, 0, py - 40)));
+        if (py > 0 && py < 40) sides.add(px > 7.5);
+      }
+    }
+    from = [x, y, z];
   });
-  // the region is grown by the tool radius, so cut centres stay 3mm clear of x=15
-  assert.ok(worstX > 15 + 3 - 0.2, `cut reached x=${worstX}, expected to stay past 18`);
+  assert.ok(nearest > 3 - 0.2, `a cut comes to ${nearest.toFixed(2)}mm from the region, which is inside the ⌀6 cutter`);
+  assert.eq(sides.size, 2, 'and the billet is cleared on both sides of it');
 });
 
 test('an include region confines the path to itself', () => {
@@ -523,19 +595,24 @@ test('and the boundary limit does not throw away the inside of the part', () => 
       type: 'parallel3d', name: 'p', tool: BALL, mesh: block.mesh, stock,
       params: { ...params, parallelBoundary },
     });
-    let n = 0;
+    // how far it cuts along the floor of the pocket
+    let onFloor = 0;
     let lowest = Infinity;
+    let last = [0, 0, 0];
     eachMove(cl, (op, x, y, z, i, j, k, feed) => {
+      const [px, py, pz] = last;
+      last = [x, y, z];
       if (op !== OP.LINE || feed === FEED.RAPID) return;
       lowest = Math.min(lowest, z);
-      if (x > 11 && x < 29 && y > 11 && y < 29) n++;
+      if (z < 8.001 && pz < 8.001 && x > 11 && x < 29 && y > 11 && y < 29) onFloor += Math.hypot(x - px, y - py);
     });
-    return { n, lowest };
+    return { onFloor, lowest };
   };
 
   const limited = inside('part');
   const whole = inside('stock');
-  assert.eq(limited.n, whole.n, 'the pocket is machined the same either way');
+  assert.ok(whole.onFloor > 80, `${whole.onFloor.toFixed(0)}mm along the floor`);
+  assert.close(limited.onFloor, whole.onFloor, 2, 'the floor of the pocket is machined the same either way');
   assert.close(limited.lowest, 8, 1e-6, 'and the pass still reaches the pocket floor');
 });
 
@@ -753,8 +830,10 @@ test('waterline reads the cutter shape, not just its diameter', () => {
       // the level's own cut, not the way down to it: an entry is vertical over
       // the pass's start and ends wherever the tool was told to get to — an
       // entry gap above the level, off the end of the part — so reading its
-      // end as a point of the level measured a slope that is not there
-      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE) return;
+      // end as a point of the level measured a slope that is not there. The same
+      // for a ramp down from the level above, which runs round the end of the
+      // wedge beside it; every move is held to the part itself in waterline.test.js
+      if (op !== OP.LINE || feed === FEED.RAPID || feed === FEED.PLUNGE || feed === FEED.RAMP) return;
       const level = Math.round(z * 1000) / 1000;
       if (!(nearest.get(level) <= x)) nearest.set(level, x);
     });
@@ -865,20 +944,30 @@ test('a one-way raster does not cut its way back across the part', () => {
     type: 'parallel3d', tool: BALL, mesh, stock, params: { ...params, pattern },
   });
 
-  // The ramp rises along x, so a row runs up it and the return runs back down.
-  // Anything cutting across more than half the part in one move is that return.
-  const longCuts = (cl) => {
-    let n = 0;
+  // The ramp rises along x. A row up it is one straight cut from end to end — that
+  // is what a plane is — and the return is one that comes back the other way, or
+  // that leaves the surface between its ends.
+  const surface = createDropCutter(mesh, BALL);
+  const long = (cl) => {
+    let back = 0;
+    let buried = 0;
+    let rows = 0;
     let prev = null;
     eachMove(cl, (op, x, y, z, i, j, k, feed) => {
-      if (prev && op === OP.LINE && feed !== FEED.RAPID
-        && Math.hypot(x - prev[0], y - prev[1]) > 20) n++;
+      if (prev && op === OP.LINE && feed !== FEED.RAPID && Math.hypot(x - prev[0], y - prev[1]) > 20) {
+        rows++;
+        if (x < prev[0]) back++;
+        if (surface((x + prev[0]) / 2, (y + prev[1]) / 2) - (z + prev[2]) / 2 > 0.05) buried++;
+      }
       prev = [x, y, z];
     });
-    return n;
+    return { back, buried, rows };
   };
-  assert.eq(longCuts(run('oneway')), 0, 'the return is a link, not a cut');
-  assert.eq(longCuts(run('zigzag')), 0, 'and a zig-zag never had one');
+  const oneway = long(run('oneway'));
+  assert.ok(oneway.rows > 10, 'the rows are cut');
+  assert.eq(oneway.back, 0, 'the return is a link, not a cut');
+  assert.eq(oneway.buried, 0, 'and nothing long leaves the surface');
+  assert.eq(long(run('zigzag')).buried, 0, 'nor in a zig-zag');
 });
 
 test('a milling pass with no model in the project says so instead of throwing', () => {

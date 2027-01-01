@@ -1,9 +1,11 @@
 import { test, assert } from './runner.js';
 import { generateToolpath } from '../engine/toolpath.js';
+import { defaultParamsFor } from '../engine/op-defaults.js';
 import { buildGcode } from '../post/index.js';
 import { readGcode, tapCutFinding } from '../engine/backplot.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { MOVE_STRIDE, OP, FEED, eachMove } from '../engine/cl.js';
+import { mergeMeshes } from '../geom/mesh.js';
 import { tapDrillDiameter, threadForHole } from '../engine/strategies/holes.js';
 import { orderHoles } from '../engine/strategies/drill.js';
 import { coarsePitch, suggestCutting } from '../doc/tool-library.js';
@@ -643,6 +645,47 @@ test('a blind hole is drilled to its own floor and spotted from its own surface,
     `the cone is sunk from the real surface: Z${spot[0].z.toFixed(3)}, wanted ${COUNTERBORE_FLOOR - 3}`);
 });
 
+test('a spot stops at the floor of a shallow hole, and goes on down a narrower one under it', () => {
+  // a 90° cone across a ⌀8 recess is 4mm deep, and the recess is one
+  const recess = makeRevolved([[0, 19], [4, 19], [4, 20], [20, 20], [20, 0], [0, 0]], 48);
+  const shallow = run('spot', SPOT, recess, { spotDiameter: 0 });
+  assert.eq(drillMoves(shallow).map((m) => m.z.toFixed(2)).join(), '19.00', notes(shallow));
+  assert.ok(/1 hole is shallower than that cone: the spot stops at the floor of it/.test(notes(shallow)), notes(shallow));
+  // the same over a ⌀6 hole that goes on down: to where the cone is as wide as that
+  const stepped = makeRevolved([[3, 0], [20, 0], [20, 20], [4, 20], [4, 19], [3, 19], [3, 0]], 48);
+  const through = drillMoves(run('spot', SPOT, stepped, { spotDiameter: 0 })).map((m) => m.z);
+  assert.ok(through.length > 0);
+  for (const z of through) assert.ok(z > 16 - 0.02, `down to Z${z.toFixed(2)}, where the cone is ${(19 - z).toFixed(2)}mm wide of its axis at the floor`);
+  // and a hole deep enough is spotted as it always was
+  assert.eq(drillMoves(run('spot', SPOT, TAPPED, { spotDiameter: 0 })).map((m) => m.z.toFixed(1)).join(), '17.5');
+});
+
+test('a hole in the floor of a counterbore is spotted once something has cut the counterbore, and not before', () => {
+  const FLOOR = 12;
+  const stepped = makeRevolved([[3, 0], [20, 0], [20, 20], [6, 20], [6, FLOOR], [3, FLOOR], [3, 0]], 48);
+  const stock = { kind: 'box', min: [-20, -20, 0], max: [20, 20, 20] };
+  const spots = (earlier) => {
+    const cl = generateToolpath({
+      type: 'spot', name: 'spot', tool: SPOT, mesh: stepped, stock, earlier,
+      params: { ...defaultParamsFor('spot', { stock, tool: SPOT, modelBounds: { min: stock.min, max: stock.max } }), spotDiameter: 4 },
+    });
+    return { depths: drillMoves(cl).map((m) => Math.round(m.z)).sort((a, b) => a - b).join(), said: notes(cl) };
+  };
+  // nothing known about the operations before it: both, as the settings say
+  assert.eq(spots(undefined).depths, '10,18');
+  // known, and there are none: a plunge through 8mm of metal is not a spot
+  assert.eq(spots([]).depths, '18');
+  assert.ok(/no operation before this has cut/.test(spots([]).said), spots([]).said);
+  const mill = { type: 'flat', diameter: 6 };
+  const bore = { type: 'bore', tool: mill, params: { boreDiameter: 12 }, enabled: true };
+  assert.eq(spots([bore]).depths, '10,18', 'bored: the one in its floor as well');
+  assert.eq(spots([{ ...bore, enabled: false }]).depths, '18', 'an operation that is switched off has cut nothing');
+  assert.eq(spots([{ ...bore, params: { boreDiameter: 20 } }]).depths, '18', 'nor has a bore of another size');
+  assert.eq(spots([{ type: 'pocket', tool: mill, params: {} }]).depths, '10,18', 'a pocket opens every hole wider than its cutter');
+  assert.eq(spots([{ type: 'pocket', tool: mill, params: { drilledUpTo: 12 } }]).depths, '18', 'unless those are left to the drill');
+  assert.eq(spots([{ type: 'drill', tool: { type: 'drill', diameter: 12 }, params: {} }]).depths, '10,18');
+});
+
 test('a drawing of circles drills with no model in the project at all', () => {
   // The app hands the strategy no mesh when a project holds only a DXF, which is
   // the job "Positions from" a drawing is for — and the drill read the mesh's
@@ -679,4 +722,71 @@ test('a spot drill with a flat on its tip is sunk by the width the cone has to g
   const none = run('spot', FLAT_TIP, BORED, { spotDiameter: 1.5 });
   assert.close(drillMoves(none)[0].z, 20, 0.02, 'a cone narrower than the tip is not cut at all');
   assert.ok(/flat tip/.test(notes(none)), notes(none));
+});
+
+// --- holes that are not open from this side ---------------------------------
+
+/** A disc with a ⌀20 recess in its underside, 6 deep, and solid above it. */
+const RECESSED = makeRevolved([
+  [0, 20], [25, 20], [25, 0], [10, 0], [10, 6], [0, 6],
+], 64);
+
+/** The same recess with a ⌀8 hole on through: a counterbore for a screw from below. */
+const COUNTERBORED_BELOW = makeRevolved([
+  [4, 20], [25, 20], [25, 0], [10, 0], [10, 6], [4, 6], [4, 20],
+], 64);
+
+/** A groove round a ⌀10 boss, 8 deep from the top, as for an O-ring. */
+const GROOVED = makeRevolved([
+  [0, 20], [5, 20], [5, 12], [10, 12], [10, 20], [25, 20], [25, 0], [0, 0],
+], 64);
+
+const lowest = (cl, inside) => {
+  let z = Infinity;
+  eachMove(cl, (op, x, y, zz) => { if (Math.hypot(x, y) < inside) z = Math.min(z, zz); });
+  return z;
+};
+
+test('a recess in the underside is not bored down to through the part above it', () => {
+  // The ⌀30 recess under clamp1's hub was: 28mm of hub gone, on "4 bores".
+  const tools = {
+    bore: { ...MILL, type: 'flat' },
+    drill: { ...SPOT, diameter: 20, tipAngle: 118 },
+    spot: SPOT,
+    tap: { ...TAP, diameter: 22, pitch: 2 },
+    threadMill: { ...MILL, pitch: 2 },
+  };
+  for (const [type, tool] of Object.entries(tools)) {
+    const cl = run(type, tool, RECESSED, { threadDiameter: 22, threadPitch: 2 });
+    assert.eq(cutMoves(cl), 0, `${type} cut something: ${notes(cl)}`);
+    assert.ok(/underside/.test(notes(cl)), `${type} says why: ${notes(cl)}`);
+  }
+});
+
+test('a counterbore on the underside is left for the setup that can reach it', () => {
+  const cl = run('bore', MILL, COUNTERBORED_BELOW, { topZ: 20, bottomZ: 0, depthMode: 'hole' });
+  let widest = 0;
+  eachMove(cl, (op, x, y, z) => { if (z < 19) widest = Math.max(widest, Math.hypot(x, y)); });
+  assert.close(widest + MILL.diameter / 2, 4, 0.05, 'only the ⌀8 is bored');
+  assert.ok(/⌀20\.00.*underside/.test(notes(cl)), notes(cl));
+});
+
+test('a hole from below is no complaint about a pass that was sent to the others', () => {
+  // clamp1 came with a warning triangle on the spot drilling of its four holes, about a
+  // recess in the underside that nobody had asked it for
+  const level = (cl) => cl.notes.find((n) => /underside/.test(n.text))?.level;
+  const all = { topZ: 20, bottomZ: 0, depthMode: 'hole' };
+  const both = mergeMeshes([RECESSED, makeTube(60, 0, 20, 4, 20)]);
+  assert.eq(level(run('bore', MILL, both, all)), 'info');
+  assert.eq(level(run('spot', SPOT, both, all)), 'info');
+  // asked for by its size, or with nothing else there, it is what the pass did not do
+  assert.eq(level(run('bore', MILL, COUNTERBORED_BELOW, { ...all, boreDiameter: 20 })), 'warn');
+  assert.eq(level(run('bore', MILL, RECESSED, all)), 'warn');
+  assert.eq(level(run('spot', SPOT, RECESSED, all)), 'warn');
+});
+
+test('the boss inside a round groove is not bored away', () => {
+  const cl = run('bore', MILL, GROOVED, { topZ: 20, bottomZ: 0, depthMode: 'hole' });
+  assert.ok(!(lowest(cl, 5) < 20), `the cutter is over the boss at Z${lowest(cl, 5)}`);
+  assert.ok(/boss standing in it/.test(notes(cl)), notes(cl));
 });

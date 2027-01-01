@@ -567,9 +567,13 @@ export function describeIntent(op, tool) {
       const inlay = p.inlay === 'female' ? ' — the recess of an inlay' : p.inlay === 'male' ? ' — the plug of an inlay' : '';
       return `Fills the drawn shapes with ${cutter}, down to ${mm(p.vcarveDepth ?? 1)} where they are wide enough${inlay}.`;
     }
-    case 'parallel3d':
-      return `Finishes the surface with ${cutter} in ${(p.pattern ?? 'zigzag') === 'flow' ? 'streamlines of the steepest slope' : `${p.angleDeg ?? 0}° passes`}, `
+    case 'parallel3d': {
+      if (p.levelOnly) return `Finishes the level floors and shelves with ${cutter}, and the walls along them.`;
+      const how = p.pattern === 'flow' ? 'streamlines of the steepest slope'
+        : p.angleAuto ? 'straight passes at the quickest angle' : `${p.angleDeg ?? 0}° passes`;
+      return `Finishes the surface with ${cutter} in ${how}, `
         + `stepping ${mm((p.stepover ?? 0.08) * (tool?.diameter ?? 6))} between them.`;
+    }
     case 'pencil':
       return `Traces the creases a ⌀${p.pencilRefDiameter > 0 ? p.pencilRefDiameter : (tool?.diameter ?? 3) * 2} cutter `
         + `leaves, with ${cutter} set into each of them.`;
@@ -581,7 +585,8 @@ export function describeIntent(op, tool) {
         + `${p.leadAngle ?? 0}° of lead and at most ${p.maxTilt ?? 35}° from vertical — in `
         + `${({concentric:'concentric passes',spiral:'a continuous spiral',radial:'radial spokes'}[p.pattern] ?? `${p.angleDeg ?? 0}° passes`)} ${mm((p.stepover ?? 0.1) * (tool?.diameter ?? 6))} apart.`;
     case 'waterline':
-      return `Finishes the walls with ${cutter} in level contours ${mm(p.stepdown ?? 0.25)} apart, `
+      return `Finishes the walls with ${cutter} in level contours ${mm(p.stepdown ?? 0.25)} apart`
+        + `${p.cuspHeight > 0 ? `, and closer on a slope, so that no ridge over ${Math.round(p.cuspHeight * 1000) / 1000}mm is left there` : ''}, `
         + `from Z${p.topZ} down to Z${p.bottomZ}.`;
     case 'turnFace':
       return `Faces the end of the bar from Z${p.topZ} back to Z${p.bottomZ}, `
@@ -633,7 +638,9 @@ export function describeIntent(op, tool) {
     case 'turnBore':
       return `Bores from Z${p.topZ} in to Z${p.bottomZ} at ${mm(p.stepdown ?? 0.8)} per pass, `
         + `working outward from ${p.boreStartRadius > 0 ? `⌀${p.boreStartRadius * 2}` : 'the existing hole'}`
-        + `, leaving ${mm(p.stockToLeave ?? 0)} on.`;
+        + (p.finishPasses > 0
+          ? `, then along the bore to finished size${p.stockToLeave > 0 ? `, taking the last ${mm(p.stockToLeave)}` : ''}.`
+          : `, leaving ${mm(p.stockToLeave ?? 0)} on.`);
     case 'turnPart':
       return `Parts off at Z${p.bottomZ}, down to ⌀${(p.partOffRadius ?? 0) * 2}`
         + (p.peck > 0 ? `, pecking ${mm(p.peck)} at a time.` : ' in one plunge.');

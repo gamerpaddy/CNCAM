@@ -59,12 +59,15 @@ export const DRILL_DEPTH_LABELS = {
   bottomZ: 'All holes to Bottom Z',
 };
 
-export const CHAMFER_EDGES = ['all', 'outer', 'holes'];
+export const CHAMFER_EDGES = ['all', 'drawn', 'outer', 'holes'];
 export const CHAMFER_EDGE_LABELS = {
   all: 'Every edge — outline and holes',
+  drawn: 'Only where the part has a chamfer drawn',
   outer: 'The outline only',
   holes: 'Holes and pockets only',
 };
+
+export const ENGRAVE_LINES = ['all', 'outer', 'holes'];
 
 export const THREAD_FACES = ['auto', 'start', 'end'];
 export const THREAD_FACE_LABELS = {
@@ -104,6 +107,9 @@ const CLOSED_PASSES = ['contour2d', 'pocket', 'clear2d', 'waterline'];
 const DIRECTIONAL = [...CLOSED_PASSES, 'adaptive', 'chamfer', 'engrave', 'vcarve', 'bore', 'slot',
   'threadMill'];
 const LEADABLE = [...CLOSED_PASSES, 'chamfer'];
+// the passes that can go over the drilled holes: engine/hole-caps.js LEAVES_DRILLED
+const LEAVES_HOLES = ['contour2d', 'pocket', 'clear2d', 'adaptive', 'parallel3d', 'scallop',
+  'waterline', 'pencil'];
 
 /**
  * What Top Z and Bottom Z mean for this strategy.
@@ -290,6 +296,11 @@ export const OP_PARAM_GROUPS = [
         when: (op) => !op.params.drawingId,
       },
       {
+        key: 'drilledUpTo', label: 'Holes up to (mm)', min: 0, max: 100, step: 0.5, ops: ['spot'],
+        hint: 'The largest hole to spot. Set it when the big ones are milled, not drilled: a spot '
+          + 'in the floor of a finished counterbore is a mark. 0 spots every hole',
+      },
+      {
         key: 'diameterTol', label: 'Diameter match (±mm)', step: 0.1, min: 0, max: 10, ops: ['drill'],
         hint: 'How far a hole may be from the drill diameter and still be drilled',
       },
@@ -365,10 +376,12 @@ export const OP_PARAM_GROUPS = [
         hint: 'How deep each pass cuts. The depth from Top Z to Bottom Z is shared out '
           + 'in equal passes no deeper than this.',
         hintFor: (op) => ({
-          bore: 'How far the spiral descends in one turn round the bore — the whole cut is '
-            + 'the entry, so this is what keeps the plunge gentle',
-          waterline: 'The Z spacing between contours — the cusp control on steep walls. '
-            + 'Shallow areas are what a parallel pass is for.',
+          bore: 'How far the spiral descends in one turn where the cutter is in solid, which '
+            + 'is what keeps the plunge gentle. Once there is a hole to work beside, the '
+            + 'turns come down further for the same chip',
+          waterline: 'The most Z between two contours. With a cusp height set, a wall is '
+            + 'stepped down by this and a slope as finely as its cusp asks; without one every '
+            + 'level is this far apart. Shallow areas are what a parallel pass is for.',
           face: 'How much each pass across the top takes off. The depth to face is Top Z '
             + 'to Bottom Z, shared out in equal passes no deeper than this.',
           turnFace: 'How much each facing pass takes off the end of the bar.',
@@ -376,6 +389,23 @@ export const OP_PARAM_GROUPS = [
             + 'takes off the diameter.',
           turnBore: 'How much each pass opens the bore by, on the radius.',
         })[op.type] ?? null,
+      },
+      {
+        key: 'evenLoad', label: 'Even out the load', type: 'checkbox',
+        ops: ['pocket', 'clear2d'],
+        hint: 'Stepdown and stepover are set for a full cut. Where there is less to take — a '
+          + 'skim off the top, the thin rim of billet round the outside — go deeper or wider '
+          + 'for the same chip: a rim to two diameters deep, a skim to three quarters of the '
+          + 'cutter wide.',
+      },
+      {
+        key: 'deepLaps', label: 'Deep laps after roughing', type: 'checkbox',
+        ops: ['contour2d'],
+        when: (op) => (op.params.side ?? 'outside') === 'outside'
+          && (op.params.contourOutline ?? 'part') === 'part',
+        hint: 'Where a Z-level or adaptive clear before this one left only its allowance on '
+          + 'the wall, take the wall in as few laps as the flutes and the load allow, instead '
+          + 'of one lap every stepdown. Without a rough before it nothing changes.',
       },
       {
         key: 'flatPasses', label: 'Pass at every flat face', type: 'checkbox',
@@ -412,8 +442,33 @@ export const OP_PARAM_GROUPS = [
           || (op.params.slotWidth ?? 0) > 0,
       },
       {
+        key: 'stepoverFlat', label: 'Stepover on flats (×D)', step: 0.05, min: 0, max: 0.8, ops: ['parallel3d'],
+        hint: 'For a flat or bull-nose cutter: on level ground it leaves no ridge between '
+          + 'its passes, so they can be much further apart there than on a slope. Used '
+          + 'where a roughing pass before this one has left the flats nearly to size, and '
+          + 'never wider than the flat of the cutter allows. 0 steps the same everywhere.',
+      },
+      {
+        key: 'levelOnly', label: 'Level ground only', type: 'checkbox', ops: ['parallel3d'],
+        hint: 'Finish the floors and shelves, and the walls where they meet them, and go no '
+          + 'further up a slope. A big flat cutter does them in a fraction of the time a ball '
+          + 'takes; a ball with Rest machining on then has only the slopes left.',
+      },
+      {
         key: 'engagement', label: 'Radial bite (×D)', step: 0.05, min: 0.01, max: 1, ops: ['adaptive'],
         hint: 'Width of cut the pass holds to — small bites buy full-depth passes at high feed (0.1–0.3 is usual)',
+      },
+      {
+        key: 'widestBite', label: 'Widest bite, shallow cuts (×D)', step: 0.05, min: 0, max: 0.6, ops: ['adaptive'],
+        hint: 'Where a level is shallower than the stepdown the bite is widened to keep the same '
+          + 'load on the cutter — depth times width — up to this. 0 holds the radial bite at every depth.',
+      },
+      {
+        key: 'chipThinning', label: 'Feed up for thin chips', type: 'checkbox', ops: ['adaptive'],
+        hint: 'A bite under half the cutter\'s width makes a chip thinner than the feed per tooth. '
+          + 'This raises the feed until it is as thick as the table means it to be: 1.4 times at a '
+          + '0.15×D bite, 1.5 at most. Entries keep the table feed. An operation with a feed of '
+          + 'its own is left at it.',
       },
       {
         key: 'stepUp', label: 'Intermediate levels (×D)', step: 0.05, min: 0, max: 2, ops: ['adaptive'],
@@ -432,6 +487,12 @@ export const OP_PARAM_GROUPS = [
           : op.type.startsWith('turn')
             ? 'Radial allowance — how much bigger than finished size roughing leaves it'
             : null),
+      },
+      {
+        key: 'drilledUpTo', label: 'Leave drilled holes up to (mm)', min: 0, max: 100, step: 0.5,
+        ops: LEAVES_HOLES,
+        hint: 'Round holes up to this size are left to the drill: the pass goes over them as if '
+          + 'they were filled. 0 goes down every hole the cutter fits',
       },
       {
         key: 'restMachining', label: 'Skip what earlier passes cleared', type: 'checkbox',
@@ -455,8 +516,14 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'finishPasses', label: 'Finish passes', step: 1, min: 0, max: 20,
-        ops: ['contour2d', 'clear2d', 'pocket', 'bore'],
+        ops: ['contour2d', 'clear2d', 'pocket', 'bore', 'turnBore'],
         hint: 'Extra wall passes at final depth, each taking off a share of the stock to leave',
+        hintFor: (op) => ({
+          turnBore: 'Passes that follow the bore itself at its finished size, tapers and corner radii '
+            + 'included, and take off the stock to leave. A second one is a spring pass. 0 leaves it on',
+          pocket: 'Passes round each pocket\'s walls, each taking off a share of the stock to leave. '
+            + 'With any of them the floors come out to size too; 0 leaves the stock on both',
+        }[op.type] ?? null),
         // Hidden when there is nothing for them to take off — but *not* when
         // some are still asked for. Taking the stock to leave back to zero used
         // to hide the field with a live value behind it, and the strategy then
@@ -522,7 +589,7 @@ export const OP_PARAM_GROUPS = [
       },
       {
         key: 'engraveLines', label: 'Which lines', type: 'select', ops: ['engrave'],
-        options: CHAMFER_EDGES, labels: {
+        options: ENGRAVE_LINES, labels: {
           all: 'Every boundary — outline and holes',
           outer: 'The outline only',
           holes: 'Holes and pockets only',
@@ -576,10 +643,21 @@ export const OP_PARAM_GROUPS = [
         hint: 'Setup coordinates. Leave empty to use the centre of the machining boundary.',
       })),
       {
+        key: 'angleAuto', label: 'Choose the raster angle', type: 'checkbox',
+        ops: ['parallel3d'],
+        hint: 'Runs the rows whichever way is quickest over this surface: along the '
+          + 'slopes rather than across them, where the cusp between two rows is no '
+          + 'taller than on a floor, and with as few ends as the outline allows. '
+          + 'The angle it came to is in the operation\'s notes. Off, the rows run at '
+          + 'the angle typed below.',
+        when: (op) => (op.params.pattern ?? 'zigzag') !== 'flow',
+      },
+      {
         key: 'angleDeg', label: 'Raster angle (°)', min: -360, max: 360,
         ops: ['face', 'parallel3d', 'finish5'],
         hint: 'Direction the raster lines run, measured from +X',
-        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag'),
+        when: (op) => !['flow', 'concentric', 'spiral', 'radial'].includes(op.params.pattern ?? 'zigzag')
+          && !(op.type === 'parallel3d' && op.params.angleAuto),
       },
       {
         key: 'linkDistance', label: 'Stay down across (mm)', min: 0, step: 1,
@@ -737,6 +815,13 @@ export const OP_PARAM_GROUPS = [
         ops: ['scallop'],
         hint: 'The height of the ridge left between two passes. The spacing follows from it and '
           + 'the cutter, and is measured along the surface, so it is the same on a wall as on a floor.',
+      },
+      {
+        key: 'cuspHeight', label: 'Cusp height (mm)', min: 0, max: 2, step: 0.005,
+        ops: ['waterline'],
+        hint: 'The height of the ridge the steps may leave on a slope. Levels are put in where a '
+          + 'slope needs them and cut only there, so the walls beside it are not cut again. '
+          + '0 spaces every level by the stepdown.',
       },
       {
         key: 'pencilRefDiameter', label: 'Cutter that left it (⌀ mm)', min: 0, max: 200, step: 0.5,

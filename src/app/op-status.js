@@ -5,8 +5,9 @@
 // empty viewport will never look. This turns that into something the tree and
 // the properties panel can put in front of them.
 
-import { toolpathStats, READS_EARLIER } from '../engine/toolpath.js';
-import { deductedBefore } from '../engine/rest.js';
+import { toolpathStats, readsEarlier } from '../engine/toolpath.js';
+import { machineKey } from '../engine/motion.js';
+import { programsBefore } from '../engine/rest.js';
 import {
   roughingLeftover as leftoverAfter, suggestedEntryGap, stepsTooTallFor, DEFAULT_ENTRY_GAP,
 } from '../engine/heights.js';
@@ -21,6 +22,13 @@ import { pickIsStale } from './regions-ui.js';
 import { effectiveCutting } from '../engine/cutting.js';
 import { isFiveAxisOp } from '../engine/five/ops.js';
 import { fiveAxisEnabled } from './settings.js';
+
+/**
+ * What a tool record says that cannot move a path: who it is, what it looks like,
+ * and whether the app made it up. Everything else is in the fingerprint of every
+ * operation that uses the tool — see opFingerprint.
+ */
+const TOOL_LABELS = new Set(['id', 'name', 'image', 'coating', 'suggested']);
 
 /** Strategies whose depth does not come from a stepdown. */
 const NO_STEPDOWN = new Set([
@@ -186,7 +194,7 @@ export function opFingerprint(doc, op, setup = null) {
     // a cutter you had already generated with marked all of its passes out of
     // date, for a change that cannot move a single move.
     tool && Object.fromEntries(
-      Object.entries(tool).filter(([k]) => k !== 'id' && k !== 'name' && k !== 'image' && k !== 'coating')),
+      Object.entries(tool).filter(([k]) => !TOOL_LABELS.has(k))),
     drawing && [drawing.paths, drawing.placement],
     // The models this setup machines, resolved — not the raw `modelIds`, which
     // is empty on every setup the app makes and so never changes. Importing or
@@ -218,8 +226,8 @@ export function opFingerprint(doc, op, setup = null) {
     // of it made (see engine/strategies/turning.js drilledHole), so changing
     // that drill changes the bore without touching the bore's own settings.
     //
-    // And a roughing pass leaves out what a facing pass ahead of it took off,
-    // with rest machining off (engine/rest.js deductedBefore) — so that facing
+    // And everything after a facing pass starts from the billet as that left it,
+    // with rest machining off (engine/rest.js facedBefore) — so that facing
     // pass is part of it too, and only that one: a roughing pass must not go
     // out of date because a drill above it changed its peck.
     setup ? earlierFingerprints(doc, op, setup) : null,
@@ -233,7 +241,9 @@ function fiveMachineFacts(doc) {
 }
 
 /**
- * The fingerprints of the passes a rest-machining operation cleans up after.
+ * The fingerprints of the operations above this one that it is made from: the ones whose
+ * programs it is handed (engine/rest.js programsBefore) and the ones whose settings it
+ * reads (engine/toolpath.js READS_EARLIER).
  *
  * The same walk `clearedByEarlier` makes — enabled operations above this one in
  * this setup — so the two cannot disagree about which passes count. Their
@@ -242,27 +252,20 @@ function fiveMachineFacts(doc) {
  * this function answers, one operation up.
  *
  * It only ever looks backwards, so the recursion ends at the first operation in
- * the setup, and it is only entered for an operation that reads what came before
- * it: rest machining, and the strategies in `READS_EARLIER`.
+ * the setup, and it is only entered for what this one reads of them.
  */
 function earlierFingerprints(doc, op, setup) {
-  const deducted = deductedBefore(op, setup.operations);
-  if (!READS_EARLIER.has(op.type)) {
-    return deducted.length ? deducted.map((previous) => opFingerprint(doc, previous, setup)) : null;
-  }
+  const programs = new Set(programsBefore(op, setup.operations));
   const out = [];
   for (const previous of setup.operations ?? []) {
     if (previous.id === op.id) break;
-    if (!previous.enabled) continue;
-    out.push(opFingerprint(doc, previous, setup));
+    if (programs.has(previous) || (previous.enabled && readsEarlier(op.type, previous.type))) {
+      out.push(opFingerprint(doc, previous, setup));
+    }
   }
   return out;
 }
 
-/**
- * @returns null when the operation has not been generated, otherwise the stats
- *   from engine/toolpath.js plus the display strings the panels want
- */
 /**
  * What a toolpath adds up to, worked out once.
  *
@@ -279,9 +282,8 @@ function statsOf(cl, rapidFeed) {
     byFeed = new Map();
     statsCache.set(cl, byFeed);
   }
-  // by value: the machine's rates come back as a new { xy, z } on every ask
-  const key = typeof rapidFeed === 'object' && rapidFeed
-    ? `${rapidFeed.xy}|${rapidFeed.z}` : String(rapidFeed);
+  // by value: the machine's rates come back as a new object on every ask
+  const key = machineKey(rapidFeed);
   let stats = byFeed.get(key);
   if (!stats) {
     stats = toolpathStats(cl, rapidFeed);
@@ -290,12 +292,44 @@ function statsOf(cl, rapidFeed) {
   return stats;
 }
 
+/**
+ * What a warning is about (engine/cl.js note), and whether an operation after the one
+ * that gives it takes care of it.
+ */
+const ANSWERED = {
+  // what stands where a cutter was too wide: a narrower one that clears the same ground
+  'left standing': (later, { tool, toolOf }) => ['clear2d', 'adaptive', 'pocket'].includes(later.type)
+    && !(later.regions?.include?.length > 0) && toolOf(later)?.diameter < tool?.diameter,
+};
+
+/**
+ * The same stats with the warnings that the rest of the setup answers made into plain
+ * notes. A roughing pass says that a tenth of the billet stands where it could not go,
+ * and take a smaller cutter to it; and with the pass that does that right under it in
+ * the list, every plan of a part with a narrow slot in it came with a warning triangle.
+ */
+function answeredLater(doc, op, stats) {
+  if (!stats.warnings.some((n) => ANSWERED[n.about])) return stats;
+  const operations = doc.findSetupOf(op.id)?.operations ?? [];
+  const toolOf = (o) => doc.project.tools.find((t) => t.id === o.toolId);
+  const later = operations.slice(operations.findIndex((o) => o.id === op.id) + 1).filter((o) => o.enabled !== false);
+  const notes = stats.notes.map((n) => {
+    const by = ANSWERED[n.about] && later.find((o) => ANSWERED[n.about](o, { tool: toolOf(op), toolOf }));
+    return by ? { ...n, level: 'info', text: `${n.text} “${by.name}” does, further down.` } : n;
+  });
+  return { ...stats, notes, warnings: notes.filter((n) => n.level === 'warn') };
+}
+
+/**
+ * @returns null when the operation has not been generated, otherwise the stats
+ *   from engine/toolpath.js plus the display strings the panels want
+ */
 export function opStatus(doc, op) {
   const cl = doc.toolpaths.get(op.id);
   if (!cl) return null;
   // the chosen machine's rapid rate — a "10 minute" program becomes 30 if the
   // rapids are assumed five times slower than they are
-  const stats = statsOf(cl, doc.rapidFeed());
+  const stats = answeredLater(doc, op, statsOf(cl, doc.rapidFeed()));
   const setup = doc.findSetupOf(op.id);
   const stale = doc.fingerprints.get(op.id) !== opFingerprint(doc, op, setup);
   return {
@@ -532,7 +566,10 @@ export function opPreflight(doc, op) {
       notes.push('The cutter is offset from the line, so the mark will not land on it.');
     }
   }
-  if ((op.type === 'parallel3d' || op.type === 'pencil' || op.type === 'scallop' || op.type === 'waterline' || isFiveAxisOp(op.type)) && tool?.type === 'flat') {
+  // level ground is what a flat cutter is for
+  const levelOnly = op.type === 'parallel3d' && p.levelOnly === true;
+  if ((op.type === 'parallel3d' || op.type === 'pencil' || op.type === 'scallop' || op.type === 'waterline' || isFiveAxisOp(op.type))
+    && tool?.type === 'flat' && !levelOnly) {
     notes.push('A flat cutter leaves steps on curved surfaces — a ball or bull nose '
       + 'follows the form.');
   }
@@ -554,7 +591,7 @@ export function opPreflight(doc, op) {
         + 'more to say so here.');
     }
     // and meets each step whole where a slope is shallow — see heights.js
-    const tall = stepsTooTallFor(leftover, tool);
+    const tall = levelOnly ? null : stepsTooTallFor(leftover, tool);
     if (tall) notes.push(tall[0].toUpperCase() + tall.slice(1));
   }
   if (setup) {
@@ -622,7 +659,7 @@ export function toolNumberClashes(project) {
 
 /** What makes two tool records the same cutter: everything but who it is and how it is run. */
 const NOT_THE_CUTTER = new Set([
-  'id', 'name', 'number', 'image', 'coating', 'notes', 'favourite', 'favorite',
+  'id', 'name', 'number', 'image', 'coating', 'suggested', 'notes', 'favourite', 'favorite',
   'feedCut', 'feedPlunge', 'spindleRpm',
 ]);
 

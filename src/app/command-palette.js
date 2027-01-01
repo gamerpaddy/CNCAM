@@ -49,7 +49,7 @@ export function paletteCommands(ctx) {
   add('Job', 'Copies of the part (array)…', 'arrayParts',
     'A grid or a circle of the same part on one billet');
   add('Job', 'Propose operations from the part…', 'proposeOperations',
-    'Reads the holes, pockets, top and outline, and offers the operations for them');
+    'Reads what is on the part, and offers an operation and a cutter for each of it');
   add('Job', 'Optimise the running order…', 'optimiseOrder',
     'Fewer tool changes and less travel, without moving anything that depends on what came before');
   add('Job', 'Set feeds from the cut (selected operation, or all)', 'optimiseFeeds',

@@ -21,11 +21,11 @@ import { renderProps } from './props.js';
 import { makeActions } from './actions.js';
 import { syncRegionOverlays, togglePicked, invalidateFaces } from './regions-ui.js';
 import { machinesFor } from '../doc/machines.js';
-import { machineCanHold } from '../doc/tool-library.js';
 import { placedPaths } from '../engine/drawing.js';
 import { heightLimits, constrainHeights, snapTargets } from '../engine/heights.js';
 import { bindShortcuts } from './shortcuts.js';
 import { installDropImport } from './drop-import.js';
+import { installLiveUpdate } from './live-update.js';
 import { whenSettled, rebuildKeepingFocus } from './keep-focus.js';
 import { getSetting } from './settings.js';
 import { setToolDrawing } from './tool-shape.js';
@@ -76,6 +76,8 @@ const ctx = {
   renderTree: () => {
     whenSettled('tree', [ctx.ui.tree], () => renderTree(ctx.ui.tree, ctx.doc, ctx));
   },
+  // how much is still to compute, for a run that has just started computing it
+  syncProgramState: () => syncProgramState(),
   // The named Z values a height can be snapped to — the top of the part, the
   // bottom of the billet. See engine/heights.js snapTargets.
   snapTargetsFor: (op) => {
@@ -136,9 +138,16 @@ function refresh(kind) {
  * in front of you, the way the tree's counts are, and the time is the one the
  * Generate report gives: the paths at this machine's rapid rate, plus its tool
  * changes.
+ *
+ * Next to the time is what the last edit did to it. A stepover is chosen for what
+ * it costs as much as for what it leaves, and "is that worth four minutes" was
+ * answered by remembering the number that had just been replaced.
  */
+let shown = { project: null, total: null, delta: 0 };
 function syncProgramState() {
   const { doc, ui } = ctx;
+  if (shown.project !== doc.project) shown = { project: doc.project, total: null, delta: 0 };
+  let computing = 0;
   let enabled = 0;
   let outdated = 0;
   let generated = 0;
@@ -149,7 +158,7 @@ function syncProgramState() {
     if (!op.enabled) continue;
     enabled++;
     ops.push(op);
-    if (doc.pending?.has(op.id)) continue;
+    if (doc.pending?.has(op.id)) { computing++; continue; }
     // One that cannot be generated is not waiting on Generate, whatever path it
     // still shows — its row says why, and the next Generate drops that path.
     // Counted as waiting, a deleted tool put a 1 on the button that pressing it
@@ -174,7 +183,9 @@ function syncProgramState() {
     const total = seconds + changes * (machine?.toolChangeSeconds ?? 0);
     const count = `${enabled} operation${enabled === 1 ? '' : 's'}`;
     const stuck = blocked ? ` · ${blocked} cannot generate` : '';
-    if (generated === 0) {
+    if (computing > 0) {
+      text = `${count} · computing ${computing}…`;
+    } else if (generated === 0) {
       text = `${count} · not generated${stuck}`;
       title = blocked ? 'The "!" on a row in the tree says why it cannot' : '';
     } else if (generated < enabled || outdated > 0) {
@@ -182,15 +193,21 @@ function syncProgramState() {
       title = `${outdated} to compute — Generate does only those`
         + (blocked ? '. The "!" on a row in the tree says why it cannot generate' : '');
     } else {
-      text = `${count} · ≈ ${formatTime(total)}`;
+      if (shown.total !== null && Math.abs(total - shown.total) >= 1) shown.delta = total - shown.total;
+      shown.total = total;
+      const by = shown.delta
+        ? ` (${shown.delta < 0 ? '−' : '+'}${formatTime(Math.abs(shown.delta))})` : '';
+      text = `${count} · ≈ ${formatTime(total)}${by}`;
       title = `Cycle time on ${machine?.name ?? 'this machine'}, including `
         + `${changes} tool change${changes === 1 ? '' : 's'}`
-        + (setups.length > 1 ? `, across ${setups.length} setups` : '');
+        + (setups.length > 1 ? `, across ${setups.length} setups` : '')
+        + (by ? '. In brackets, what the last change did to it' : '');
     }
   }
   ui.setProgramState({ outdated, operations: enabled, text, title });
   programState = { enabled, outdated };
-  syncNextStep();
+  // what comes next is not known until they are done; what it said still holds
+  if (computing === 0) syncNextStep();
 }
 
 /**
@@ -268,32 +285,62 @@ function syncHint() {
   // "✓ Pull a cutter" over a Tools list reading "no tools", and "✓ Generate"
   // with nothing generated on this machine at all.
   const operations = [...doc.allOperations()];
+  const drawings = doc.project.drawings ?? [];
+  // Read off the part where there is one to read. A drawing on its own is a job
+  // too, and the job is engraving it.
+  const readable = doc.project.models.length > 0;
+  const first = readable ? {
+    label: 'Propose the operations',
+    title: `Reads ${doc.machine === 'turn' ? 'the end, the outside, the hole and the grooves'
+      : 'the top, pockets, holes, slopes and outline'}, and offers an operation and a cutter for each`,
+    onclick: () => actions.proposeOperations(),
+  } : doc.project.models.length === 0 && drawings.length > 0 ? {
+    label: 'Engrave the drawing',
+    title: 'An engraving pass that follows it, on a plate a little larger than the drawing',
+    onclick: () => actions.engraveDrawing(drawings[0]),
+  } : null;
+  const byHand = {
+    label: 'Add operations, in order',
+    title: 'Choose a machining strategy, and add the next one after it',
+    onclick: () => actions.addOperation(),
+  };
+  const toolless = operations.filter(({ op }) => op.enabled && op.type !== 'command'
+    && !doc.project.tools.some((t) => t.id === op.toolId));
   const steps = [
     {
       // a DXF on its own is a job — an engraved plate has no solid in it — and
       // everything after this step already accepts one, so this step does too
       label: 'Import a model or a drawing',
-      done: doc.project.models.length > 0 || (doc.project.drawings ?? []).length > 0,
+      done: doc.project.models.length > 0 || drawings.length > 0,
       onclick: () => actions.openModel(),
     },
     {
-      label: 'Pull a cutter from the library',
-      done: doc.project.tools.some((t) => machineCanHold(t.type, doc.machine)),
-      onclick: () => actions.addToolsFromLibrary(),
-    },
-    {
-      label: 'Check the stock and where zero is',
-      // a setup arrives with the first operation, so this is ticked as soon as
-      // there is one to check — and when there is not, the step makes one,
-      // rather than being the one button in the list that did nothing
-      done: !!setup,
+      label: 'Check the stock and zero',
+      title: 'What the part is cut from, and where X0 Y0 Z0 is on it',
+      // a setup arrives with the part, so this is ticked as soon as there is one
+      // to check — and when there is not, the step makes one, rather than being
+      // the one button in the list that did nothing. It stays pressable: a billet
+      // is checked more than once.
+      done: !!setup || (drawings.length > 0 && !readable),
       onclick: () => (setup ? doc.select('setup', setup.id) : actions.addSetup()),
+      again: !!setup,
     },
     {
-      label: 'Add operations, in machining order',
+      ...(first ?? byHand),
       done: operations.length > 0,
-      onclick: () => actions.addOperation(),
+      ...(first ? { other: { label: 'or add them by hand', onclick: byHand.onclick } } : {}),
     },
+    // A new operation arrives holding a cutter. Only one from a rack that has
+    // nothing for it does not, and then this is what stands between it and a path.
+    ...(toolless.length ? [{
+      label: `Give ${toolless.length === 1 ? toolless[0].op.name : `${toolless.length} operations`} a cutter`,
+      title: 'Pull one that can do it from the library, then pick it in the Tool row',
+      done: false,
+      onclick: () => {
+        doc.select('op', toolless[0].op.id);
+        actions.addToolsFromLibrary();
+      },
+    }] : []),
     {
       label: 'Generate the toolpaths',
       done: operations.some(({ op }) => doc.toolpaths.has(op.id)),
@@ -308,9 +355,11 @@ function syncHint() {
   if (next < 0) return ui.setHint(null);
   ui.setHint(steps.map((step, i) => ({
     label: step.label,
+    title: step.title,
     state: step.done ? 'done' : i === next ? 'next' : 'todo',
     // only the step you are on is clickable: the ones ahead of it need this one
-    onclick: i === next ? step.onclick : null,
+    onclick: i === next || (step.done && step.again) ? step.onclick : null,
+    other: i === next ? step.other : null,
   })));
 }
 
@@ -706,6 +755,7 @@ function applySettings(key = null) {
   if (touches('cutMarkerStyle')) viewport.simulation.setMarkerStyle(getSetting('cutMarkerStyle'));
   if (touches('playTrail')) viewport.simulation.setTrail(getSetting('playTrail'));
   if (touches('autosave') || touches('autosaveDelay')) keepSession(getSetting('autosave'));
+  if (key === 'liveUpdate') ctx.live?.nudge(0);
   // The 5-axis beta changes what the setup panel, the tree and the operation
   // rows offer and say, so repaint them — not at boot, when they are about to
   // be built anyway.
@@ -799,6 +849,8 @@ function boot() {
   bindShortcuts(window, ctx);
   // and every file the toolbar can open can also be dropped on the window
   installDropImport(ctx);
+  // and the toolpaths follow what is edited, unless they have been told not to
+  ctx.live = installLiveUpdate(ctx);
 
   // The session is claimed, restored if it is being kept, and only then written
   // to — see startSession. Async: the store is a filesystem, and the boot does
@@ -813,7 +865,7 @@ function boot() {
   window.cncam = ctx; // debug/testing handle (live reference)
 
   reportUncaughtErrors();
-  registerServiceWorker();
+  registerServiceWorker(ctx.pool);
   showBuildBadge();
 
   // Compile the engine in the workers now, while the user is opening a model
@@ -850,17 +902,30 @@ function reportUncaughtErrors() {
 /**
  * Register the cache-busting service worker (see sw.js).
  *
- * It fetches every module fresh from the network, so a push is visible on the
+ * It asks the network about every module, so a push is visible on the
  * next reload without a Ctrl-F5. `updateViaCache: 'none'` keeps the worker
  * script itself out of the HTTP cache; the path is resolved from this module's
  * URL so it works both at the site root and under a GitHub Pages project path.
  * It is a progressive enhancement — a browser without service workers, or the
  * file: protocol, simply loads as before.
+ *
+ * The page that brings it in was loaded without it, so it is told what that page and
+ * its workers are made of: the next visit then finds all of it there, with a network
+ * or without.
  */
-function registerServiceWorker() {
+function registerServiceWorker(pool) {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   const url = new URL('../../sw.js', import.meta.url);
-  navigator.serviceWorker.register(url, { updateViaCache: 'none' }).catch(() => {});
+  const first = !navigator.serviceWorker.controller;
+  navigator.serviceWorker.register(url, { updateViaCache: 'none' })
+    .then(async () => {
+      if (!first) return;
+      await pool.warm();
+      const [{ active }, engine] = await Promise.all([navigator.serviceWorker.ready, pool.run('loaded')]);
+      const loaded = performance.getEntriesByType('resource').map((entry) => entry.name);
+      active?.postMessage({ keep: [...new Set([location.href.split('#')[0], ...loaded, ...engine])] });
+    })
+    .catch(() => {});
 }
 
 /**

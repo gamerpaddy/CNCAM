@@ -1,6 +1,7 @@
 // Shared test geometry.
 
 import { meshFromSoup } from '../geom/mesh.js';
+import { unionLoops, diffLoops, normalizedLoops } from '../geom/clipper.js';
 
 /**
  * Tube (cylinder with a coaxial through-hole) centered at (cx, cy), from z=0
@@ -578,6 +579,136 @@ export function makeRoundedPocketBlock({
     tri([pi[0], pi[1], height], [qi[0], qi[1], floorZ], [pi[0], pi[1], floorZ], pocketIn);
     tri([0, 0, floorZ], [pi[0], pi[1], floorZ], [qi[0], qi[1], floorZ], [0, 0, 1]);
     tri([0, 0, 0], [p[0], p[1], 0], [q[0], q[1], 0], [0, 0, -1]);
+  }
+  return meshFromSoup(new Float32Array(soup));
+}
+
+/** A rectangle as a loop, its corners rounded to `r`: [x0, y0, x1, y1, …], counter-clockwise. */
+export function rectLoop(x0, y0, x1, y1, r = 0, segments = 8) {
+  if (!(r > 0)) return [x0, y0, x1, y0, x1, y1, x0, y1];
+  const out = [];
+  for (const [cx, cy, from] of [[x1 - r, y0 + r, -90], [x1 - r, y1 - r, 0], [x0 + r, y1 - r, 90], [x0 + r, y0 + r, 180]]) {
+    for (let i = 0; i <= segments; i++) {
+      const a = ((from + (90 * i) / segments) * Math.PI) / 180;
+      out.push(cx + r * Math.cos(a), cy + r * Math.sin(a));
+    }
+  }
+  return out;
+}
+
+/** A circle as a loop, counter-clockwise. */
+export function circleLoop(cx, cy, r, segments = 48) {
+  const out = [];
+  for (let i = 0; i < segments; i++) {
+    const a = (i / segments) * Math.PI * 2;
+    out.push(cx + r * Math.cos(a), cy + r * Math.sin(a));
+  }
+  return out;
+}
+
+/**
+ * A prismatic part out of flat layers, one standing on the next: steps, shelves,
+ * pockets, windows and slots, whatever their outline.
+ *
+ * @param base the outline of the block, as loops
+ * @param height its height; it stands on Z0
+ * @param cuts what is taken out of it from the top, `[{ loops, floor }]` — `floor`
+ *   the Z it goes down to, 0 for right through
+ */
+export function makeMilled(base, height, cuts) {
+  const heights = [...new Set([0, height, ...cuts.map((c) => c.floor)])].sort((a, b) => a - b);
+  // the section of each layer: the block less everything cut at least that deep
+  const sections = [];
+  for (let n = 0; n + 1 < heights.length; n++) {
+    const through = cuts.filter((c) => c.floor <= heights[n] + 1e-9).flatMap((c) => unionLoops(c.loops));
+    const section = through.length ? diffLoops(base, unionLoops(through)) : unionLoops(base);
+    sections.push({ z0: heights[n], z1: heights[n + 1], loops: normalizedLoops(section) });
+  }
+  const soup = [];
+  const quad = (a, b, c, d) => soup.push(...a, ...b, ...c, ...a, ...c, ...d);
+  for (const { z0, z1, loops } of sections) {
+    for (const loop of loops) {
+      for (let i = 0, n = loop.length / 2; i < n; i++) {
+        const j = (i + 1) % n;
+        const a = [loop[i * 2], loop[i * 2 + 1]];
+        const b = [loop[j * 2], loop[j * 2 + 1]];
+        quad([...a, z0], [...b, z0], [...b, z1], [...a, z1]);
+      }
+    }
+  }
+  const cap = (loops, z, up) => {
+    for (const [a, b, c, d] of trapezoids(loops)) {
+      const at = ([x, y]) => [x, y, z];
+      if (up) quad(at(a), at(b), at(c), at(d)); else quad(at(d), at(c), at(b), at(a));
+    }
+  };
+  for (let n = 0; n <= sections.length; n++) {
+    const below = sections[n - 1]?.loops ?? [];
+    const above = sections[n]?.loops ?? [];
+    const z = heights[n];
+    if (below.length) cap(above.length ? diffLoops(below, above) : below, z, true);
+    if (above.length) cap(below.length ? diffLoops(above, below) : above, z, false);
+  }
+  return meshFromSoup(new Float32Array(soup));
+}
+
+/** Loops cut into trapezoids with level tops and bottoms, corners counter-clockwise. */
+function trapezoids(loops) {
+  const ys = [...new Set(loops.flatMap((l) => l.filter((_, i) => i % 2 === 1)))].sort((a, b) => a - b);
+  const out = [];
+  for (let n = 0; n + 1 < ys.length; n++) {
+    const [y0, y1] = [ys[n], ys[n + 1]];
+    if (y1 - y0 < 1e-9) continue;
+    const mid = (y0 + y1) / 2;
+    const sides = [];
+    for (const loop of loops) {
+      for (let i = 0, m = loop.length / 2; i < m; i++) {
+        const j = (i + 1) % m;
+        const ay = loop[i * 2 + 1]; const by = loop[j * 2 + 1];
+        if ((ay < mid) === (by < mid)) continue;
+        const ax = loop[i * 2]; const bx = loop[j * 2];
+        const at = (y) => ax + ((bx - ax) * (y - ay)) / (by - ay);
+        sides.push({ low: at(y0), high: at(y1), mid: at(mid) });
+      }
+    }
+    sides.sort((a, b) => a.mid - b.mid);
+    for (let k = 0; k + 1 < sides.length; k += 2) {
+      out.push([[sides[k].low, y0], [sides[k + 1].low, y0], [sides[k + 1].high, y1], [sides[k].high, y1]]);
+    }
+  }
+  return out;
+}
+
+/**
+ * A plate with a chamfer drawn all round its top edge, and with `pocket` a square
+ * pocket whose rim has the same one: 45 degrees, `width` across seen from above.
+ */
+export function makeChamfered(w, d, h, width, { pocket = false, depth = 6 } = {}) {
+  const soup = [];
+  const quad = (a, b, c, e) => soup.push(...a, ...b, ...c, ...a, ...c, ...e);
+  const ring = (x0, y0, x1, y1, z) => [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+  const band = (lo, hi, inward = false) => {
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      if (inward) quad(lo[j], lo[i], hi[i], hi[j]); else quad(lo[i], lo[j], hi[j], hi[i]);
+    }
+  };
+  const base = ring(0, 0, w, d, 0);
+  const wall = ring(0, 0, w, d, h - width);
+  const top = ring(width, width, w - width, d - width, h);
+  quad(base[3], base[2], base[1], base[0]);
+  band(base, wall);
+  band(wall, top);
+  if (!pocket) quad(...top);
+  else {
+    const [x0, y0, x1, y1] = [w * 0.3, d * 0.3, w * 0.7, d * 0.7];
+    const floor = ring(x0, y0, x1, y1, h - depth);
+    const rim = ring(x0, y0, x1, y1, h - width);
+    const mouth = ring(x0 - width, y0 - width, x1 + width, y1 + width, h);
+    quad(...floor);
+    band(floor, rim, true);
+    band(rim, mouth, true);
+    band(top, mouth);
   }
   return meshFromSoup(new Float32Array(soup));
 }

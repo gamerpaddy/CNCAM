@@ -14,6 +14,8 @@ import { grooveGeometry } from '../engine/strategies/engrave.js';
 import { boreRadii, circleSegments } from '../engine/strategies/bore.js';
 import {
   makeBox, makeTube, makeRamp, makePocketBlock, makePocketAndHole, makeStepped, makeBoss,
+  makeChamfered, makeMilled, rectLoop, circleLoop,
+  makeRevolved,
 } from './fixtures.js';
 import {
   buildFaces, buildEdges, edgeAtPoint, edgeFootprint,
@@ -140,6 +142,119 @@ test('a hole is chamfered from inside it, and the outline from outside', () => {
   // with no tip clearance and a true point the axis sits on each boundary
   assert.close(radius(inner), 10, 0.35, 'the hole chamfer runs round the ⌀20 bore');
   assert.close(radius(outer), 20, 0.35, 'the outline chamfer runs round the ⌀40 outside');
+});
+
+// --- a chamfer that is drawn on the part ---
+//
+// The edge has already been taken back by the width of it, so the cone goes off the
+// wall underneath. Placed off what is left of the top face it cuts a second chamfer
+// inside the first, the whole width too deep.
+
+const chamferOn = (mesh, over = {}, regions = null) => generateToolpath({
+  type: 'chamfer', name: 'ch', tool: CHAMFER90, mesh, regions, params: { ...boxParams, ...over },
+});
+
+test('a chamfer that is drawn on the part is cut where it is drawn', () => {
+  const g = chamferGeometry(CHAMFER90, { width: 1, clearance: 0.5 });
+  const cl = chamferOn(makeChamfered(40, 40, 10, 1, { pocket: true }), { chamferEdges: 'all' });
+  const at = cutPoints(cl).filter((p) => Math.abs(p[2] - (10 - g.drop)) < 1e-3);
+  const outside = at.filter((p) => p[0] < 0 || p[0] > 40 || p[1] < 0 || p[1] > 40);
+  const b = boundsAtZ(outside, 10 - g.drop);
+  // off the wall at 0 and 40, exactly as on a plate whose edge is sharp
+  assert.close(b.minX, -g.offset, 0.02);
+  assert.close(b.maxX, 40 + g.offset, 0.02);
+  // and inside the pocket, whose wall is at 12 and 28
+  const inside = at.filter((p) => !outside.includes(p));
+  assert.close(Math.min(...inside.map((p) => p[0])), 12 + g.offset, 0.02);
+  assert.close(Math.max(...inside.map((p) => p[0])), 28 - g.offset, 0.02);
+  assert.eq(notes(cl, 'warn'), '');
+});
+
+test('set to what is drawn, a chamfer leaves the edges that are drawn sharp alone', () => {
+  // a ring 1mm broken round the outside and sharp round the hole
+  const ring = makeRevolved([[10, 0], [20, 0], [20, 9], [19, 10], [10, 10], [10, 0]], 96);
+  const radii = (chamferEdges, over = {}) => cutPoints(chamferOn(ring, { chamferEdges, ...over })).map((p) => Math.hypot(p[0], p[1]));
+  assert.ok(radii('all').some((r) => r < 10) && radii('all').some((r) => r > 20), 'every edge is both');
+  assert.ok(radii('drawn').length > 20 && radii('drawn').every((r) => r > 20), 'the one that is drawn');
+  // where none is drawn it says that, and what to set
+  const none = chamferOn(makeBox(40, 40, 10), { chamferEdges: 'drawn' });
+  assert.eq(cutPoints(none).length, 0);
+  assert.ok(/no chamfer 1mm wide is drawn on the edges at Z10.00/.test(notes(none, 'warn')), notes(none));
+});
+
+test('a chamfer along one side of a plate stops where it stops, and nicks neither corner', () => {
+  // 40 x 30 x 10 with the edge along y = 0 broken by 1mm, and the other three sharp
+  const soup = [];
+  const quad = (a, b, c, d) => soup.push(...a, ...b, ...c, ...a, ...c, ...d);
+  const [w, d, h] = [40, 30, 10];
+  quad([0, 0, 0], [0, d, 0], [w, d, 0], [w, 0, 0]);
+  quad([0, 1, h], [w, 1, h], [w, d, h], [0, d, h]);
+  quad([0, 0, h - 1], [w, 0, h - 1], [w, 1, h], [0, 1, h]);
+  quad([0, 0, 0], [w, 0, 0], [w, 0, h - 1], [0, 0, h - 1]);
+  quad([w, d, 0], [0, d, 0], [0, d, h], [w, d, h]);
+  for (const [x, flip] of [[0, true], [w, false]]) {
+    const side = [[x, 0, 0], [x, d, 0], [x, d, h], [x, 1, h], [x, 0, h - 1]];
+    const ring = flip ? side.reverse() : side;
+    for (let i = 1; i + 1 < ring.length; i++) soup.push(...ring[0], ...ring[i], ...ring[i + 1]);
+  }
+  const plate = meshFromSoup(new Float32Array(soup));
+  const g = chamferGeometry(CHAMFER90, { width: 1, clearance: 0.5 });
+  const at = cutPoints(chamferOn(plate, { chamferEdges: 'drawn' })).filter((p) => Math.abs(p[2] - (10 - g.drop)) < 1e-3);
+  const xs = at.map((p) => p[0]);
+  assert.ok(Math.min(...xs) < 0.05 && Math.max(...xs) > 39.95, `all along it: ${Math.min(...xs)} to ${Math.max(...xs)}`);
+  for (const [x, y] of at) {
+    if (x > 0 && x < 40) assert.close(y, -g.offset, 0.03, 'off the wall under it');
+    // the cone is g.engagedRadius wide at the top face, whose corners are at (0, 1) and (40, 1)
+    for (const corner of [0, 40]) assert.ok(Math.hypot(x - corner, y - 1) > g.offset + 1 - 0.05, `into the corner from ${x.toFixed(2)}`);
+  }
+});
+
+test('a chamfer set to another width or another angle than the one that is drawn says so', () => {
+  const plate = makeChamfered(40, 40, 10, 1);
+  assert.ok(/drawn at this edge is 1mm wide and this one is set to 0.5/.test(notes(chamferOn(plate, { chamferWidth: 0.5 }), 'warn')));
+  assert.ok(/set Chamfer width to 1 /.test(notes(chamferOn(plate, { chamferWidth: 2 }), 'warn')));
+  const steep = generateToolpath({
+    type: 'chamfer', name: 'ch', tool: { ...VBIT60, diameter: 6 }, mesh: plate, params: boxParams,
+  });
+  assert.ok(/leans 45° from level and this cutter makes 60° — it takes a 90° cutter/.test(notes(steep, 'warn')), notes(steep));
+});
+
+test('either edge of a drawn chamfer may be the one that is picked', () => {
+  const plate = makeChamfered(40, 40, 10, 1);
+  const g = chamferGeometry(CHAMFER90, { width: 1, clearance: 0.5 });
+  const along = (line) => {
+    const pts = cutPoints(chamferOn(plate, {}, { include: [], avoid: [], cleared: [], edgePaths: [line] }));
+    assert.ok(pts.length > 2, 'the edge is cut');
+    return { y: Math.min(...pts.map((p) => p[1])), z: Math.min(...pts.map((p) => p[2])) };
+  };
+  const line = (y, z) => Array.from({ length: 21 }, (_, i) => [10 + i, y, z]).flat();
+  for (const [name, got] of [['upper', along(line(1, 10))], ['lower', along(line(0, 9))]]) {
+    assert.close(got.y, -g.offset, 0.02, `the ${name} edge: off the wall at Y0`);
+    assert.close(got.z, 10 - g.drop, 0.02, `the ${name} edge: as deep as from the top`);
+  }
+});
+
+test('an edge that runs into a wall is broken up to where the cone meets the wall', () => {
+  // a shelf at Z8 over the right half of a block 20 high
+  const mesh = makeMilled([rectLoop(0, 0, 80, 50)], 20, [{ loops: [rectLoop(50, -1, 81, 51)], floor: 8 }]);
+  const cl = chamferOn(mesh, { topZ: 8 });
+  const pts = cutPoints(cl);
+  assert.ok(pts.some((p) => p[0] > 79), 'the shelf\'s own edge is cut');
+  // the block the wall belongs to is X0..50 by Y0..50, and the cutter 3mm in radius
+  const nearest = Math.min(...pts.map((p) => Math.hypot(Math.max(0, p[0] - 50), Math.max(0, -p[1], p[1] - 50))));
+  assert.ok(nearest >= 3 - 0.03, `nothing nearer the wall than the cutter is wide: ${nearest}`);
+  assert.ok(nearest < 3.1, `and no further from it than that: ${nearest}`);
+  assert.ok(/wall that carries on upward/.test(notes(cl, 'info')), notes(cl));
+});
+
+test('a ledge just under the edge is not cut into to break the edge', () => {
+  // 0.8 below the top along one side, where the tip would be 1.5 down
+  const mesh = makeMilled([rectLoop(0, 0, 60, 40)], 10, [{ loops: [rectLoop(45, -1, 61, 41)], floor: 9.2 }]);
+  const cl = chamferOn(mesh);
+  const pts = cutPoints(cl);
+  assert.ok(pts.some((p) => p[0] < 0), 'the other sides are cut');
+  assert.ok(!pts.some((p) => p[0] > 45.05 && p[1] > 0.05 && p[1] < 39.95), 'and nothing on the ledge');
+  assert.ok(/left as it is — the ground beside it is higher/.test(notes(cl, 'warn')), notes(cl));
 });
 
 // Picking the top face and getting *nothing* was the reported bug, and it had
@@ -304,6 +419,15 @@ test('a bore of assorted holes names the sizes it bored, not the first one', () 
   for (const size of ['⌀6.00', '⌀8.00', '⌀10.00']) {
     assert.ok(said.includes(size), `${size} is bored but not named: ${said}`);
   }
+});
+
+test('a bore deeper than the flutes is warned of when the shank rubs, and not when it is thinner', () => {
+  const run = (shank) => generateToolpath({
+    type: 'bore', name: 'bore', tool: { ...FLAT, diameter: 6, fluteLength: 8, shank: [{ diameter: shank, length: 40 }] },
+    mesh: makeTube(0, 0, 20, 8, 12, 48), params: boreParams,
+  });
+  assert.ok(/8mm of flute, and the shank above them rubs/.test(notes(run(6), 'warn')), notes(run(6)));
+  assert.ok(!/of flute/.test(notes(run(5.7))), notes(run(5.7)));
 });
 
 test('a cutter with no room to move inside the hole says so instead of cutting', () => {

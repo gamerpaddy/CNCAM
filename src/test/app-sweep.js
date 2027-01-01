@@ -21,7 +21,8 @@ const SECTIONS = [
   'toolbar', 'file', 'tree', 'inspector', 'operations', 'setup', 'tools',
   'dialogs', 'viewport', 'program', 'simulation', 'keys', 'lathe', 'drop',
   'drawing', 'catalogs', 'photo', 'projects', 'options', 'machines', 'setup-more',
-  'command', 'picking', 'gizmos', 'checklist', 'splitters', 'menus', 'parts', 'empty', 'five',
+  'command', 'picking', 'gizmos', 'checklist', 'guided', 'whole', 'live', 'splitters', 'menus',
+  'parts', 'empty', 'five',
 ];
 
 export async function sweep({ only = null, log = console.log, keepJob = false } = {}) {
@@ -130,6 +131,8 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
   const keptPrefs = Object.keys(localStorage).filter((k) => k.startsWith('cncam.'))
     .map((k) => [k, localStorage.getItem(k)]);
   const keptStore = store.storeAvailable() ? new Set((await store.listProjects()).map((p) => p.id)) : new Set();
+  const prefs = await import('../app/settings.js');
+  const keptLive = prefs.getSetting('liveUpdate');
 
   // --- stubs ------------------------------------------------------------------
 
@@ -177,11 +180,18 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
   };
 
   async function freshJob() {
+    // Paths that follow an edit by themselves are a second program being computed
+    // behind every press made here. Off, except in the section that is about them.
+    // Asked for every time: one section presses "Reset to defaults".
+    prefs.setSetting('liveUpdate', false);
     actions.clearProject();
     if (doc.machine !== 'mill') actions.setMachine('mill');
     opens.push({ name: 'test-step-plate.stl', buffer: await sample('test-step-plate.stl') });
     await press(toolbarButton('Import'));
     await waitFor(() => doc.project.models.length === 1);
+    // the part arrives in a setup — see the checklist section — and the sections
+    // make their own, counting from none
+    for (const setup of [...doc.setups()]) doc.removeSetup(setup.id);
     addPreset('12mm flat 3FL');
     addPreset('6mm ball');
     addPreset('6mm drill');
@@ -218,7 +228,8 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         check('Escape leaves the name as it was', doc.project.name === 'Sweep plate', doc.project.name);
         actions.undo();
         await settle();
-        check('a rename is undoable', doc.project.name === 'Untitled', doc.project.name);
+        check('a rename is undoable, back to the name the part gave it', doc.project.name === 'test-step-plate',
+          doc.project.name);
         actions.redo();
         await settle();
 
@@ -958,15 +969,22 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         check('and the count goes', $('.tb-count').hidden);
         check('the status line sums the program up', /2 operations · ≈/.test($('.status-summary').textContent),
           $('.status-summary').textContent);
-        const op = setup.operations[0];
+        const [rough, op] = setup.operations;
         doc.updateItem(op.params, { stepdown: (op.params.stepdown ?? 2) + 1 }, 'sweep');
         await settle();
-        check('an edited operation counts as waiting', $('.tb-count').textContent === '1');
+        check('an edited operation counts as waiting', $('.tb-count').textContent === '1', $('.tb-count').textContent);
         check('and its row says its path is stale', !!treeRow(op.name)?.querySelector('.tree-badge.stale'));
         const t0 = performance.now();
         await actions.generate();
         check('Generate recomputes only what changed', /1 unchanged/.test(status()), status());
         note(`incremental generate: ${(performance.now() - t0).toFixed(0)}ms`);
+        // the outline goes by what the roughing ahead of it cleared, so an edit of that is an edit of both
+        doc.updateItem(rough.params, { stepdown: (rough.params.stepdown ?? 2) + 1 }, 'sweep');
+        await settle();
+        check('an edit of the roughing counts the outline behind it as well', $('.tb-count').textContent === '2',
+          $('.tb-count').textContent);
+        await actions.generate();
+        check('and Generate recomputes both', /Generated 2 toolpaths/.test(status()), status());
 
         // an operation that cannot be generated is not counted as waiting on it
         const spare = addPreset('3mm flat 2FL');
@@ -1740,6 +1758,7 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
     // ======================================================================
     if (want('checklist')) {
       await run('checklist', async () => {
+        prefs.setSetting('liveUpdate', false);
         actions.clearProject();
         await settle();
         const next = () => $('.tree-hint .hint-step.next');
@@ -1747,22 +1766,233 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
         check('whose first step is the one to take', /Import/.test(next()?.textContent ?? ''));
         opens.push({ name: 'test-step-plate.stl', buffer: await sample('test-step-plate.stl') });
         await press(next());
-        await waitFor(() => doc.project.models.length === 1);
+        await waitFor(() => doc.setups().length === 1);
         check('the step imports', doc.project.models.length === 1);
-        check('and the next one lights up', /cutter/.test(next()?.textContent ?? ''), next()?.textContent);
+        check('and the part arrives in a setup of its own, opened', doc.setups().length === 1
+          && doc.selection?.kind === 'setup');
+        check('in a project called after it', doc.project.name === 'test-step-plate', doc.project.name);
+        const undo = toolbarButton('Undo');
+        check('all of which is one undo, and offered at once', !undo.disabled
+          && /import test-step-plate/.test(undo.title), undo.title);
+        check('the next step reads the part', /Propose/.test(next()?.textContent ?? ''), next()?.textContent);
+        doc.select(null);
+        await settle();
+        const stockStep = byText('.tree-hint button.hint-step.done', '') ?? null;
+        await press(stockStep);
+        check('the stock step is ticked and still opens the setup', doc.selection?.kind === 'setup');
+        check('an empty setup offers to be filled', !!byText('#props button', 'Propose operations'));
+
         await press(next());
         const dialog = openDialog();
-        await press($('.lib-item', dialog));
-        await press($('.lib-actions button.primary', dialog));
-        check('the cutter step opens the library', doc.project.tools.length === 1);
+        const offered = $$('.feature-list input[type=checkbox]', dialog);
+        check('it lists what the part asks for', !!dialog?.classList.contains('feature-plan')
+          && offered.length >= 2, `${offered.length}`);
+        const ticked = offered.filter((box) => box.checked).length;
+        await press($('button.primary', dialog));
+        const ops = doc.setups()[0].operations;
+        check('the ticked ones become operations', ops.length === ticked, `${ops.length} of ${ticked}`);
+        check('each holding a cutter', ops.every((op) => doc.project.tools.some((t) => t.id === op.toolId)));
+        const top = doc.machineRecord().spindleMax;
+        check('none of which asks for more than the spindle has', doc.project.tools
+          .every((t) => t.spindleRpm <= top), doc.project.tools.map((t) => t.spindleRpm).join());
+        check('then it is Generate\'s turn', /Generate/.test(next()?.textContent ?? ''), next()?.textContent);
         await press(next());
-        check('the stock step makes a setup', doc.setups().length === 1);
-        await press(next());
-        check('the operations step opens the picker', !!openDialog()?.classList.contains('strategy-dialog'));
-        await press($('button.primary', openDialog()));
-        await press(next());
-        await waitFor(() => doc.toolpaths.size > 0 && !$('.tb-primary').disabled);
-        check('the last step generates, and the list stands down', doc.toolpaths.size > 0 && !$('.tree-hint.on'));
+        await waitFor(() => ops.every((op) => doc.toolpaths.has(op.id)) && !$('.tb-primary').disabled, 60000);
+        check('which computes them all, and the list stands down', ops.every((op) => doc.toolpaths.has(op.id))
+          && !$('.tree-hint.on'));
+        check('a note to read is not shown as a failure', !$('.status-text').classList.contains('error'), status());
+        while (doc.undoStack.canUndo) actions.undo();
+        await settle();
+        check('undo goes all the way back to nothing', doc.project.models.length === 0
+          && doc.project.tools.length === 0 && doc.setups().length === 0 && doc.project.name === 'Untitled');
+      });
+    }
+
+    // ======================================================================
+    if (want('guided')) {
+      await run('guided', async () => {
+        prefs.setSetting('liveUpdate', false);
+        actions.clearProject();
+        await settle();
+        const offers = $$('.viewport-empty-samples button');
+        check('an empty viewport offers parts to try', offers.length >= 3, `${offers.length}`);
+        await press(offers.find((b) => b.textContent === 'Slopes') ?? offers[0]);
+        await waitFor(() => doc.setups().length === 1);
+        check('and pressing one opens it, ready to work on', doc.project.models.length === 1
+          && doc.setups().length === 1);
+        const setup = doc.setups()[0];
+
+        // an operation added by hand to a rack nobody has filled
+        await press(byText('#tree .tree-add-op', 'Propose'));
+        check('the tree offers to read the part while the setup is empty',
+          !!openDialog()?.classList.contains('feature-plan'));
+        await closeDialogs();
+        const op = actions.addOperationTo(setup, 'parallel3d');
+        await settle();
+        const ball = doc.project.tools.find((t) => t.id === op.toolId);
+        check('an operation added by hand is given a cutter that suits it', ball?.type === 'ball'
+          && ball.suggested === true, ball?.name);
+        const second = actions.addOperationTo(setup, 'contour2d');
+        await settle();
+        check('and so is the next one', doc.project.tools.length === 2
+          && doc.project.tools.find((t) => t.id === second.toolId)?.type === 'flat');
+        actions.undo();
+        await settle();
+        check('the operation and its cutter are one undo', doc.project.tools.length === 1
+          && setup.operations.length === 1);
+
+        // saying it is a cutter one has
+        doc.select('tool', ball.id);
+        await settle();
+        const mine = byText('#props button', 'I have this one');
+        check('a made-up cutter says that it is', !!mine);
+        await press(mine);
+        check('and can be made one\'s own', !ball.suggested && !byText('#props button', 'I have this one'));
+        const third = actions.addOperationTo(setup, 'drill');
+        await settle();
+        check('after which nothing is made up any more', doc.project.tools.length === 1 && !third.toolId);
+        check('and the operation says it has none', $('.status-text').classList.contains('error'), status());
+        doc.removeOperation(third.id);
+
+        // a speed the machine does not have
+        doc.updateItem(ball, { spindleRpm: 40000, feedCut: 4000, feedPlunge: 1000 }, 'edit tool');
+        await actions.generate();
+        await settle();
+        doc.select('setup', setup.id);
+        await settle();
+        const fit = byText('#props button', 'Fit the speeds');
+        check('a speed over the spindle is offered to be fitted', !!fit);
+        await press(fit);
+        const machine = doc.machineRecord();
+        check('and is brought inside it, feeds and all', ball.spindleRpm <= machine.spindleMax
+          && ball.feedCut < 4000 && ball.feedPlunge < 1000, `${ball.spindleRpm} rpm, F${ball.feedCut}`);
+        actions.undo();
+        await settle();
+        check('in one undo', ball.spindleRpm === 40000 && ball.feedCut === 4000);
+      });
+    }
+
+    // ======================================================================
+    if (want('whole')) {
+      // A part from the samples to a program that makes it, pressing what the
+      // window puts forward and nothing else: once milled and once turned.
+      await run('whole', async () => {
+        prefs.setSetting('liveUpdate', false);
+        const through = async (sampleName, machine) => {
+          if (doc.machine !== 'mill') actions.setMachine('mill');
+          actions.clearProject();
+          await settle();
+          await press($$('.viewport-empty-samples button').find((b) => b.textContent === sampleName));
+          await waitFor(() => doc.setups().length === 1);
+          check(`${sampleName} opens on the machine it is for`, doc.machine === machine, doc.machine);
+          const setup = doc.setups()[0];
+          await press(byText('#tree .tree-add-op', 'Propose'));
+          check(`${sampleName}: the plan is there to look at`, !!openDialog()?.classList.contains('feature-plan'));
+          const offered = $$('.feature-plan input[type="checkbox"]:checked').length;
+          await press(byText('.feature-plan button', 'Add the ticked'));
+          await waitFor(() => setup.operations.length > 0);
+          check(`${sampleName}: what was ticked is in the setup`, setup.operations.length === offered,
+            `${setup.operations.length} of ${offered}`);
+          await press($('.tb-primary'));
+          await waitFor(() => setup.operations.every((o) => doc.toolpaths.get(o.id))
+            && !$('.tb-primary').disabled, 60000);
+          const cuts = (o) => (doc.toolpaths.get(o.id)?.count ?? 0) > 0;
+          check(`${sampleName}: every operation has a path`, setup.operations.every(cuts),
+            setup.operations.filter((o) => !cuts(o)).map((o) => o.name).join());
+          const warned = setup.operations.flatMap((o) => (doc.toolpaths.get(o.id)?.notes ?? [])
+            .filter((n) => n.level === 'warn').map((n) => `${o.name}: ${n.text}`));
+          check(`${sampleName}: and none of them has a complaint`, warned.length === 0, warned.join(' / '));
+          await press(toolbarButton('Simulate'));
+          await waitFor(() => c.ui.timeline.visible && !$('.tb-primary').disabled, 60000);
+          check(`${sampleName}: the program can be watched`, c.ui.timeline.visible);
+          await press($('#sim [aria-label="Close simulation"]'));
+          return setup;
+        };
+
+        const milled = await through('Clamp', 'mill');
+        check('a milled part is roughed, finished and drilled',
+          ['adaptive', 'drill'].every((type) => milled.operations.some((o) => o.type === type)),
+          milled.operations.map((o) => o.name).join());
+
+        const turned = await through('Shaft', 'turn');
+        check('a turned part is faced first and parted off last', turned.operations[0].type === 'turnFace'
+          && turned.operations.at(-1).type === 'turnPart', turned.operations.map((o) => o.name).join());
+        const added = actions.addOperationTo(turned, 'turnFinish');
+        await settle();
+        check('and what is added by hand goes in before it is off the bar',
+          turned.operations.at(-1).type === 'turnPart' && turned.operations.at(-2).id === added.id,
+          turned.operations.map((o) => o.name).join());
+        if (doc.machine !== 'mill') await press(byText('.machine-tab', 'Mill'));
+      });
+    }
+
+    // ======================================================================
+    if (want('live')) {
+      await run('live', async () => {
+        await freshJob();
+        actions.addSetup();
+        const setup = doc.setups()[0];
+        const rough = actions.addOperationTo(setup, 'clear2d');
+        const outline = actions.addOperationTo(setup, 'contour2d');
+        await settle();
+        await tick(900);
+        check('switched off, nothing is computed until it is asked for', doc.toolpaths.size === 0);
+        c.ui.setGcodeOpen(false);
+        const folded = $('#gcode').classList.contains('collapsed');
+        prefs.setSetting('liveUpdate', true);
+        c.applySettings('liveUpdate');
+        check('switched on, what is missing is computed', await waitFor(() => doc.toolpaths.size === 2, 20000));
+        await waitFor(() => !actions.generating());
+        await settle();
+        check('without opening the G-code panel', $('#gcode').classList.contains('collapsed') === folded);
+
+        const was = doc.toolpaths.get(outline.id);
+        const other = doc.toolpaths.get(rough.id);
+        const said = 'the line belongs to whoever spoke last';
+        // (along a wall that has been roughed it is the flutes that say how deep a lap goes,
+        // and the stepdown by itself would change nothing)
+        doc.updateItem(outline.params, { deepLaps: false, stepdown: outline.params.stepdown / 2 }, 'edit stepdown');
+        c.ui.setStatus(said);
+        check('an edit is followed by its path', await waitFor(() => doc.toolpaths.get(outline.id) !== was, 20000));
+        await waitFor(() => !actions.generating());
+        await settle();
+        check('and by no other', doc.toolpaths.get(rough.id) === other);
+        check('it does not talk over the status line', status() === said, status());
+        check('the time says what the edit did to it', /\([+−]/.test($('.status-summary').textContent),
+          $('.status-summary').textContent);
+        check('Generate has nothing left to count', $('.tb-count').hidden);
+
+        // a row of quick edits makes one path, of the last of them
+        const before = doc.toolpaths.epoch;
+        for (const stepdown of [1.9, 2.3, 2.7]) {
+          doc.updateItem(outline.params, { stepdown }, 'edit stepdown');
+          await tick(120);
+        }
+        await waitFor(() => doc.toolpaths.epoch !== before && !actions.generating(), 20000);
+        await tick(900);
+        check('a row of quick edits is one path', doc.toolpaths.epoch === before + 1,
+          `${doc.toolpaths.epoch - before} paths`);
+
+        // it stands aside for a simulation, and catches up when that is closed
+        await actions.simulateOrGenerate();
+        await waitFor(() => !!c.simulation, 20000);
+        const watched = doc.toolpaths.epoch;
+        doc.updateItem(outline.params, { stepdown: 4 }, 'edit stepdown');
+        await tick(1200);
+        check('an edit leaves a simulation that is open alone', !!c.simulation && doc.toolpaths.epoch === watched);
+        actions.closeSimulation();
+        check('and is followed once it is closed', await waitFor(() => doc.toolpaths.epoch !== watched, 20000));
+        await waitFor(() => !actions.generating());
+
+        // Generate pressed on top of one that is following
+        doc.updateItem(outline.params, { stepdown: 5 }, 'edit stepdown');
+        await waitFor(() => actions.generating(), 3000, 5);
+        await press($('.tb-primary'));
+        await waitFor(() => !actions.generating() && !$('.tb-primary').disabled, 20000);
+        await settle();
+        check('Generate can be pressed while one is following', /up to date|Generated|est\./.test(status()), status());
+        prefs.setSetting('liveUpdate', false);
+        c.applySettings('liveUpdate');
       });
     }
 
@@ -1903,6 +2133,7 @@ export async function sweep({ only = null, log = console.log, keepJob = false } 
     window.showSaveFilePicker = originals.save;
     window.showDirectoryPicker = originals.dir;
     if (navigator.clipboard && originals.clip) navigator.clipboard.writeText = originals.clip;
+    prefs.setSetting('liveUpdate', keptLive);
     if (!keepJob) {
       const confirmNow = window.confirm;
       window.confirm = () => true;

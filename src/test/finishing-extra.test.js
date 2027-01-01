@@ -17,7 +17,9 @@ import { generateToolpath } from '../engine/toolpath.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
 import { eachMove, FEED, OP } from '../engine/cl.js';
 import { scallopSpacing, scallopRadius } from '../engine/strategies/scallop.js';
-import { makePocketBlock, makeRamp, makeBox } from './fixtures.js';
+import {
+  makePocketBlock, makeRamp, makeBox, makeMilled, makeRevolved, rectLoop,
+} from './fixtures.js';
 import { createOperation } from '../doc/schema.js';
 import { pickToolFor } from '../engine/tool-match.js';
 
@@ -127,6 +129,86 @@ test('a surface with no inside corner has nothing for a pencil, and says so', ()
   assert.ok(cl.notes.some((n) => n.level === 'warn' && /nothing to clean/.test(n.text)), cl.notes.map((n) => n.text).join(' | '));
 });
 
+// Thinning the residue to a line takes the ends off it with the sides. A ball is in the
+// corner only where its axis is, so the last radius of an open step was never finished,
+// and a step narrower than two cutters was left out altogether.
+test('the pencil runs an open corner from one end of it to the other', () => {
+  for (const wide of [40, 9]) {
+    const mesh = makeMilled([rectLoop(0, 0, wide, 40)], 20, [{ loops: [rectLoop(-1, -1, 41, 15)], floor: 12 }]);
+    const stock = { kind: 'box', min: [0, 0, 0], max: [wide, 40, 20] };
+    const path = cuts(run('pencil', mesh, stock, ball(6)));
+    assert.ok(path.length >= 2, `${wide}mm wide: the corner is found`);
+    const xs = path.map((p) => p[0]);
+    assert.close(Math.min(...xs), 0, 0.05, `${wide}mm wide: from the edge`);
+    assert.close(Math.max(...xs), wide, 0.05, `${wide}mm wide: to the edge`);
+    for (const [, y, z] of path) {
+      assert.close(y, 12, 0.02, 'a radius off the wall');
+      assert.close(z, 12, 0.02, 'on the floor');
+    }
+  }
+});
+
+test('the pencil goes along all four sides of a pocket with corners of its own radius or less', () => {
+  // In such a corner the cutter touches both walls, and a place off the one is inside the
+  // other. The side that ends there was two points, and went with that one.
+  for (const [wide, long, corner] of [[10, 18, 2], [10, 18, 0], [14, 9, 3], [8, 22, 1]]) {
+    const mesh = makeMilled([rectLoop(0, 0, 50, 40)], 20, [{ loops: [rectLoop(20, 10, 20 + wide, 10 + long, corner)], floor: 8 }]);
+    const stock = { kind: 'box', min: [0, 0, 0], max: [50, 40, 20] };
+    const tool = { ...ball(6), type: 'bull', cornerRadius: 1, fluteLength: 20 };
+    const cl = run('pencil', mesh, stock, tool);
+    const said = `${wide} x ${long}, corners of ${corner}`;
+    const sides = { left: [0, 23], right: [0, 17 + wide], front: [1, 13], back: [1, 7 + long] };
+    const along = { left: 0, right: 0, front: 0, back: 0 };
+    let at = null;
+    eachMove(cl, (op, x, y, z, i, j, k, feed) => {
+      if (at && op === OP.LINE && feed !== FEED.RAPID && Math.abs(z - 8) < 0.02) {
+        for (const [side, [axis, where]] of Object.entries(sides)) {
+          if (Math.abs([x, y][axis] - where) < 0.06 && Math.abs(at[axis] - where) < 0.06) along[side] += Math.hypot(x - at[0], y - at[1]);
+        }
+      }
+      at = [x, y, z];
+    });
+    assert.ok(Math.min(along.left, along.right) >= long - 6.8, `${said}: ${JSON.stringify(along)}`);
+    assert.ok(Math.min(along.front, along.back) >= wide - 6.8, `${said}: ${JSON.stringify(along)}`);
+    for (const [x, y, z] of cuts(cl)) {
+      if (z < 19.9) assert.ok(x > 22.99 && x < 17.01 + wide && y > 12.99 && y < 7.01 + long, `${said}: in the wall at ${x},${y},${z}`);
+    }
+  }
+});
+
+test('the corners of a cross of channels are each gone along once', () => {
+  const mesh = makeMilled([rectLoop(0, 0, 40, 40)], 20, [
+    { loops: [rectLoop(-1, 15, 41, 25)], floor: 12 }, { loops: [rectLoop(15, -1, 25, 41)], floor: 12 },
+  ]);
+  const cl = run('pencil', mesh, { kind: 'box', min: [0, 0, 0], max: [40, 40, 20] }, ball(6));
+  let length = 0;
+  let at = null;
+  eachMove(cl, (op, x, y, z, i, j, k, feed) => {
+    if (at && op === OP.LINE && feed !== FEED.PLUNGE) length += Math.hypot(x - at[0], y - at[1]);
+    at = [x, y];
+  });
+  // two sides of 15 and a quarter turn of radius 3 round each of the four posts
+  const once = 4 * (15 + 15 + (Math.PI / 2) * 3);
+  assert.ok(length > once - 4 && length < once * 1.15, `${length.toFixed(0)}mm for ${once.toFixed(0)}mm of corner`);
+});
+
+// The bigger cutter comes down round the rim of a slope with its axis past the edge of
+// the part. Kept on the part, and asked for at every eighth of its radius only, it left
+// a crease all over a plain dome and the pencil went round it.
+test('a plain dome has no corner for a pencil to go along', () => {
+  const R = 26.8;
+  const dome = [[0, 0], [23, 0]];
+  for (let n = 0; n <= 24; n++) {
+    const a = (Math.asin(23 / R) * (24 - n)) / 24;
+    dome.push([R * Math.sin(a), R * Math.cos(a) - (R - 13)]);
+  }
+  const mesh = makeRevolved(dome, 128);
+  const stock = { kind: 'box', min: [-26, -26, 0], max: [26, 26, 14] };
+  for (const tool of [ball(10), { ...ball(10), type: 'flat' }]) {
+    assert.eq(cuts(run('pencil', mesh, stock, tool)).length, 0, `${tool.type}: nothing to go along`);
+  }
+});
+
 test('a reference cutter no bigger than the pencil is refused with the reason', () => {
   const { mesh } = makePocketBlock(POCKET);
   const cl = run('pencil', mesh, POCKET_STOCK, ball(2), { pencilRefDiameter: 2 });
@@ -217,7 +299,9 @@ test('on a 45 degree plane the passes are the designed distance apart along the 
   const tool = ball(6);
   const cl = run('scallop', makeRamp(40, 40, 40), RAMP_STOCK, tool, { scallopHeight: 0.05 });
   assert.ok(cuts(cl).length > 200, 'passes were made');
-  const design = scallopSpacing(3, 0.05) * 0.95;
+  // the textbook spacing itself: the field can only err towards closer passes, so
+  // nothing is taken off for it
+  const design = scallopSpacing(3, 0.05);
   const gaps = neighbourGaps(cl, inside);
   assert.ok(gaps.count > 500, `${gaps.count} points measured`);
   assert.close(gaps.median, design, design * 0.03, `median ${gaps.median.toFixed(3)} against a design of ${design.toFixed(3)}`);
@@ -227,11 +311,11 @@ test('on a 45 degree plane the passes are the designed distance apart along the 
 test('a raster of the same plan step is 41 per cent too wide on that plane, which is what scallop corrects', () => {
   const tool = ball(6);
   const s = scallopSpacing(3, 0.05);
-  const raster = run('parallel3d', makeRamp(40, 40, 40), RAMP_STOCK, tool, { stepover: s / 6, pattern: 'zigzag', angleDeg: 90 });
+  const raster = run('parallel3d', makeRamp(40, 40, 40), RAMP_STOCK, tool, { stepover: s / 6, pattern: 'zigzag', angleDeg: 90, angleAuto: false });
   const gaps = neighbourGaps(raster, inside);
   assert.close(gaps.median, s * Math.SQRT2, 0.02, `the raster is ${gaps.median.toFixed(3)} apart on the surface, ${s.toFixed(3)} in plan`);
   const scallop = neighbourGaps(run('scallop', makeRamp(40, 40, 40), RAMP_STOCK, tool, { scallopHeight: 0.05 }), inside);
-  assert.ok(Math.abs(scallop.median - s * 0.95) < Math.abs(gaps.median - s * 0.95) / 5, 'scallop is far nearer the design');
+  assert.ok(Math.abs(scallop.median - s) < Math.abs(gaps.median - s) / 5, 'scallop is far nearer the design');
 });
 
 test('a smaller scallop height asks for closer passes, in the proportion the formula says', () => {

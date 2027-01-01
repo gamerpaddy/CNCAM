@@ -19,6 +19,8 @@ import {
 import { Document } from '../doc/document.js';
 import { createSetup, createOperation, createTool, OP_TYPES } from '../doc/schema.js';
 import { pickToolFor, noSideToCutWith } from '../engine/tool-match.js';
+import { isFiveAxisOp } from '../engine/five/ops.js';
+import { fiveAxisEnabled } from '../app/settings.js';
 
 const inBrowser = typeof document !== 'undefined';
 
@@ -244,7 +246,9 @@ test('the picker offers the strategies this setup can use, and marks the current
   const dialog = openStrategyPicker({ current: 'bore', onPick: (t) => { picked = t; } });
   try {
     const cards = [...dialog.querySelectorAll('.strategy-card')];
-    assert.eq(cards.length, MILLING_OPS.length, 'one card per milling strategy');
+    // simultaneous 5-axis is behind Options → Experimental, and not offered until then
+    const offered = MILLING_OPS.filter((type) => !isFiveAxisOp(type) || fiveAxisEnabled());
+    assert.eq(cards.length, offered.length, 'one card per milling strategy');
     const checked = cards.filter((c) => c.classList.contains('checked'));
     assert.eq(checked.length, 1, 'exactly one is selected on open');
     assert.ok(checked[0].textContent.includes(OP_LABELS.bore), 'and it is the current strategy');

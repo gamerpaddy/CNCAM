@@ -8,7 +8,7 @@ import { generateToolpath } from '../engine/toolpath.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import { silhouetteAbove, projectTriangleBand, SilhouetteStack } from '../geom/silhouette.js';
 import { loopsBounds, loopArea } from '../geom/clipper.js';
-import { makeBox, makeMushroom, makePocketBlock, makeTube } from './fixtures.js';
+import { makeBox, makeMushroom, makePocketBlock, makeRamp, makeTube } from './fixtures.js';
 
 const TOOL = {
   number: 1, diameter: 6, spindleRpm: 10000, feedCut: 800, feedPlunge: 300,
@@ -72,6 +72,20 @@ test('silhouette complexity stays bounded as it descends', () => {
   // hundreds of loops means slivers are piling up again
   assert.ok(worstLoops <= 8, `silhouette fragmented into ${worstLoops} loops`);
   assert.ok(worstVerts <= 200, `silhouette grew to ${worstVerts} vertices`);
+});
+
+// Accumulating from the top down, the stack knows the last height it was at and nothing
+// above it. A waterline that looks at a few heights to plan its laps and then cuts them
+// was told the outline at the foot of the part for every one of them: a flat cutter went
+// round a wedge at its full size all the way up, and never touched the slope.
+test('the silhouette at a height is the same whatever was asked before it', () => {
+  const mesh = makeRamp(40, 30, 10);
+  const size = (loops) => loops.reduce((sum, loop) => sum + loopArea(loop), 0);
+  const stack = new SilhouetteStack(mesh, { tolerance: 0.01 });
+  for (const z of [6, 1, 8, 8, 4, 9.5, 0.5]) {
+    assert.close(size(stack.down(z)), size(silhouetteAbove(mesh, z, { tolerance: 0.01 })), 0.02, `at Z${z}`);
+  }
+  assert.ok(size(stack.down(9)) < size(stack.down(2)) / 4, 'and there is less of it higher up');
 });
 
 test('a wall of vertical triangles contributes no sliver loops', () => {

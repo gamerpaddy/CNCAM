@@ -1,10 +1,11 @@
 // Feature recognition: what the part says it has, and the operations proposed
 // for it. The parts are the round-numbered samples, so every count and size is a
 // fact about the part and not about the answer: a hole plate with four 6mm holes,
-// a 10mm, a 20mm and a blind 8mm; a step plate with one 36 x 20 pocket.
+// a 10mm, a 20mm and a blind 8mm.
 //
 // Each proposal is then *generated* — the point of recognising a pocket is that
-// the pocket strategy cuts it, not that a label said so.
+// the pocket strategy cuts it, not that a label said so. Whether the whole list
+// makes the whole part is milling-plan.test.js, which cuts it.
 
 import { test, assert } from './runner.js';
 import { parseSTL } from '../io/stl.js';
@@ -16,8 +17,9 @@ import { createTool } from '../doc/schema.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
 import { generateToolpath } from '../engine/toolpath.js';
 import { OP, MOVE_STRIDE } from '../engine/cl.js';
-import { makePocketAndHole, makeRevolved, makePocketBlock } from './fixtures.js';
+import { makePocketAndHole, makeRevolved, makePocketBlock, makeMilled, rectLoop, circleLoop } from './fixtures.js';
 import { roomAroundHole } from '../engine/strategies/drill.js';
+import { reachCheck, shankRubs } from '../engine/tool-geometry.js';
 
 async function sample(name, margin = 1) {
   const mesh = meshFromSoup(parseSTL(await loadSampleBuffer(name)));
@@ -39,9 +41,9 @@ test('a plate of holes: every size found, counted and told through from blind', 
   assert.ok(!byId(r, 'drill-20'));
   // each drill op takes only its own size
   assert.ok(byId(r, 'drill-6').params.diameterTol <= 0.1);
-  // the spot operation takes every hole, the 20mm one included, and says so
-  assert.ok(/Spot the 7 holes/.test(byId(r, 'spot').label), byId(r, 'spot').label);
-  assert.ok(/large one is only marked/.test(byId(r, 'spot').detail), byId(r, 'spot').detail);
+  // a spot for every hole that is drilled: the 20mm one is milled and needs none
+  assert.ok(/Spot the 6 holes/.test(byId(r, 'spot').label), byId(r, 'spot').label);
+  assert.eq(byId(r, 'spot').params.drilledUpTo, 10, 'and it is told where the drilled ones end');
   assert.eq(r.proposals.filter((p) => p.opType === 'drill').length, 3);
 });
 
@@ -63,15 +65,21 @@ test('a plate with billet round it is faced and has its outline cut, in running 
   assert.ok(!byId(exact, 'face') && !byId(exact, 'outline'));
 });
 
-test('a pocket is found with its floor and the narrowest width that limits the cutter', async () => {
-  const { mesh, stock } = await sample('test-step-plate.stl');
-  const r = recogniseFeatures(mesh, { stock });
+test('a pocket is found with its floor, the cutters that clear it and the narrowest width they have to go in', () => {
+  // 36 x 20 with sharp corners, 10 deep, in the middle of a plate
+  const mesh = makeMilled([rectLoop(0, 0, 100, 70)], 25, [{ loops: [rectLoop(32, 25, 68, 45)], floor: 15 }]);
+  const r = recogniseFeatures(mesh, { stock: { min: [-1, -1, 0], max: [101, 71, 26] } });
   const pocket = byId(r, 'pocket');
   assert.ok(pocket, 'one pocket');
-  assert.ok(/down to Z15/.test(pocket.label), pocket.label);
-  // the pocket is 36 x 20 (x 32..68, y 25..45): 20 across at its narrowest
+  assert.ok(/^Pocket, down to Z15$/.test(pocket.label), pocket.label);
+  assert.ok(/20 mm across/.test(pocket.detail), pocket.detail);
   assert.close(inscribedDiameter([32, 25, 68, 25, 68, 45, 32, 45]), 20, 0.1);
-  assert.ok(Math.abs(pocket.toolSpec.maxDiameter - 18) < 0.3, `a cutter no wider than 90% of it: ${pocket.toolSpec.maxDiameter}`);
+  assert.ok(pocket.toolSpec.maxDiameter <= 12 && pocket.toolSpec.maxDiameter >= 8, `a large cutter for most of it: ${pocket.toolSpec.maxDiameter}`);
+  // and a small one for the corners, which says what it leaves of them
+  const corners = r.proposals.find((p) => p.id.startsWith('rest-'));
+  assert.ok(/4 inside corners/.test(corners.label), corners.label);
+  assert.ok(/3 mm radius/.test(corners.detail), corners.detail);
+  assert.ok(corners.params.restMachining, 'only where the large one could not');
   assert.ok(!r.proposals.some((p) => p.opType === 'drill'), 'a plate with a pocket and no holes has no drills');
 });
 
@@ -140,7 +148,7 @@ function countDrills(cl) {
 }
 
 test('every proposed operation cuts what it was proposed for, and nothing warns that it found nothing', async () => {
-  for (const [file, expectDrills] of [['test-hole-plate.stl', { 'drill-6': 4, 'drill-8': 1, 'drill-10': 1, spot: 7 }], ['test-step-plate.stl', {}]]) {
+  for (const [file, expectDrills] of [['test-hole-plate.stl', { 'drill-6': 4, 'drill-8': 1, 'drill-10': 1, spot: 6 }], ['test-step-plate.stl', {}]]) {
     const { mesh, stock } = await sample(file, 2);
     const r = recogniseFeatures(mesh, { stock });
     let rack = [];
@@ -191,21 +199,20 @@ test('a STEP cube read by OpenCASCADE has no features invented on it', async () 
 // part, and a profile at any one depth is the wrong shape for it.
 const bevelRing = () => makeRevolved([[10, 0], [30, 0], [30, 4], [22, 12], [10, 12], [10, 0]]);
 
-test('a ring with a bevel is proposed the roughing and the finishing of the slope, after the face and before the holes and outline', () => {
+test('a ring with a bevel is roughed, its slope finished and then its outline, and the hole in it with that', () => {
   const mesh = bevelRing();
   const b = computeBounds(mesh.positions);
   const stock = { kind: 'box', min: [b.min[0] - 2, b.min[1] - 2, b.min[2]], max: [b.max[0] + 2, b.max[1] + 2, b.max[2] + 2] };
   const r = recogniseFeatures(mesh, { stock });
-  const order = r.proposals.map((p) => p.opType);
-  assert.ok(order.includes('waterline'), `the 45° bevel is steep enough for waterline: ${order}`);
-  assert.ok(!order.includes('parallel3d'), 'and there is no shallow slope on the part');
-  assert.ok(order.indexOf('face') < order.indexOf('adaptive') && order.indexOf('adaptive') < order.indexOf('waterline'), order.join());
-  assert.eq(order[order.length - 1], 'contour2d');
-  const finish = byId(r, 'slope-waterline');
+  assert.eq(r.proposals.map((p) => p.id).join(), 'face,rough,slopes,outline');
+  const finish = byId(r, 'slopes');
+  assert.eq(finish.opType, 'scallop', 'at 45° rings are the quick way');
   assert.eq(finish.toolSpec.family, 'ball');
-  // 8 in plan by 8 high: 45° exactly, and the area is the cone's, 2*pi*r*8 about r 26
-  assert.ok(/4[0-9]°|45°/.test(finish.detail) || /about 4/.test(finish.detail), finish.detail);
-  assert.ok(Math.abs(Math.round(recogniseFeatures(mesh, { stock }).summary.match(/(\d+)°/)[1]) - 45) <= 1, r.summary);
+  assert.ok(finish.params.restMachining, 'and the faced top is finished already');
+  // 8 in plan by 8 high: 45° exactly
+  assert.ok(/about 45°/.test(finish.detail), finish.detail);
+  assert.ok(Math.abs(Number(r.summary.match(/(\d+)°/)[1]) - 45) <= 1, r.summary);
+  assert.eq(byId(r, 'outline').params.profile, 'all', 'the ⌀20 hole is a wall like the outside one');
 });
 
 test('flat plates, pockets and holes alone are not slopes', async () => {
@@ -216,16 +223,19 @@ test('flat plates, pockets and holes alone are not slopes', async () => {
   }
 });
 
-test('a shallow slope gets a raster, not a waterline; a dome and a ramp together get both', async () => {
-  const { mesh, stock } = await sample('test-slope.stl');
-  const r = recogniseFeatures(mesh, { stock });
-  const ids = r.proposals.map((p) => p.id);
-  assert.ok(ids.includes('slope-parallel') || ids.includes('slope-waterline'), ids.join());
-  // a gentle ramp: 10 degrees
-  const ramp = makeRevolved([[10, 0], [30, 0], [30, 8], [12, 11], [10, 11], [10, 0]]);
-  const rb = computeBounds(ramp.positions);
-  const rr = recogniseFeatures(ramp, { stock: { min: [rb.min[0], rb.min[1], rb.min[2]], max: [rb.max[0], rb.max[1], rb.max[2] + 1] } });
-  assert.ok(byId(rr, 'slope-parallel') && !byId(rr, 'slope-waterline'), rr.proposals.map((p) => p.id).join());
+test('slopes get one finishing pass, the one that suits most of them', async () => {
+  const finisher = (mesh) => {
+    const b = computeBounds(mesh.positions);
+    const r = recogniseFeatures(mesh, { stock: { min: [...b.min], max: [b.max[0], b.max[1], b.max[2] + 1] } });
+    const slopes = r.proposals.filter((p) => ['waterline', 'parallel3d', 'scallop'].includes(p.opType) && !p.params.levelOnly);
+    assert.eq(slopes.length, 1, r.proposals.map((p) => p.id).join());
+    return slopes[0].opType;
+  };
+  // a cone with its side at 10, at 55 and at 80 degrees from level
+  assert.eq(finisher(makeRevolved([[10, 0], [30, 0], [30, 8], [12, 11], [10, 11], [10, 0]])), 'parallel3d');
+  assert.eq(finisher(makeRevolved([[0, 0], [30, 0], [30, 4], [20, 18.3], [0, 18.3]])), 'scallop');
+  assert.eq(finisher(makeRevolved([[0, 0], [30, 0], [30, 4], [27.5, 18.2], [0, 18.2]])), 'waterline');
+  assert.eq(finisher((await sample('test-slope.stl')).mesh), 'parallel3d');
 });
 
 test('every slope proposal generates a toolpath with the ball it names', () => {
@@ -268,6 +278,50 @@ test('with tools of its own the project is held to them: nothing is made, and wh
   assert.ok(toolForSpec({ family: 'drill', diameter: 8 }, rack, { rackOnly: false }).created);
 });
 
+test('a cutter that is made goes as deep as it is asked to: an end mill by a neck, a drill by its flutes', () => {
+  const made = (spec) => toolForSpec(spec, [], { material: 'aluminium' }).tool;
+  const plain = made({ family: 'flat', maxDiameter: 5, reach: 12 });
+  assert.eq(plain.shank.length, 1, 'within its flutes it is an ordinary one');
+  const long = made({ family: 'flat', maxDiameter: 5, reach: 22.4 });
+  assert.eq(long.fluteLength, plain.fluteLength, 'the flutes are no longer, so it is as stiff as it can be');
+  assert.ok(long.shank[0].diameter < 5 && reachCheck(long, 22.4).ok, `reaches ${reachCheck(long, Infinity).maxDepth}`);
+  assert.ok(/24mm reach/.test(long.name), `and says so, for whoever has to buy it: ${long.name}`);
+  // the size of an outline's cutter is a preference, and its shank is no wider than it is
+  assert.eq(made({ family: 'flat', maxDiameter: 12, soft: true, reach: 50 }).shank.length, 1);
+  assert.ok(made({ family: 'drill', diameter: 3, reach: 30 }).fluteLength >= 30);
+  assert.eq(made({ family: 'drill', diameter: 3, reach: 12 }).fluteLength, 24);
+  assert.eq(made({ family: 'drill', diameter: 3, reach: 200 }).fluteLength, 36, 'no longer than they come');
+  // one that was made and is too short is not the one for a deeper slot
+  const second = toolForSpec({ family: 'flat', maxDiameter: 5, reach: 22.4 }, [plain], { rackOnly: false });
+  assert.ok(second.created && reachCheck(second.tool, 22.4).ok);
+});
+
+test('a cutter that was made is taken again for its own size only, and a square one where a corner is to be square', () => {
+  const made = (spec, have = []) => toolForSpec({ family: 'flat', square: true, ...spec }, have, { material: 'aluminium', rackOnly: false });
+  const small = made({ maxDiameter: 6 }).tool;
+  assert.eq(made({ maxDiameter: 6 }, [small]).tool, small);
+  assert.eq(made({ maxDiameter: 10 }, [small]).tool.diameter, 10, 'the 6 goes in as well, and takes three times as long');
+  // going round in a hole deeper than its flutes, its shank is at the wall: it needs a neck
+  const along = made({ maxDiameter: 6, along: 30 }, [small]);
+  assert.ok(along.created && !shankRubs(along.tool, 30) && shankRubs(small, 30), along.tool.name);
+  assert.eq(made({ maxDiameter: 6, along: 30 }, [small, along.tool]).tool, along.tool);
+  // somebody's own: the flat that is smaller before the bull nose that is as large as can be
+  const own = [
+    { ...createTool('bull'), id: 'bull', number: 1, diameter: 12, cornerRadius: 2 }, { ...createTool('flat'), id: 'flat', number: 2, diameter: 10 }];
+  assert.eq(toolForSpec({ family: 'flat', square: true, maxDiameter: 12 }, own).tool, own[1]);
+  assert.eq(toolForSpec({ family: 'flat', maxDiameter: 12 }, own).tool, own[0]);
+});
+
+test('two operations that take one size of cutter ask for one that is long enough for both', () => {
+  // the corners of a shallow pocket and a deep slot, both for a ⌀5
+  const mesh = makeMilled([rectLoop(0, 0, 70, 44)], 22, [
+    { loops: [rectLoop(-1, 30, 71, 35.8)], floor: 3 }, { loops: [circleLoop(20, 14, 4.5)], floor: 18 }]);
+  const stock = { kind: 'box', min: [-3, -3, 0], max: [73, 47, 23] };
+  const mills = recogniseFeatures(mesh, { stock }).proposals.filter((p) => p.toolSpec.family === 'flat' && p.toolSpec.maxDiameter < 6);
+  assert.ok(mills.length >= 2, mills.map((p) => p.id).join());
+  assert.eq(new Set(mills.map((p) => p.toolSpec.reach)).size, 1, mills.map((p) => `${p.id} ${p.toolSpec.reach}`).join());
+});
+
 test('what the setup already does is not proposed again: a pocket that opened the holes leaves no spot and no drill', async () => {
   const { mesh, stock } = await sample('test-hole-plate.stl', 2);
   // a 3mm pocket cutter is narrower than every hole on the plate (6, 8, 10, 20)
@@ -296,6 +350,26 @@ test('an operation the setup has is not proposed a second time, and the summary 
   const everything = recogniseFeatures(mesh, { stock, existing: [{ type: 'face' }, { type: 'contour2d' }, { type: 'spot' }, { type: 'drill', toolDiameter: 6 }, { type: 'drill', toolDiameter: 8 }, { type: 'drill', toolDiameter: 10 }, { type: 'bore' }] });
   assert.eq(everything.proposals.length, 0);
   assert.eq(everything.warnings.length, 0, 'not told there is nothing on the part');
+});
+
+test('a bore or a tap in the setup stands for its own size, and the small cutter’s pass for that one', () => {
+  const mesh = makeMilled([rectLoop(0, 0, 90, 50)], 12, [
+    { loops: [circleLoop(20, 25, 6)], floor: 7 }, { loops: [circleLoop(20, 25, 3)], floor: 0 },
+    { loops: [circleLoop(60, 25, 7)], floor: 6 }, { loops: [circleLoop(60, 25, 3)], floor: 0 }]);
+  const stock = { min: [-2, -2, 0], max: [92, 52, 13] };
+  const bores = (existing) => recogniseFeatures(mesh, { stock, existing }).proposals.filter((p) => p.opType === 'bore').map((p) => p.id).join();
+  assert.eq(bores([]), 'bore-12,bore-14');
+  assert.eq(bores([{ type: 'bore', toolDiameter: 6, params: { boreDiameter: 12 } }]), 'bore-14');
+  assert.eq(bores([{ type: 'bore', toolDiameter: 6, params: { boreDiameter: 0 } }]), '', 'one that takes every size is both');
+  // what was proposed, once it is in the setup, is not proposed again
+  const pocketed = makeMilled([rectLoop(0, 0, 100, 70)], 25, [{ loops: [rectLoop(32, 25, 68, 45)], floor: 15 }]);
+  const around = { min: [-1, -1, 0], max: [101, 71, 26] };
+  const first = recogniseFeatures(pocketed, { stock: around }).proposals;
+  const again = recogniseFeatures(pocketed, {
+    stock: around,
+    existing: first.map((p) => ({ type: p.opType, toolDiameter: p.toolSpec.maxDiameter || 12, restricted: false, params: p.params })),
+  });
+  assert.eq(again.proposals.length, 0, again.proposals.map((p) => p.id).join());
 });
 
 // A hole at the bottom of a pocket is reached through the pocket.

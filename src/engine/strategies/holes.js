@@ -20,7 +20,9 @@ import { applyCutting, effectiveCutting } from '../cutting.js';
 import { holeApproachZ } from '../heights.js';
 import { regionAllowsPoint } from '../regions.js';
 import { tipAngleOf, fluteLengthOf, shankWidthBetween } from '../tool-geometry.js';
-import { findHoles, findBosses, orderHoles, roomAroundHole } from './drill.js';
+import {
+  findHoles, findBosses, orderHoles, roomAroundHole, noteCovered,
+} from './drill.js';
 
 /**
  * How much narrower than a cutter an opening may measure and still let it down,
@@ -63,13 +65,16 @@ export function threadForHole(diameter, pitch) {
  * The round features an operation is actually allowed to work on, with the
  * reasons.
  *
+ * @param centreOnly a hole counts as open when its centre is — see drill.js findHoles
+ * @param upTo only holes up to this diameter, mm; 0 for any
  * @param outward look for bosses rather than holes — external thread milling,
  *   and nothing else so far. The two are the same scan (see drill.js), and the
  *   only thing that changes here is the noun in the warnings, because "no round
  *   holes found" on a part covered in bosses is a wrong answer, not a terse one.
  */
 function holesFor(cl, {
-  mesh, tool, params, regions, wantDiameter, radiusUsed, what, outward = false,
+  mesh, tool, params, regions, wantDiameter, radiusUsed, what, outward = false, centreOnly = false,
+  upTo = 0,
 }) {
   const bounds = computeBounds(mesh.positions);
   const topZ = Math.min(params.topZ, bounds.max[2]);
@@ -79,15 +84,22 @@ function holesFor(cl, {
   // "boss" takes -es, which is the whole reason text.js has a second helper
   const many = (n) => (outward ? pluralEs(n, noun) : plural(n, noun));
 
-  const found = (outward ? findBosses : findHoles)(mesh, { topZ, bottomZ, bounds });
-  const matched = wantDiameter > 0
-    ? found.filter((h) => Math.abs(h.r * 2 - wantDiameter) <= matchTol)
-    : found;
+  const covered = [];
+  const found = (outward ? findBosses : findHoles)(mesh, {
+    topZ, bottomZ, bounds, covered, centreOnly,
+  });
+  const asked = (h) => (!(wantDiameter > 0) || Math.abs(h.r * 2 - wantDiameter) <= matchTol)
+    && (!(upTo > 0) || h.r * 2 <= upTo + 0.05);
+  const matched = found.filter(asked);
+  const hidden = covered.filter(asked);
+  noteCovered(cl, hidden, !(wantDiameter > 0) && matched.length > 0);
 
   if (matched.length === 0) {
-    cl.warn(found.length === 0
+    if (hidden.length === 0) cl.warn(found.length === 0
       ? `no round ${outward ? 'bosses' : 'holes'} found between `
         + `Z${topZ.toFixed(2)} and Z${bottomZ.toFixed(2)}`
+      : !(wantDiameter > 0) ? `no ${noun} is ⌀${upTo} or under — this part has `
+        + `${[...new Set(found.map((h) => (h.r * 2).toFixed(2)))].join(', ')}mm holes`
       : `no ${noun} matches ⌀${wantDiameter.toFixed(2)}±${matchTol} — this part has `
         + `${[...new Set(found.map((h) => (h.r * 2).toFixed(2)))].join(', ')}mm `
         + `${outward ? 'bosses' : 'holes'}. ${what}`);
@@ -108,6 +120,44 @@ function holesFor(cl, {
   return { holes, found, topZ, bounds };
 }
 
+/** Operations that cut a round hole out to size whatever they were asked for, when it is wider than their cutter. */
+const CLEARS_HOLES = new Set(['pocket', 'adaptive', 'clear2d', 'bore']);
+
+/**
+ * Whether a milling operation takes a round hole of this diameter out to size on its
+ * way.
+ *
+ * @param op `{ type, cutter, params }` — `cutter` the diameter of what it holds
+ */
+export function opensHole({ type, cutter, params = {} }, diameter) {
+  if (!CLEARS_HOLES.has(type) || !(cutter > 0) || !(diameter > cutter * 1.05)) return false;
+  if (type !== 'bore') return !(params.drilledUpTo >= diameter - 0.05);
+  return !(params.boreDiameter > 0) || Math.abs(params.boreDiameter - diameter) <= (params.diameterTol ?? 0.5);
+}
+
+/**
+ * How deep a cone may go into a hole before it is in the floor of it. Where a narrower
+ * hole goes on from that floor the point goes on down it, as far as it is the narrower of
+ * the two.
+ *
+ * @param holes every hole there is
+ * @param tipR how wide the point starts, and `slope` how fast it widens from there, mm a mm
+ */
+function coneRoom(hole, holes, tipR, slope) {
+  let room = Infinity;
+  let at = hole;
+  while (!at.runsOn) {
+    const floor = at;
+    const on = holes.find((o) => o.r < floor.r - 0.05 && Math.abs(o.top - floor.bottom) < 0.15
+      && Math.hypot(o.cx - floor.cx, o.cy - floor.cy) < 0.1);
+    const depth = hole.top - floor.bottom;
+    if (!on) return Math.min(room, depth);
+    room = Math.min(room, depth + Math.max(0, on.r - tipR) / slope);
+    at = on;
+  }
+  return room;
+}
+
 /**
  * Spot drilling: a shallow cone at every hole centre.
  *
@@ -123,9 +173,12 @@ function holesFor(cl, {
  * angle, sunk until it is `spotDiameter` across at the surface. Typing a depth
  * for that is asking somebody to do trigonometry to get a chamfer, with a
  * different answer for every tool in the drawer.
+ *
+ * @param earlier the operations ahead of this one, when they are known: a hole in the
+ *   floor of another is spotted once something has opened the other
  */
 export function generateSpot({
-  mesh, tool, params, regions, stock,
+  mesh, tool, params, regions, stock, earlier = null,
 }) {
   const cl = new CLBuilder();
   cl.toolChange(tool.number);
@@ -139,7 +192,7 @@ export function generateSpot({
   }
 
   const wanted = params.spotDiameter > 0 ? params.spotDiameter : 0;
-  const { holes: found, topZ } = holesFor(cl, {
+  const { holes: asked, found: all, topZ } = holesFor(cl, {
     mesh,
     tool,
     params,
@@ -150,7 +203,26 @@ export function generateSpot({
     wantDiameter: 0,
     radiusUsed: Math.max(wanted, 1) / 2,
     what: '',
+    // how wide the way down is gets asked below, of every hole
+    centreOnly: true,
+    // the ones that are drilled, when the big ones are milled
+    upTo: params.drilledUpTo ?? 0,
   });
+  // A hole that starts in the floor of a wider one is under metal until the wider one
+  // has been cut, and a spot down there is a plunge through all of it: 31mm with a
+  // stubby ⌀6 on a deep counterbore. The one above it on the same centre is where the
+  // drill starts.
+  const under = (h) => !Array.isArray(earlier) ? false : all.some((over) => over !== h
+    && over.top > h.top + 0.1 && Math.hypot(over.cx - h.cx, over.cy - h.cy) < 0.1
+    && !earlier.some((op) => op.enabled !== false
+      && (opensHole({ type: op.type, cutter: op.tool?.diameter, params: op.params }, over.r * 2)
+        || (op.type === 'drill' && Math.abs((op.tool?.diameter ?? 0) - over.r * 2) <= (op.params?.diameterTol ?? 0.5)))));
+  const found = asked.filter((h) => !under(h));
+  if (found.length < asked.length) {
+    const shut = asked.length - found.length;
+    cl.info(`${plural(shut, 'hole')} ${verb(shut, 'starts', 'start')} in the floor of a wider one that no operation `
+      + `before this has cut: ${shut === 1 ? 'it is' : 'they are'} not spotted, only the wider one above`);
+  }
   if (found.length === 0) return cl.finish();
 
   const half = (angle * Math.PI) / 360;
@@ -214,6 +286,7 @@ export function generateSpot({
   let clipped = 0;
   let widest = 0;
   let flatter = 0;
+  let shallow = 0;
   for (const h of holes) {
     // the cone is as wide as asked, or as wide as the hole when nothing was
     // asked — which is the chamfer case
@@ -226,7 +299,12 @@ export function generateSpot({
     if ((wanted > 0 ? wanted : h.r * 2) > maxR * 2 + 1e-9) clipped++;
     widest = Math.max(widest, across);
     if (across / 2 <= tipR) flatter++;
-    const depth = Math.max(0, across / 2 - tipR) / Math.tan(half);
+    const cone = Math.max(0, across / 2 - tipR) / Math.tan(half);
+    // …and no deeper than the hole is: a ⌀6 cone is 3mm deep, and went 2mm into the
+    // floor of a recess 1mm deep.
+    const room = coneRoom(h, all, tipR, Math.tan(half));
+    if (cone > room + 1e-6) shallow++;
+    const depth = Math.min(cone, room);
     cl.drill(h.cx, h.cy, h.top - depth, { retractZ, peck: 0, dwell: params.dwell ?? 0 });
   }
   // What the cones actually came out at, not what was asked for.
@@ -234,15 +312,21 @@ export function generateSpot({
     ? `⌀${widest.toFixed(2)} with a ${angle}° point — as wide as this cutter goes`
     : `${wanted > 0 ? `⌀${wanted}` : 'to the hole diameter'} with a ${angle}° point`;
   cl.info(`${plural(holes.length, 'hole')} spotted ${across}`);
+  if (shallow > 0) {
+    cl.info(`${plural(shallow, 'hole')} ${verb(shallow, 'is', 'are')} shallower than that cone: the spot stops `
+      + `at the floor of ${shallow === 1 ? 'it' : 'each'}, and is narrower for it`);
+  }
   if (flatter > 0) {
     cl.warn(`${plural(flatter, 'spot')} ${verb(flatter, 'is', 'are')} no wider than the cutter's own `
       + `⌀${(tipR * 2).toFixed(2)} flat tip, so the tip only touches the surface`);
   }
   if (clipped > 0) {
-    cl.warn(`${wanted > 0 ? `⌀${params.spotDiameter} is`
+    // A width that was typed and does not come out is news. Left to the hole, the cone
+    // is there to start the drill, and as wide as the cutter does that.
+    cl.note(wanted > 0 ? 'warn' : 'info', `${wanted > 0 ? `⌀${params.spotDiameter} is`
       : `${plural(clipped, 'hole')} ${verb(clipped, 'is', 'are')}`} `
       + `wider than this ⌀${tool.diameter} cutter — `
-      + `${clipped === holes.length ? 'the spots are' : `${clipped} of the spots are`} `
+      + `${clipped === holes.length ? 'the spots are' : `${clipped} of the spots ${verb(clipped, 'is', 'are')}`} `
       + `⌀${(maxR * 2).toFixed(2)}, which is as wide as it goes`);
   }
   return cl.finish();

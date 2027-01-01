@@ -19,14 +19,19 @@ import { CLBuilder, FEED, lastXY } from '../cl.js';
 import { plural, verb, allOf } from '../text.js';
 import { computeBounds } from '../../geom/mesh.js';
 import { applyCutting } from '../cutting.js';
-import { approach, entryPlane, holeSurfaceZ } from '../heights.js';
+import { fluteLengthOf, shankRubs } from '../tool-geometry.js';
+import {
+  approach, entryPlane, holeSurfaceZ, crossingPlane, goHome,
+} from '../heights.js';
 import { regionAllowsPoint } from '../regions.js';
-import { findHoles, orderHoles } from './drill.js';
+import { findHoles, orderHoles, noteCovered } from './drill.js';
 
 export function generateBore({
-  mesh, tool, params, regions, stock,
+  mesh, tool, params, regions, stock, fixtures,
 }) {
   const clearanceZ = params.clearanceHeight;
+  // how high the tool goes to reach the next bore — see engine/heights.js
+  const crossZ = Math.min(crossingPlane(params, stock, fixtures) ?? clearanceZ, clearanceZ);
   const tolerance = params.tolerance ?? 0.01;
   const toolR = tool.diameter / 2;
   const bounds = computeBounds(mesh.positions);
@@ -47,18 +52,20 @@ export function generateBore({
   cl.toolChange(tool.number);
   applyCutting(cl, { params }, tool);
 
-  const found = findHoles(mesh, { topZ: scanTop, bottomZ: scanBottom, bounds });
+  const covered = [];
+  const found = findHoles(mesh, { topZ: scanTop, bottomZ: scanBottom, bounds, covered });
+  const asked = (h) => !(wanted > 0) || Math.abs(h.r * 2 - wanted) <= matchTol;
+  const goesIn = (h) => h.r > toolR + 0.05;
+  noteCovered(cl, covered.filter((h) => goesIn(h) && asked(h)), !(wanted > 0) && found.some(goesIn));
   if (found.length === 0) {
-    cl.warn(`no round holes found between Z${scanTop.toFixed(2)} and Z${scanBottom.toFixed(2)}`);
+    if (covered.length === 0) cl.warn(`no round holes found between Z${scanTop.toFixed(2)} and Z${scanBottom.toFixed(2)}`);
     return cl.finish();
   }
 
   // A cutter has to fit inside the hole with room to move, or there is no helix
   // to run — that is a drilling or a reaming job, not a boring one.
-  const fits = found.filter((h) => h.r > toolR + 0.05);
-  const wantedSize = wanted > 0
-    ? fits.filter((h) => Math.abs(h.r * 2 - wanted) <= matchTol)
-    : fits;
+  const fits = found.filter(goesIn);
+  const wantedSize = fits.filter(asked);
 
   // Where the cutter is allowed to be. A bore opens the hole out to its own
   // finished radius, so that — not the cutter's — is how far this operation
@@ -104,7 +111,7 @@ export function generateBore({
     const zTop = params.topZ >= hole.top - 1e-6 ? surface : Math.min(params.topZ, surface);
     const zBottom = perHole ? Math.max(hole.bottom, params.bottomZ) : params.bottomZ;
     if (!(zTop > zBottom + 1e-6)) continue;
-    if (tool.fluteLength > 0 && zTop - zBottom > tool.fluteLength) tooDeep++;
+    if (shankRubs(tool, zTop - zBottom)) tooDeep++;
 
     const finishR = hole.r - toolR;
     // an allowance thicker than the annulus itself would put the roughing pass
@@ -122,23 +129,36 @@ export function generateBore({
       for (let i = 1; i <= n; i++) radii.push(roughR + (allowance * i) / n);
     }
 
+    // Every radius after the first has the one before it to work beside.
+    let open = preDrillR;             // the hole as it stands, by its radius
+    const feedPlane = entryPlane(params, zTop, zBottom);
     for (const radius of radii) {
+      // The metal a turn takes over the length of it: more than the radial step,
+      // because the ring being cut lies outside the line the cutter runs on.
+      const width = Math.max(0, (radius + toolR) ** 2 - open ** 2) / (2 * radius);
+      const last = radius === radii[radii.length - 1];
       helixBore(cl, {
         cx: hole.cx,
         cy: hole.cy,
         radius,
         zTop,
         zBottom,
-        pitch,
+        pitch: radius === radii[0] ? pitch : pitchFor(pitch, { width, radius, tool }),
         ccw,
         tolerance,
-        clearanceZ,
-        feedPlane: entryPlane(params, zTop, zBottom),
+        clearanceZ: crossZ,
+        feedPlane,
+        // The next radius starts a step further out over the same hole, so the
+        // tool comes up to the mouth of it and no further.
+        exitZ: last ? crossZ : Math.min(crossZ, feedPlane ?? crossZ),
+        within: radius !== radii[0],
       });
+      open = Math.max(open, radius + toolR);
     }
     done.push(hole);
   }
 
+  goHome(cl, clearanceZ);
   if (done.length === 0) {
     cl.warn('every matching hole was outside the Top Z / Bottom Z range');
     return cl.finish();
@@ -152,7 +172,7 @@ export function generateBore({
     + (found.length > done.length ? ` — ${plural(found.length - done.length, 'hole')} skipped` : ''));
   if (tooDeep > 0) {
     cl.warn(`${plural(tooDeep, 'bore')} ${verb(tooDeep, 'goes', 'go')} deeper than the `
-      + `cutter's ${tool.fluteLength}mm of flute`);
+      + `cutter's ${+fluteLengthOf(tool).toFixed(2)}mm of flute, and the shank above them rubs the wall`);
   }
   return cl.finish();
 }
@@ -175,6 +195,32 @@ export function boreRadii({ finalR, startR, step }) {
   }
   radii.push(finalR);
   return radii;
+}
+
+/** The steepest a helix may run when it is not the one the pitch was set for, in degrees. */
+const STEEPEST_HELIX = 5;
+
+/**
+ * How far a helix may come down in one turn.
+ *
+ * The pitch that is set is for the first of them: it runs in solid, the whole
+ * width of the cutter in the cut, and pitch times diameter is the chip it
+ * carries. The ones after it open the hole out by a radial step, a finishing one
+ * by a tenth or two, and at the same pitch they carried a fraction of that —
+ * fourteen minutes on the hole plate, nearly all of it going round and round a
+ * wall with next to nothing in front of the cutter. So the pitch grows as the
+ * width shrinks and the chip stays the size that was asked for.
+ *
+ * Not without end. A turn may not come down more than the cutter is wide, which
+ * bounds how much of the flute the wall is on at once, and the helix may not run
+ * steeper than a ramp should: the end of the cutter still has to cut its way
+ * down through the ring of floor in front of it.
+ */
+export function pitchFor(pitch, { width, radius, tool }) {
+  if (!(width > 1e-6) || width >= tool.diameter - 1e-6) return pitch;
+  const same = (pitch * tool.diameter) / width;
+  const steepest = 2 * Math.PI * radius * Math.tan((STEEPEST_HELIX * Math.PI) / 180);
+  return Math.max(pitch, Math.min(same, tool.diameter, steepest));
 }
 
 /**
@@ -201,10 +247,15 @@ export function circleSegments(radius, tolerance = 0.01) {
  * The lap matters twice over. It finishes the floor the helix only spiralled
  * across, and it is the spring pass that takes the wall round — a helix alone
  * leaves the wall a shallow screw thread of exactly the pitch it descended at.
+ *
+ * @param options.exitZ the height it leaves at, clearance unless something lower
+ *   is known to clear what comes next
+ * @param options.within the tool is already over this bore, at the height the
+ *   pass before left it at: go straight across to the start
  */
 export function helixBore(cl, {
   cx, cy, radius, zTop, zBottom, pitch, ccw = true, tolerance = 0.01,
-  clearanceZ, feedPlane = null,
+  clearanceZ, feedPlane = null, exitZ = clearanceZ, within = false,
 }) {
   const segs = circleSegments(radius, tolerance);
   if (segs === 0 || !(zTop > zBottom)) return false;
@@ -214,7 +265,7 @@ export function helixBore(cl, {
     cl.cut(cx + radius * Math.cos(a), cy + radius * Math.sin(a), z, feed);
   };
 
-  approach(cl, cx + radius, cy, zTop, { clearance: clearanceZ, feedPlane });
+  approach(cl, cx + radius, cy, zTop, { clearance: within ? exitZ : clearanceZ, feedPlane });
 
   const dz = pitch / segs;
   let i = 0;
@@ -228,7 +279,7 @@ export function helixBore(cl, {
     at(i, z, FEED.RAMP);
   }
   for (let k = 1; k <= segs; k++) at(i + k, zBottom, FEED.CUT);
-  cl.rapid(...lastXY(cl), clearanceZ);
+  cl.rapid(...lastXY(cl), exitZ);
   return true;
 }
 

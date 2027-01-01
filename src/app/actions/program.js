@@ -25,11 +25,20 @@ import {
  */
 const MAX_CHECKED_PROGRAM = 32_000_000;
 const MAX_CHECKED_EXPORT = 256_000_000;
+
+/** An operation that took longer than this, in ms, is not recomputed behind an edit. */
+const LIVE_LIMIT = 10_000;
+/** How long a job has been running, in ms, before stopping it is worth its worker. */
+const WORTH_STOPPING = 1_000;
+/** Why a job was given up, for the ones the user did not stop. */
+const OUTDATED = 'its settings changed again';
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 import { transformMesh } from '../../engine/setup.js';
 import { copyPlacements } from '../../engine/instances.js';
 import { turningProfile, barFromStock } from '../../engine/lathe.js';
 import { estimateSeconds, generateToolpath, READS_EARLIER } from '../../engine/toolpath.js';
-import { deductedBefore } from '../../engine/rest.js';
+import { programsBefore } from '../../engine/rest.js';
 import { orientationFor, indexingWarnings } from '../../engine/indexing.js';
 import { wrapFor, wrapWarnings, linearExtent } from '../../engine/wrap.js';
 import { fiveFor } from '../../engine/five/post-data.js';
@@ -43,7 +52,7 @@ import {
   opStatus, formatTime, opFingerprint, toolNumberClashes, toolChangesIn, opBlockedReason,
   stalePicks, opCollisionRisk, toolClashesInUse,
 } from '../op-status.js';
-import { resolveRegions } from '../regions-ui.js';
+import { resolveRegions, facedByEarlier } from '../regions-ui.js';
 import {
   SimulationPlayback, positionAtStep, positionAtTime, turnPositionAt, opSpindleRpm,
 } from '../../engine/simulate.js';
@@ -97,22 +106,32 @@ export function makeProgramActions(ctx, space) {
   const { doc } = ctx;
   const { resolveSetupSpace } = space;
 
+  // what the last run had to say that was wrong, so a quiet one says it once
+  let lastWrong = null;
+
   /**
    * The enabled operations ahead of `op` in its setup, each with its cutter and
    * its settings — what a strategy needs to know about the work that will
    * already have been done when it runs. The same walk rest machining and the
    * fingerprint make (see op-status.js earlierFingerprints), so the three cannot
    * disagree about which passes count.
+   *
+   * @param held (op, tool) => where it was told to go, or to keep out of, as regions-ui.js
+   *   resolveRegions has it
    */
-  function operationsBefore(setup, op) {
+  function operationsBefore(setup, op, held) {
     const out = [];
     for (const previous of setup.operations) {
       if (previous.id === op.id) break;
       if (!previous.enabled || previous.type === 'command') continue;
       const tool = doc.project.tools.find((t) => t.id === previous.toolId);
       if (!tool) continue;
+      // A rough that was held to one region has not been round the rest of the part, and
+      // one that had a clamp to keep off has left the billet standing round that
+      const { include = [], avoid = [] } = held(previous, tool) ?? {};
       out.push({
         type: previous.type, tool: structuredClone(tool), params: structuredClone(previous.params),
+        regions: { include, avoid },
       });
     }
     return out;
@@ -126,11 +145,80 @@ export function makeProgramActions(ctx, space) {
     return drawing ? placedPaths(drawing, stock) : null;
   }
 
+  // The run in progress, `{ quiet, done }`, or null. One at a time: two at once
+  // computed the same operation twice, and whichever finished last was believed.
+  let current = null;
+  // opId -> what is being computed for it, so that it can be given up
+  const inFlight = new Map();
+  // opId -> the fingerprint a quiet run is not to try again: it failed, or it was
+  // stopped, and doing it over after every edit elsewhere would only repeat that
+  const leftAlone = new Map();
+  // how often somebody has pressed Stop, so that what was waiting its turn stops as well
+  let stops = 0;
+
+  /** Whether toolpaths are being computed right now. */
+  function generating() { return current !== null; }
+
   /**
+   * Compute the toolpaths that are missing or out of date.
+   *
    * @param force recompute every operation, not only the ones that changed —
    *   the Generate button does this on Shift+click
+   * @param quiet nobody asked: the paths are following an edit
+   *   (app/live-update.js). Nothing is opened, closed or greyed out for it, it
+   *   speaks only when something is wrong, and it leaves the operations that take
+   *   long (LIVE_LIMIT) for a Generate that somebody waits for.
    */
-  async function generate({ force = false } = {}) {
+  function generate({ force = false, quiet = false } = {}) {
+    const before = current;
+    const run = (async () => {
+      if (before) {
+        if (!quiet) ctx.ui.setBusy(true);
+        // Most of what a quiet run is computing is what this one would: waited
+        // for, and then found up to date. What has been overtaken is given up.
+        let waiting = true;
+        while (waiting) {
+          if (before.quiet) giveUpOutdated();
+          // eslint-disable-next-line no-await-in-loop
+          waiting = await Promise.race([before.done.then(() => false), pause(200).then(() => true)]);
+        }
+      }
+      return generateNow({ force, quiet });
+    })();
+    const mine = { quiet, done: run.then(() => {}, () => {}) };
+    current = mine;
+    mine.done.then(() => { if (current === mine) current = null; });
+    return run;
+  }
+
+  /**
+   * Give up every path that is being computed for settings that have moved on.
+   *
+   * A worker in the middle of one has to be thrown away and another compiled
+   * (workers/pool.js), which is dearer than letting a quick pass finish into an
+   * answer nobody wants — so a job is only stopped once it has shown itself slow.
+   */
+  function giveUpOutdated() {
+    for (const [id, job] of inFlight) {
+      const setup = doc.findSetupOf(id);
+      if (doc.project === job.project && setup && job.op.enabled
+        && opFingerprint(doc, job.op, setup) === job.fingerprint) continue;
+      if (job.started && performance.now() - job.started < WORTH_STOPPING) continue;
+      job.controller.abort(OUTDATED);
+    }
+  }
+
+  /** Whether a quiet run leaves this operation for the user to ask for. */
+  function waitsForGenerate(op, setup, fingerprint, skipped) {
+    return doc.took.get(op.id) > LIVE_LIMIT
+      || leftAlone.get(op.id) === fingerprint
+      // what it is made from is out of date and is staying so: computed now, it would be
+      // stamped as made from settings that were never cut
+      || programsBefore(op, setup.operations).some((o) => skipped.has(o.id));
+  }
+
+  async function generateNow({ force, quiet }) {
+    if (quiet && (ctx.simulation || ctx.lastProgram?.imported)) return;
     // A simulation is a picture of a program that no longer exists once this
     // finishes. Leaving it up meant the viewport went on showing cut material
     // from the old toolpaths while the new ones were drawn over it, and the
@@ -139,12 +227,88 @@ export function makeProgramActions(ctx, space) {
     if (ctx.simulation) closeSimulation({ quiet: true });
 
     const projectAtStart = doc.project;
+    const pathsAtStart = doc.toolpaths.epoch;
+    const skipped = new Set();
     const jobs = [];
     let disabled = 0;
     let unusable = 0;
     let orphaned = 0;
     // Operations whose toolpath is already the answer. See below.
     let reused = 0;
+    const stopsAtStart = stops;
+    // opId -> its job, for the ones after it that are made from what it cut
+    const running = new Map();
+    /**
+     * Describe one operation to the worker pool, once the ones it is made from are cut.
+     *
+     * Rest machining reads what the operations above this one actually cut, and
+     * everything that is milled after a facing pass starts from where that left the
+     * billet (engine/rest.js programsBefore) — so it waits for those and for no others.
+     * The whole run used to wait instead, and with it every operation further down that
+     * could have been computed in the meantime, on a pool that exists to run them at once.
+     *
+     * @returns the toolpath, or null where nobody wants it any more
+     */
+    const compute = async (job, {
+      setup, meshOf, intoSetup, stock, lean,
+    }) => {
+      const { op } = job;
+      const first = programsBefore(op, setup.operations).map((o) => running.get(o.id)).filter(Boolean);
+      if (first.length) {
+        await Promise.all(first);
+        if (stops !== stopsAtStart) throw Object.assign(new Error('stopped by you'), { cancelled: true });
+        // Another project was opened while they ran, or this operation or something it is
+        // made from was changed: the next run has it.
+        if (doc.project !== projectAtStart || job.controller.signal.aborted || !op.enabled
+          || doc.findItem('op', op.id) !== op || opFingerprint(doc, op, setup) !== job.fingerprint) return null;
+      }
+      const tool = doc.project.tools.find((t) => t.id === op.toolId);
+      const mesh = meshOf();
+      return ctx.pool.run('toolpath', {
+        // No name: what an operation is called is the *program's* business,
+        // and the post writes it. A strategy that also wrote it into its own
+        // CL made every block in the file name itself twice.
+        //
+        // The settings are copied as they are now, because a job the pool
+        // has to queue is posted to a worker later — and a live object read
+        // then carries whatever was typed in the meantime, which is not what
+        // the job's fingerprint describes.
+        type: op.type, params: structuredClone(op.params), tool: structuredClone(tool),
+        stock, mesh,
+        // the tool goes through because a picked wall only becomes a region
+        // once it has the width the cutter machines it at — see regions-ui.js
+        // the mesh goes through as well as the tool: rest machining has to
+        // know which depths this operation will cut at before it can say
+        // what is already gone at each of them — see regions-ui.js
+        regions: resolveRegions(doc, op, intoSetup, setup, tool, mesh, stock),
+        faced: facedByEarlier(doc, op, setup),
+        // An imported DXF the pass follows instead of the part's own
+        // outline. Placed here rather than in the worker because where a
+        // drawing sits depends on the stock, which is a document question.
+        drawing: drawingFor(op, stock),
+        // Milling reads the clamps as regions above; turning cannot, because
+        // a chuck does not take away a patch of the table, it takes away
+        // everything past a Z. The strategies need the fixtures themselves
+        // to work that out. See engine/fixtures.js chuckLimit.
+        fixtures: structuredClone(lean),
+        // The rotary axes, for the one strategy that has to know where the turntable is
+        // going to be as it cuts: see engine/strategies/finish5.js
+        five: five5For(doc.machineRecord()),
+        // What the operations ahead of this one are, for the strategies whose
+        // path depends on them: a turning pass that opens a hole starts from
+        // the hole the drill made rather than the one the drawing ends up
+        // with (engine/strategies/turning.js drilledHole), and a finishing
+        // pass enters clear of the steps the roughing leaves
+        // (engine/heights.js clearOfRoughing). See toolpath.js READS_EARLIER.
+        earlier: (setup.mode ?? 'mill') === 'turn' || READS_EARLIER.has(op.type)
+          ? operationsBefore(setup, op, (previous, cutter) => (
+            resolveRegions(doc, previous, intoSetup, setup, cutter, mesh, stock))) : undefined,
+      }, {
+        signal: job.controller.signal,
+        onStart: () => { job.started = performance.now(); },
+        onTook: (ms) => doc.took.set(op.id, ms),
+      });
+    };
     // Each path is drawn as it arrives rather than all of them at the end. A
     // job is a few quick passes and one slow one, and holding the quick ones
     // back until the slow one finished made the whole of it feel as long as
@@ -168,8 +332,11 @@ export function makeProgramActions(ctx, space) {
     const failed = [];
     for (const setup of doc.setups()) {
       const { meshes, stock, matrix, offset, pivot } = resolveSetupSpace(setup);
-      let mesh = null;
-      let meshPrepared = false;
+      let mesh;
+      const meshOf = () => {
+        mesh ??= meshes.length ? mergeMeshes(meshes) : null;
+        return mesh;
+      };
       // picked faces are stored in model space; move them into setup space so
       // they line up with the toolpaths — and onto every copy of the part, which
       // is machined as one with the original (engine/instances.js)
@@ -248,75 +415,31 @@ export function makeProgramActions(ctx, space) {
         // Recomputing all of them anyway made every Generate cost the whole
         // job: change one stepover in a ten-operation program and wait for the
         // waterline and the adaptive pass that nobody touched.
-        if (!force && doc.toolpaths.has(op.id)
-          && doc.fingerprints.get(op.id) === opFingerprint(doc, op, setup)) {
+        const wanted = opFingerprint(doc, op, setup);
+        if (!force && doc.toolpaths.has(op.id) && doc.fingerprints.get(op.id) === wanted) {
           reused++;
           continue;
         }
-        if (!meshPrepared) {
-          mesh = meshes.length ? mergeMeshes(meshes) : null;
-          meshPrepared = true;
+        if (quiet && waitsForGenerate(op, setup, wanted, skipped)) {
+          skipped.add(op.id);
+          continue;
         }
-        // Rest machining reads what the operations above this one actually cut,
-        // so those have to have finished before this one is described — and a
-        // roughing pass reads the facing passes ahead of it the same way,
-        // whatever it is set to (engine/rest.js deductedBefore). Only then:
-        // making every job wait for the one before it would serialise a pool
-        // that exists to run them at once.
-        if (jobs.length && deductedBefore(op, setup.operations).length) await Promise.all(jobs);
-
-        // What this toolpath is *of*, taken now — as the job is sent, not when it
-        // comes back. Taken on the way back, it described whatever the operation
-        // had become in the meantime: a stepdown changed from 12 to 6 while a
-        // clearing pass was still in the worker stamped the 12mm path as up to
-        // date with the 6mm settings, so Simulate and Export trusted it and the
-        // file cut the stepdown that had been replaced.
-        const fingerprint = opFingerprint(doc, op, setup);
+        // What the path is *of* is said as the job is sent, and not when it comes back:
+        // a stepdown changed from 12 to 6 while a clearing pass was still in the worker
+        // stamped the 12mm path as up to date with the 6mm settings, so Simulate and
+        // Export trusted it and the file cut the stepdown that had been replaced.
+        const job = {
+          op, fingerprint: wanted, project: doc.project, controller: new AbortController(), started: 0,
+        };
+        inFlight.set(op.id, job);
         doc.pending.add(op.id);
-        jobs.push(
-          ctx.pool.run('toolpath', {
-            // No name: what an operation is called is the *program's* business,
-            // and the post writes it. A strategy that also wrote it into its own
-            // CL made every block in the file name itself twice.
-            //
-            // The settings are copied as they are now, because a job the pool
-            // has to queue is posted to a worker later — and a live object read
-            // then carries whatever was typed in the meantime, which is not what
-            // the fingerprint above describes.
-            type: op.type, params: structuredClone(op.params), tool: structuredClone(tool),
-            stock, mesh,
-            // the tool goes through because a picked wall only becomes a region
-            // once it has the width the cutter machines it at — see regions-ui.js
-            // the mesh goes through as well as the tool: rest machining has to
-            // know which depths this operation will cut at before it can say
-            // what is already gone at each of them — see regions-ui.js
-            regions: resolveRegions(doc, op, intoSetup, setup, tool, mesh, stock),
-            // An imported DXF the pass follows instead of the part's own
-            // outline. Placed here rather than in the worker because where a
-            // drawing sits depends on the stock, which is a document question.
-            drawing: drawingFor(op, stock),
-            // Milling reads the clamps as regions above; turning cannot, because
-            // a chuck does not take away a patch of the table, it takes away
-            // everything past a Z. The strategies need the fixtures themselves
-            // to work that out. See engine/fixtures.js chuckLimit.
-            fixtures: structuredClone(lean),
-            // The rotary axes, for the one strategy that has to know where the turntable is
-            // going to be as it cuts: see engine/strategies/finish5.js
-            five: five5For(doc.machineRecord()),
-            // What the operations ahead of this one are, for the strategies whose
-            // path depends on them: a turning pass that opens a hole starts from
-            // the hole the drill made rather than the one the drawing ends up
-            // with (engine/strategies/turning.js drilledHole), and a finishing
-            // pass enters clear of the steps the roughing leaves
-            // (engine/heights.js clearOfRoughing). See toolpath.js READS_EARLIER.
-            earlier: (setup.mode ?? 'mill') === 'turn' || READS_EARLIER.has(op.type)
-              ? operationsBefore(setup, op) : undefined,
-          }).then((cl) => {
+        const run = compute(job, { setup, meshOf, intoSetup, stock, lean })
+          .then((cl) => {
             // The operation may have been deleted, or the whole project cleared
             // or replaced, while the worker ran. Its path then belongs to
             // nothing: it sat in the store for the rest of the session, and
             // bumped the epoch that tells the viewport and the post to redraw.
-            if (doc.project !== projectAtStart || doc.findItem('op', op.id) !== op) return;
+            if (!cl || doc.project !== projectAtStart || doc.findItem('op', op.id) !== op) return;
             // Into the vice? Asked of the finished path with the whole tool,
             // here, so the operation that has the crash is the one that says
             // so — and says it without a simulation having to be run first.
@@ -328,10 +451,14 @@ export function makeProgramActions(ctx, space) {
               (cl.notes ??= []).push({ level: 'warn', text: crashText(crash) });
             }
             doc.toolpaths.set(op.id, cl);
-            doc.fingerprints.set(op.id, fingerprint);
+            doc.fingerprints.set(op.id, wanted);
             doc.failures.delete(op.id);
+            leftAlone.delete(op.id);
           }, (err) => {
             if (doc.project !== projectAtStart || doc.findItem('op', op.id) !== op) return;
+            // given up because the settings had moved on: the next run has it
+            if (err?.cancelled && job.controller.signal.aborted) return;
+            leftAlone.set(op.id, wanted);
             // Stop is not a failure of the operation. What it had stays, and the
             // fingerprint it was made under stays too, so it still reads as out
             // of date and is regenerated before any export or simulation.
@@ -345,15 +472,19 @@ export function makeProgramActions(ctx, space) {
             failed.push({ op, message: err?.message ?? String(err) });
             doc.failures.set(op.id, err?.message ?? String(err));
           }).finally(() => {
+            if (inFlight.get(op.id) === job) inFlight.delete(op.id);
             if (doc.project === projectAtStart) {
               doc.pending.delete(op.id);
               drawArrived();
             }
-          }),
-        );
+          });
+        running.set(op.id, run);
+        jobs.push(run);
       }
     }
-    if (jobs.length === 0 && reused === 0) {
+    // nothing to compute, and nothing taken away either
+    if (quiet && jobs.length === 0 && doc.toolpaths.epoch === pathsAtStart) return;
+    if (!quiet && jobs.length === 0 && reused === 0) {
       if (failed.length) {
         return ctx.ui.setStatus(`Nothing to generate — ${failed
           .map(({ op, message }) => `${op.name}: ${message}`).join('; ')}`, true);
@@ -381,10 +512,13 @@ export function makeProgramActions(ctx, space) {
         : 'No operations to generate', true);
     }
     if (jobs.length > 0) {
-      ctx.ui.setStatus(`Generating ${plural(jobs.length, 'toolpath')}`
-        + `${reused ? ` — ${reused} unchanged` : ''}…`);
-      ctx.ui.setBusy(true);
+      if (!quiet) {
+        ctx.ui.setStatus(`Generating ${plural(jobs.length, 'toolpath')}`
+          + `${reused ? ` — ${reused} unchanged` : ''}…`);
+      }
+      ctx.ui.setBusy(true, { quiet });
       ctx.renderTree?.();
+      ctx.syncProgramState?.();
     }
     try {
       await Promise.all(jobs);
@@ -392,7 +526,7 @@ export function makeProgramActions(ctx, space) {
       if (doc.project !== projectAtStart) return;
       const cls = doc.enabledToolpaths();
       ctx.viewport.setToolpaths(doc.visibleToolpaths());
-      const posted = refreshGcodePreview();
+      const posted = refreshGcodePreview(!quiet);
       // the tree draws each operation's result badge, so it has to be told that
       // results exist — generation writes toolpaths straight onto the document
       // and would otherwise leave every row showing what it knew before
@@ -489,6 +623,7 @@ export function makeProgramActions(ctx, space) {
       // whole program is in front of you. See op-status.js toolNumberClashes.
       for (const [number, sharing] of toolNumberClashes(doc.project)) {
         limits.unshift({
+          level: 'error',
           text: `T${number} is ${sharing.length} different cutters `
             + `(${sharing.map((t) => t.name).join(', ')}) — renumber before running this`,
         });
@@ -509,8 +644,8 @@ export function makeProgramActions(ctx, space) {
       const said = [];
       if (barren.length) said.push(`${barren.length} cut nothing: ${barren.join(', ')}`);
       if (flagged.length) {
-        said.push(`${plural(flagged.length, 'operation')} cut, but with something to `
-          + `say about it: ${flagged.join(', ')}`);
+        said.push(`${plural(flagged.length, 'operation')} ${verb(flagged.length, 'has', 'have')} `
+          + `a note to read: ${flagged.join(', ')}`);
       }
       if (failed.length) {
         said.unshift(`${failed.length} failed: ${failed
@@ -522,8 +657,19 @@ export function makeProgramActions(ctx, space) {
         ? (reused === 1 ? 'The toolpath is up to date' : `All ${reused} toolpaths are up to date`)
         : `Generated ${plural(jobs.length - failed.length, 'toolpath')}`
           + `${reused ? `, ${reused} unchanged` : ''}`;
-      ctx.ui.setStatus(`${head} — est. ${formatTime(seconds)}${suffix}${tail}`,
-        limits.length > 0 || said.length > 0);
+      // Red is for what failed and for what would break something. A pass that cut
+      // and has a remark to make about it did what was asked.
+      const wrong = failed.length > 0 || limits.some((l) => l.level === 'error');
+      const text = `${head} — est. ${formatTime(seconds)}${suffix}${tail}`;
+      // Behind an edit, the badges in the tree and the time at the end of the line
+      // say what changed; the line itself is left to what the edit had to say,
+      // unless it made a crash — and then once, not after every edit from here on.
+      const news = JSON.stringify([failed.map(({ message }) => message),
+        limits.filter((l) => l.level === 'error').map((l) => l.text)]);
+      if (!quiet || (wrong && news !== lastWrong)) {
+        ctx.ui.setStatus(text, wrong ? true : limits.length > 0 || said.length > 0 ? 'warn' : false);
+      }
+      lastWrong = wrong ? news : null;
     } catch (err) {
       console.error(err);
       ctx.ui.setStatus(`Generation failed: ${err.message}`, true);
@@ -1038,6 +1184,9 @@ export function makeProgramActions(ctx, space) {
     doc.toolpaths.clear();
     doc.fingerprints.clear();
     doc.failures.clear();
+    // cleared on purpose: they come back as they are edited or when they are asked
+    // for, and not all together behind the next change to something else
+    for (const { setup, op } of doc.allOperations()) leftAlone.set(op.id, opFingerprint(doc, op, setup));
     if (ctx.simulation) closeSimulation();
     ctx.viewport.setToolpaths(null);
     ctx.viewport.setMarker(null);
@@ -1087,6 +1236,8 @@ export function makeProgramActions(ctx, space) {
     ctx.viewport.simulation.clear();
     ctx.viewport.setSimulationMode(false);
     ctx.ui.timeline.hide();
+    // an edit made while it was up has been waiting for it to go
+    ctx.live?.nudge();
     // A checked file is shown in place of the project's program — its path in
     // the viewport and its text in the G-code panel. Closing the check left
     // both there, unlabelled, reading as this project's own program until
@@ -1318,6 +1469,7 @@ export function makeProgramActions(ctx, space) {
    * and the work since the last autosave with it.
    */
   function stopJobs() {
+    stops++;
     const stopped = ctx.pool.cancelAll();
     if (stopped) {
       // The workers were terminated and each costs a compile of the engine to
@@ -1515,6 +1667,9 @@ export function makeProgramActions(ctx, space) {
       // and one with no changer gets a stop where the M6 would go, rather than
       // a comment the controller reads straight past — see post/grbl.js
       toolChanger: machine?.toolChanger ?? 'auto',
+      // how far off a corner the control may pass to keep moving — written where
+      // the dialect has a word for it, see post/linuxcnc.js blending
+      pathTolerance: machine?.pathTolerance ?? 0,
       ...(doc.project.postOptions ?? {}),
       // After the project's options, not before: whether this controller gets
       // G2/G3 is the machine's answer, and an old file still carrying the
@@ -1670,6 +1825,8 @@ export function makeProgramActions(ctx, space) {
 
   return {
     generate,
+    generating,
+    giveUpOutdated,
     simulate,
     optimiseFeeds,
     simulateOrGenerate,

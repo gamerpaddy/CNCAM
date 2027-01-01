@@ -100,7 +100,11 @@ engrave. That is how you cut a logo, a part number or a fold line, none of which
 are features of the part.
 
 Any of these can be dragged onto the window instead of opened from the toolbar —
-and so can a `.cncam` project, or a G-code file to check.
+and so can a `.cncam` project, or a G-code file to check. With nothing to hand,
+the empty window offers four parts of its own to try.
+
+A part arrives in a setup, with a billet round it and zero on top, and the next
+step on the list is **Propose operations**: import, propose, simulate, export.
 
 ### Milling operations
 
@@ -114,7 +118,9 @@ and so can a `.cncam` project, or a G-code file to check.
 | 3D finishing | Parallel finish, Waterline finish, Constant-scallop finish, Pencil finish |
 
 Roughing is stock aware and can rest machine against what an earlier operation
-already took off, so the finisher is not cutting air for an hour.
+already took off, so the finisher is not cutting air for an hour. Any milling pass
+can leave the holes that are going to be drilled (*Leave drilled holes up to*), and
+goes over them as if they were filled.
 
 A hole is finished, not just made: spot the centres so the drill starts where it
 was told, drill them, and then either **tap** them — rigid tapping, spindle
@@ -137,14 +143,24 @@ for on a steep wall as well as on a floor (a raster at the same plan step is 41%
 too wide on a 45° face). **Pencil finishing** finds the creases a larger cutter
 left — inside corners, valleys narrower than its ball — from the size of the
 cutter that left them, and runs a small one down them. Both see the part from
-above only, like the other heightmap finishers.
+above only, like the other 3D finishers.
+
+**Parallel finishing** keeps its rows to the faces: a row ends where the cutter
+would only roll off an edge or go down a wall, holes are crossed or gone round,
+and the foot of each wall is run along once instead. New operations choose the
+raster angle themselves, along the slopes and with the fewest ends (*Choose the
+raster angle*; switch it off to type one). A flat or bull-nose cutter leaves no
+ridge on level ground, so after roughing it steps wider there (*Stepover on flats*).
 
 ### Turning operations
 
-Face the end, rough turn, finish turn, groove, thread, centre drill, bore, and
-part off. Turning tools are described the way ISO describes them, by shape
-letter, inscribed circle and nose radius, so typing `TNMG160408` fills in the
-geometry and the app draws the actual insert rather than a generic cone.
+Face the end, rough turn, finish turn, groove, thread, drill on the axis, bore, and
+part off. Boring ends with a pass along the bore itself, so a taper, a corner radius
+and a shoulder come out at their size, and a groove with sloping sides, a pulley or an
+undercut, is followed down each side. Turning tools are described the way ISO
+describes them, by shape letter, inscribed circle and nose radius, so typing
+`TNMG160408` fills in the geometry and the app draws the actual insert rather than a
+generic cone.
 
 ### Tools
 
@@ -152,17 +168,19 @@ A library of cutters organised by family (flat, ball, bull nose, drill, spot
 drill, tap, thread mill, chamfer and V bit, face mill, turning insert, boring
 bar, parting and grooving blade, threading tool), each with starting feeds and speeds. New tools come from a
 wizard that asks only the questions that apply to the shape you picked. Every
-cutter is drawn to scale from its own numbers. Your own tools are saved in the
-browser, and the whole library imports and exports as JSON.
+cutter is drawn to scale from its own numbers, a relieved neck included, and the
+shank above it is kept out of walls deeper than the flutes. Your own tools are
+saved in the browser, and the whole library imports and exports as JSON.
 
 ### Machines
 
 A machine is a record you can edit, not just a G-code flavour: travel limits,
-rapid rates, spindle range and tool change time. Those numbers do work. The
-cycle time estimate uses the machine's real rapid rate and its real tool change
-time, and a program that will not fit in the envelope, or that asks for more rpm
-than the spindle has, tells you in the setup panel instead of as an alarm
-halfway through the job.
+rapid rates, acceleration, spindle range and tool change time. Those numbers do
+work. The cycle time estimate plans the motion the way the control will, with the
+machine's real rapids, its acceleration and how it takes a corner, and adds its
+real tool change time. A program that will not fit in the envelope, or that asks
+for more rpm than the spindle has, tells you in the setup panel instead of as an
+alarm halfway through the job.
 
 A milling machine can also carry **rotary axes**, and they do two different
 jobs. Set a setup to **Wrapped** and give it a bar diameter, and the program you
@@ -209,13 +227,37 @@ Posts included: LinuxCNC, GRBL, and a lathe post.
 
 ### Everything else
 
-* **Propose operations from the part.** Reads the model — the top, the enclosed
-  pockets, every round hole by size, the billet round the outline — and offers
-  the operations for them, in running order, as a checklist, with the cutters
-  (from your rack where it has them, new ones with speeds for your material
-  where it has not). A hole the size of a tapping drill offers the tap, switched
-  off: a 5 mm hole is as likely to be a 5 mm hole as an M6. Nothing is added
-  until you say, and what you tick goes in as one undo step.
+* **Propose operations from the part.** Reads the model — the top, the steps that
+  stand open, the pockets and windows, the gaps and corners a large cutter leaves,
+  the slopes, the chamfers drawn on it, every round hole by size, the billet round
+  the outline — and offers the operations that make *all* of it, in running order,
+  as a checklist, with the cutters. They are chosen together: a large one takes
+  most of the metal and a small one goes only where the large one could not, if
+  that is quicker than the small one alone. They come from your tools if you have
+  any in the project, and are otherwise made up, with speeds for your material and
+  your machine. What no cutter gets to is said. An operation added by hand is given
+  one the same way. A made-up cutter says that it is one until you say you have
+  it, and once there is a cutter of your own nothing is made up any more. A hole
+  the size of a tapping drill offers the tap, switched off: a 5 mm hole is as
+  likely to be a 5 mm hole as an M6. A recess that only opens on the underside is
+  named rather than offered: it needs a second setup. Nothing is added until you
+  say, and what you tick goes in as one undo step.
+* **…and from a turned one.** On a lathe it reads the outside and the bore, and
+  offers what a turner would do about them: face, centre and drill, rough, bore,
+  grooves inside and out, finish, part off, and a thread, switched off, where a
+  metric diameter runs out into a relief. What the jaws cover, what gets smaller
+  toward the chuck and what is not round is said instead of proposed.
+* **Toolpaths that follow the edit.** Change a stepover and its path is redrawn a
+  moment later, in the background, with what the change did to the cycle time next
+  to the total. Only the operations the edit touches are computed, one being
+  computed for a value that has been changed again is given up, and one that takes
+  more than ten seconds waits for Generate. *Keep the toolpaths up to date while
+  editing*, in Options, turns it off.
+* **Speeds the machine has.** A 6 mm ball in aluminium wants 12,200 rpm and a knee
+  mill has 8,000. New cutters arrive inside the limits of the machine you chose,
+  with the feed brought down along with the spindle so that the chip stays the
+  same; where the machine was changed afterwards, the setup panel says which
+  operation asks for too much and one button fits them.
 * **Material.** A setup says what its billet is made of. It sets the speeds and
   feeds the tool wizard suggests (with chip thinning for a light cut), what each
   cut is checked against — surface speed, chip load, and the power it takes
@@ -397,9 +439,10 @@ Open the address the server prints, for example `http://localhost:8500`. That is
 the whole install.
 
 The build stamp in the bottom-right corner tells you which build you are looking
-at. On the deployed site a service worker (`sw.js`) fetches every module fresh
-from the network, so a push shows up on the next reload without a Ctrl-F5. If you
-develop against this repo, enable the hook that stamps the build on each commit:
+at. On the deployed site a service worker (`sw.js`) asks about every module each
+time the page is opened, so a push shows up on the next reload without a Ctrl-F5.
+It keeps what it gets: once it has been opened, the app opens without a network too.
+If you develop against this repo, enable the hook that stamps the build on each commit:
 
 ```bash
 git config core.hooksPath .githooks
@@ -419,6 +462,10 @@ were never meant to receive.
 ```bash
 node src/test/node-run.js
 ```
+
+Each file runs in a process of its own, as many at once as there are cores, so
+the whole suite is about three minutes on four. `node src/test/node-run.js
+adaptive rest` runs only the files with those in their name.
 
 The ones that need a browser live at `/test.html` on the running server.
 

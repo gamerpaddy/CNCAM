@@ -104,13 +104,18 @@ export function zLevelLinker(levels, {
  * in, which bears no relation to where anything is. A pocket with eight islands
  * in it, or a chamfer round eight holes, is eight entries in an arbitrary
  * sequence — so the tool traverses the width of the part between passes that
- * are two millimetres apart, and does it eight times. Nearest-neighbour
- * ordering is not optimal (the travelling salesman is not solved here) and it
- * does not have to be: it removes the pathological orderings, which is where
- * all of the waste is.
+ * are two millimetres apart, and does it eight times.
+ *
+ * Nearest first removes the pathological orderings, and leaves the one it is
+ * known for: it takes whatever is close until only the far corners are left and
+ * then crosses the part for each of them. So the nearest-first order is the
+ * start and `improvedOrder` straightens it; on forty holes scattered over a
+ * plate that is a sixth to a fifth of the travel.
  *
  * Nothing about the cut changes — the same loops are cut the same way, in a
- * different sequence — so this is free.
+ * different sequence — so this is free. And it is never longer than nearest
+ * first: the better order is only handed back when the travel really adds up to
+ * less, measured the way the caller will travel it.
  *
  * @param loops flat [x, y, x, y, …] arrays
  * @param from the tool's current [x, y], or null when it is anywhere
@@ -119,6 +124,18 @@ export function zLevelLinker(levels, {
  */
 export function orderByProximity(loops, from = null, { open = false } = {}) {
   if (loops.length < 2) return loops;
+  const greedy = nearestFirst(loops, from, open);
+  // two are only a choice of which goes first, which nearest first gets right
+  // more often than not; a drawing of thousands is not worth the wait
+  if (loops.length < 3 || loops.length > IMPROVE_AT_MOST) return greedy;
+  const better = improvedOrder(greedy, from, open);
+  return better && shorterTravel(better, greedy, from, open) ? better : greedy;
+}
+
+/** More paths than this are left nearest first: the search goes as their square. */
+const IMPROVE_AT_MOST = 200;
+
+function nearestFirst(loops, from, open) {
   const remaining = [...loops];
   const out = [];
   let at = from;
@@ -141,6 +158,167 @@ export function orderByProximity(loops, from = null, { open = false } = {}) {
     at = open ? [loop[loop.length - 2], loop[loop.length - 1]] : [loop[0], loop[1]];
   }
   return out;
+}
+
+/**
+ * Whether `a` is less travel than `b`, and by enough to be worth being
+ * different.
+ *
+ * A closed loop is walked two ways: a pass with a lead arrives at the point the
+ * loop starts on, and one without breaks in at the vertex nearest the tool (see
+ * startNearest). Which of the two the caller does is not known here, so the
+ * order has to be no longer either way.
+ */
+function shorterTravel(a, b, from, open) {
+  const fixed = [travelOf(a, from, open, true), travelOf(b, from, open, true)];
+  if (open) return fixed[0] < fixed[1] - 1e-6;
+  const free = [travelOf(a, from, open, false), travelOf(b, from, open, false)];
+  return fixed[0] <= fixed[1] + 1e-6 && free[0] <= free[1] + 1e-6
+    && fixed[0] + free[0] < fixed[1] + free[1] - 1e-6;
+}
+
+/** How far the tool travels between the paths, entering each at its first point or at its nearest. */
+function travelOf(order, from, open, atStart) {
+  let total = 0;
+  let at = from;
+  for (const path of order) {
+    const k = at && !atStart ? nearestVertex(path, at) * 2 : 0;
+    if (at) total += Math.hypot(path[k] - at[0], path[k + 1] - at[1]);
+    at = open ? [path[path.length - 2], path[path.length - 1]] : [path[k], path[k + 1]];
+  }
+  return total;
+}
+
+/**
+ * `order` with its detours taken out: a stretch turned round where the tool
+ * would otherwise cross its own way (2-opt), and one to three paths moved to
+ * where the tool passes anyway (Or-opt), until neither helps.
+ *
+ * An open path is cut from its first point to its last, so a stretch of them
+ * cannot be turned round — the caller has said which way they run — and only
+ * the moves are tried.
+ */
+function improvedOrder(order, from, open) {
+  const n = order.length;
+  const hop = hopsBetween(order, from, open);
+  const none = n;                       // the end of the program: nothing to travel to
+  const at = Array.from({ length: n }, (_, i) => i);
+  const before = (i) => (i > 0 ? at[i - 1] : -1);
+  const after = (i) => (i < n - 1 ? at[i + 1] : none);
+  const EPS = 1e-6;
+  let improved = false;
+  // each round is n² looks; a handful settles any order there is
+  for (let round = 0; round < 12; round++) {
+    let changed = false;
+    if (!open) {
+      for (let i = 0; i < n - 1; i++) {
+        for (let j = i + 1; j < n; j++) {
+          const a = before(i);
+          const b = after(j);
+          const gain = hop(a, at[i]) + hop(at[j], b) - hop(a, at[j]) - hop(at[i], b);
+          if (gain > EPS) {
+            for (let p = i, q = j; p < q; p++, q--) [at[p], at[q]] = [at[q], at[p]];
+            changed = true;
+          }
+        }
+      }
+    }
+    for (let length = 1; length <= 3; length++) {
+      for (let i = 0; i + length <= n; i++) {
+        const j = i + length - 1;
+        const first = at[i];
+        const last = at[j];
+        const a = before(i);
+        const b = after(j);
+        const freed = hop(a, first) + hop(last, b) - hop(a, b);
+        let best = EPS;
+        let where = -1;
+        for (let k = 0; k <= n; k++) {
+          if (k >= i && k <= j + 1) continue;
+          const c = k > 0 ? at[k - 1] : -1;
+          const d = k < n ? at[k] : none;
+          const gain = freed - (hop(c, first) + hop(last, d) - hop(c, d));
+          if (gain > best) { best = gain; where = k; }
+        }
+        if (where < 0) continue;
+        const piece = at.splice(i, length);
+        at.splice(where > i ? where - length : where, 0, ...piece);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+    improved = true;
+  }
+  return improved ? at.map((i) => order[i]) : null;
+}
+
+/**
+ * (i, j) => what it costs to go from path i to path j; -1 is where the tool
+ * stands now and `order.length` is the end of it all.
+ *
+ * Between two closed loops that is from start to start and across the gap where
+ * they come closest, one on top of the other: the first is what a pass with a
+ * lead travels and the second, near enough, what one without does. The gap is
+ * read off a couple of dozen points a loop, which is plenty to rank by.
+ */
+function hopsBetween(order, from, open) {
+  const n = order.length;
+  const cost = new Float64Array((n + 1) * (n + 1));
+  const starts = order.map((p) => [p[0], p[1]]);
+  const ends = open ? order.map((p) => [p[p.length - 2], p[p.length - 1]]) : starts;
+  const sampled = open ? null : order.map((p) => sampleOf(p, 24));
+  const gap = (a, b) => {
+    let best = Infinity;
+    for (let i = 0; i < a.length; i += 2) {
+      for (let j = 0; j < b.length; j += 2) {
+        const dx = a[i] - b[j];
+        const dy = a[i + 1] - b[j + 1];
+        const d = dx * dx + dy * dy;
+        if (d < best) best = d;
+      }
+    }
+    return Math.sqrt(best);
+  };
+  for (let j = 0; j < n; j++) {
+    if (from) {
+      cost[j] = Math.hypot(starts[j][0] - from[0], starts[j][1] - from[1])
+        + (open ? 0 : Math.sqrt(nearestDistanceSq(order[j], from)));
+    }
+    for (let i = open ? 0 : j + 1; i < n; i++) {
+      if (i === j) continue;
+      const d = Math.hypot(starts[j][0] - ends[i][0], starts[j][1] - ends[i][1])
+        + (open ? 0 : gap(sampled[i], sampled[j]));
+      cost[(i + 1) * (n + 1) + j] = d;
+      if (!open) cost[(j + 1) * (n + 1) + i] = d;
+    }
+  }
+  // the last column is never written: getting to the end costs nothing
+  return (i, j) => cost[(i + 1) * (n + 1) + j];
+}
+
+/** At most `count` points spread evenly over a path's own. */
+function sampleOf(path, count) {
+  const n = path.length / 2;
+  if (n <= count) return path;
+  const out = [];
+  for (let k = 0; k < count; k++) {
+    const i = Math.floor((k * n) / count);
+    out.push(path[i * 2], path[i * 2 + 1]);
+  }
+  return out;
+}
+
+/** Which vertex of a path is nearest to a point. */
+function nearestVertex(path, [x, y]) {
+  let best = 0;
+  let bestDistance = Infinity;
+  for (let i = 0; i < path.length; i += 2) {
+    const dx = path[i] - x;
+    const dy = path[i + 1] - y;
+    const d = dx * dx + dy * dy;
+    if (d < bestDistance) { bestDistance = d; best = i / 2; }
+  }
+  return best;
 }
 
 /** Squared distance from a point to the nearest vertex of a loop. */
@@ -311,7 +489,7 @@ export function rampSlopeFor(depth, spanLength, rampAngleDeg, maxLaps = MAX_RAMP
  * A ramp steeper than this is more plunge than ramp, and is a warning rather
  * than a note.
  */
-const RAMP_WARN_DEG = 30;
+export const RAMP_WARN_DEG = 30;
 
 /**
  * The ramps of one operation that came down steeper than the angle it was set
@@ -514,11 +692,10 @@ export function cutLoopWithRamp(cl, loop, zEntry, zTarget, rampAngleDeg = 0, opt
  * zig-zags back and forth along the span until it reaches depth, then covers the
  * span in both directions at depth, which is what takes the wedge out.
  *
- * How short is too short to ramp at all: `minLength`, which the caller sets to
- * the cutter's diameter. Below that every point of the span is within one
- * radius of every other, so the whole of it lies inside a single cutter
- * footprint — the tool never leaves the hole it is making, whatever angle it is
- * told to descend at. That is a plunge, and writing it as a plunge is the
+ * How short is too short to ramp at all: `minLength`, which the caller sets to the
+ * middle of the cutter, where one that does not cut at its centre has no teeth. Back and
+ * forth over less than that, what is under the middle stays there, whatever angle the
+ * tool is told to descend at. That is a plunge, and writing it as a plunge is the
  * honest version of what a hundred laps over half a millimetre already was.
  *
  * @param emit (x, y, z, feedClass) => void — the caller's move sink, so a

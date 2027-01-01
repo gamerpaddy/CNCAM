@@ -14,6 +14,9 @@
 
 const MAX_CELLS = 4_000_000;
 
+/** How far inside the rim a cell has to be before the cutter is in it and not beside it, in mm. */
+const TOUCH = 0.01;
+
 /**
  * A grid covering `bounds` (padded), with the cell size coarsened if the naive
  * one would need more cells than we are willing to hold.
@@ -237,12 +240,31 @@ export class ClearingMap {
    *   edge half a cell out, every peel's first ring read heavier than the one
    *   bite it is spaced to take, and the pass fell back on opening the level
    *   from the inside: the clamp part's program grew from 3608 moves to 19490.
+   * @param floorRadius how far from its axis the cutter still leaves a floor
+   *   rather than the rise of its own nose: the radius, on a square end — see
+   *   `works`
    */
-  constructor({ material, allowed, radius, cellSize, bounds, edges = null }) {
+  constructor({ material, allowed, radius, cellSize, bounds, edges = null, floorRadius = radius }) {
     this.radius = radius;
+    this.floorRadius = Math.min(radius, floorRadius);
     this.grid = makeGrid(bounds, cellSize, radius + 4 * cellSize);
     this.uncut = dilateMask(rasterizeLoops(material, this.grid), this.grid);
-    if (edges?.length) markPaths(this.uncut, edges, this.grid);
+    // Whether any of that edge was *not* there already: stock this raster cannot
+    // see the width of. The cell that stands for it has its centre up to half a
+    // cell from it either way, so a reading beside it is no guide to whether a
+    // pass there cuts, and a caller that has to be sure cuts it regardless.
+    this.hasStrip = false;
+    if (edges?.length) {
+      const seen = count(this.uncut);
+      markPaths(this.uncut, edges, this.grid);
+      this.hasStrip = count(this.uncut) > seen;
+    }
+    // The same stock once more, given up only where a cut took the *whole* of a
+    // cell and not just its centre — see clearAt.
+    this.doubt = this.uncut.slice();
+    // …and once more for a cutter with a nose, given up where the floor was cut
+    // and not just the metal over it.
+    this.low = this.floorRadius < radius ? this.uncut.slice() : null;
     // Two readings of the same region, biased opposite ways, because two
     // different questions are asked of it.
     //
@@ -303,6 +325,57 @@ export class ClearingMap {
       hits += this.uncut[j * width + i];
     }
     return hits / (k.length / 2);
+  }
+
+  /**
+   * Is there nothing at all under the cutter at (x, y), nor within `margin` of
+   * its rim?
+   *
+   * The question a rapid asks, and `engagementAt(x, y) === 0` does not answer
+   * it. That measures from the cell the point rounds to, up to most of a cell
+   * off, and it takes a cell for cut when its centre was: a cusp between two
+   * passes narrower than a cell is not there at all, and a tool rapiding round a
+   * boss at depth went through one a quarter of a millimetre thick and eleven
+   * tall. So this measures from the point itself, against stock that is only
+   * struck off where the whole of a cell was swept.
+   */
+  clearAt(x, y, margin) {
+    return !this.holds(this.doubt, x, y, this.radius + margin);
+  }
+
+  /** Is any cell of `mask` set within `reach` of the point itself? */
+  holds(mask, x, y, reach) {
+    const { min, cellSize, width, height } = this.grid;
+    const cy = (y - min[1]) / cellSize;
+    const cx = (x - min[0]) / cellSize;
+    const span = reach / cellSize;
+    const j1 = Math.min(height - 1, Math.floor(cy + span));
+    for (let j = Math.max(0, Math.ceil(cy - span)); j <= j1; j++) {
+      const half = Math.sqrt(Math.max(0, span * span - (j - cy) * (j - cy)));
+      const i1 = Math.min(width - 1, Math.floor(cx + half));
+      const row = j * width;
+      for (let i = Math.max(0, Math.ceil(cx - half)); i <= i1; i++) {
+        if (mask[row + i] === 1) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Has a cutter at (x, y) anything to do?
+   *
+   * If it stands over uncut stock, it has — measured from the point itself: read
+   * from the cell the point rounds to, a wall the level under this one has
+   * already cut comes back as stock along half its length, and every step up a
+   * vertical wall was a lap round it through air. And a ball nose
+   * 0.7mm deep is a cutter four millimetres across, whatever its shank is, and
+   * stock it has been *over* is stock it has left standing: read by the full
+   * disc, the three middle rings of a rim had nothing to cut and were dropped,
+   * and the rim stood at the height of the billet.
+   */
+  works(x, y) {
+    return this.holds(this.uncut, x, y, this.radius - TOUCH)
+      || (this.low !== null && this.holds(this.low, x, y, this.floorRadius));
   }
 
   /**
@@ -370,6 +443,58 @@ export class ClearingMap {
     return cells * this.cellArea;
   }
 
+  /**
+   * What a cut along `pts` would take, a piece at a time, without taking it.
+   *
+   * Worked out by cutting it and putting it back. A reading of the front of the
+   * cutter (`widthAt`) says how wide the stock ahead is and not how much of it
+   * goes: round the inside of a bend the rim travels further than the centre,
+   * and a ring that meets a wall at a slant runs into the wedge between them.
+   *
+   * @param real cells to count, where the map holds more stock than there is —
+   *   its own is drawn a cell large, which along the edge of the billet is a
+   *   third of a bite of air
+   * @returns mm² for each move from one point to the next; what the cutter
+   *   stands in at the first point is not counted
+   */
+  trial(pts, real = null) {
+    const { min, cellSize, width, height } = this.grid;
+    const r2 = this.radius * this.radius;
+    const taken = [];
+    const out = new Float64Array(Math.max(0, pts.length - 1));
+    for (let p = 0; p < pts.length; p++) {
+      const [x0, y0] = pts[Math.max(0, p - 1)];
+      const [x1, y1] = pts[p];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const lenSq = dx * dx + dy * dy;
+      const i0 = Math.max(0, Math.ceil((Math.min(x0, x1) - this.radius - min[0]) / cellSize));
+      const i1 = Math.min(width - 1, Math.floor((Math.max(x0, x1) + this.radius - min[0]) / cellSize));
+      const j0 = Math.max(0, Math.ceil((Math.min(y0, y1) - this.radius - min[1]) / cellSize));
+      const j1 = Math.min(height - 1, Math.floor((Math.max(y0, y1) + this.radius - min[1]) / cellSize));
+      let cells = 0;
+      for (let j = j0; j <= j1; j++) {
+        const py = min[1] + j * cellSize;
+        for (let i = i0; i <= i1; i++) {
+          const k = j * width + i;
+          if (this.uncut[k] === 0) continue;
+          const px = min[0] + i * cellSize;
+          let t = lenSq > 0 ? ((px - x0) * dx + (py - y0) * dy) / lenSq : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const ex = px - (x0 + dx * t);
+          const ey = py - (y0 + dy * t);
+          if (ex * ex + ey * ey > r2) continue;
+          this.uncut[k] = 0;
+          taken.push(k);
+          if (!real || real[k]) cells++;
+        }
+      }
+      if (p > 0) out[p - 1] = cells * this.cellArea;
+    }
+    for (const k of taken) this.uncut[k] = 1;
+    return out;
+  }
+
   /** @returns how many cells this segment took out. */
   sweepSegment(x0, y0, x1, y1) {
     const { min, cellSize, width, height } = this.grid;
@@ -382,18 +507,28 @@ export class ClearingMap {
     const dy = y1 - y0;
     const lenSq = dx * dx + dy * dy;
     const r2 = r * r;
+    const whole = Math.max(0, r - cellSize * Math.SQRT1_2);
+    const whole2 = whole * whole;
+    const { low, doubt } = this;
+    const low2 = this.floorRadius * this.floorRadius;
+    // whichever of the three gives a cell up last
+    const last = low ?? doubt;
     let removed = 0;
     for (let j = j0; j <= j1; j++) {
       const py = min[1] + j * cellSize;
       const row = j * width;
       for (let i = i0; i <= i1; i++) {
-        if (this.uncut[row + i] === 0) continue;
+        if (last[row + i] === 0) continue;
         const px = min[0] + i * cellSize;
         let t = lenSq > 0 ? ((px - x0) * dx + (py - y0) * dy) / lenSq : 0;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         const ex = px - (x0 + dx * t);
         const ey = py - (y0 + dy * t);
-        if (ex * ex + ey * ey <= r2) { this.uncut[row + i] = 0; removed++; }
+        const d2 = ex * ex + ey * ey;
+        if (d2 > r2) continue;
+        if (d2 <= whole2) doubt[row + i] = 0;
+        if (low && d2 <= low2 && d2 <= whole2) low[row + i] = 0;
+        if (this.uncut[row + i] === 1) { this.uncut[row + i] = 0; removed++; }
       }
     }
     return removed;

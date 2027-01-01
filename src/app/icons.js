@@ -38,6 +38,7 @@ const PATHS = {
   chevron: '<path d="m7 10 5 5 5-5"/>',
   'chevron-right': '<path d="m10 7 5 5-5 5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  wand: '<path d="M4 20 14.5 9.5"/><path d="m12.5 7.5 4 4"/><path d="M17.5 2.5v4M15.5 4.5h4M20 9.5v3M18.5 11h3M9.5 3.5v3M8 5h3"/>',
   // a sheet with its corner turned and a plus on it: a new, empty project
   'file-plus': '<path d="M14 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z"/>'
     + '<path d="M14 3.5V8h4.5"/><path d="M12 11v6M9 14h6"/>',

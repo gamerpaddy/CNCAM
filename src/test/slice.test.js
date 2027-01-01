@@ -1,7 +1,9 @@
 import { test, assert } from './runner.js';
 import { sliceMeshZ } from '../geom/slice.js';
 import { loopArea, loopsBounds, unionLoops } from '../geom/clipper.js';
-import { makeBox, makePocketBlock, makeTube, makeStepped } from './fixtures.js';
+import {
+  makeBox, makePocketBlock, makeTube, makeStepped, makeMilled, rectLoop, circleLoop,
+} from './fixtures.js';
 
 test('slicing a box mid-height gives one square loop', () => {
   const loops = sliceMeshZ(makeBox(10, 10, 5), 2.5);
@@ -96,4 +98,38 @@ test('a tube slices the same way, hole and all', () => {
   assert.ok(areas[0] * areas[1] < 0, 'outer and bore wound opposite ways');
   const filled = Math.abs(unionLoops(loops).reduce((sum, l) => sum + loopArea(l), 0));
   assert.close(filled, Math.PI * (18 * 18 - 6 * 6), 6, `an annulus, not a disc: ${filled.toFixed(0)}`);
+});
+
+// Every wall is two triangles, and a slice crosses the edge they share once for
+// each of them, worked out from opposite ends: the same place to the last bit but
+// one. Matching those ends by rounding them to a grid is right everywhere but on
+// the line between two cells, which is where round numbers land: a 70mm wall 8mm
+// high cut at 0.01 is crossed at 0.0875. The chain broke there, an open chain is
+// dropped, and what was dropped was the outline of the part — on a plain box.
+test('a slice keeps its outline where a crossing falls between two cells of the grid ends are matched on', () => {
+  for (const [w, d, h, z] of [
+    [70, 50, 8, 0.01], [30, 30, 8, 0.01], [78, 50, 16, 0.3],
+    [30, 50, 8, 4], [50, 70, 8, 7.99], [130, 70, 20, 0.3],
+  ]) {
+    const loops = sliceMeshZ(makeBox(w, d, h), z);
+    assert.eq(loops.length, 1, `${w} x ${d} x ${h} cut at ${z} gave ${loops.length} loops`);
+    assert.close(Math.abs(loopArea(loops[0])), w * d, 0.1, `${w} x ${d} x ${h} at ${z}`);
+  }
+});
+
+test('and a part of steps, pockets and holes keeps all of its loops at every height', () => {
+  const part = makeMilled([rectLoop(0, 0, 80, 50, 5)], 20, [
+    { loops: [rectLoop(50, -1, 81, 51)], floor: 8 },
+    { loops: [circleLoop(65, 12, 3)], floor: 0 }, { loops: [circleLoop(65, 38, 3)], floor: 0 },
+    { loops: [circleLoop(20, 25, 5)], floor: 0 },
+  ]);
+  const areaAt = (z) => unionLoops(sliceMeshZ(part, z)).reduce((sum, l) => sum + loopArea(l), 0);
+  // two layers, each the same section from its bottom to its top
+  for (const [from, to] of [[0, 8], [8, 20]]) {
+    const middle = areaAt((from + to) / 2);
+    for (let i = 0; i <= 40; i++) {
+      const z = from + 0.01 + ((to - from - 0.02) * i) / 40;
+      assert.close(areaAt(z), middle, 0.5, `Z${z.toFixed(3)}`);
+    }
+  }
 });

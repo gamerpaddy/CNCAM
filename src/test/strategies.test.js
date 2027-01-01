@@ -1,9 +1,12 @@
+import { simulateRemoval } from '../engine/simulate.js';
 import { test, assert } from './runner.js';
 import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { depthPasses, depthLevelsFor, withFlatLevels } from '../engine/stock.js';
 import { eachMove, OP, FEED } from '../engine/cl.js';
 import { buildGcode } from '../post/index.js';
-import { makeBox, makeStepped, makePocketBlock, makeTube } from './fixtures.js';
+import {
+  makeBox, makeStepped, makePocketBlock, makeTube, makeMilled, rectLoop, circleLoop,
+} from './fixtures.js';
 
 const TOOL = {
   number: 1, diameter: 6, spindleRpm: 10000, feedCut: 800, feedPlunge: 300,
@@ -39,6 +42,24 @@ test('depthPasses shares the depth out evenly and always ends at bottomZ', () =>
     assert.ok(step <= 3 + 1e-9 && step > 1, `pass ${i} was ${step}mm`);
   }
   assert.eq(depthPasses(5, 5, 2).length, 1);
+});
+
+// Smaller than the cutter's own disc, a floor used to be taken for the bottom of a
+// fillet: nowhere a cutter gets to, so no level for it. The ring a counterbore leaves
+// round the hole that goes on down is as small, and any cutter gets over that.
+test('a floor smaller than the cutter gets a level where the cutter can get over it, and only there', () => {
+  const tool = { ...TOOL, diameter: 8 };
+  const params = { topZ: 12, bottomZ: 0, stepdown: 6, stockToLeave: 0 };
+  const plate = (cuts) => makeMilled([rectLoop(0, 0, 40, 30)], 12, cuts);
+  const has = (levels, z) => levels.some((at) => Math.abs(at - z) < 1e-6);
+  // a ring 1.5 wide round a ⌀8.5 hole, 8.6 down
+  const counterbore = plate([{ loops: [circleLoop(20, 15, 5.75)], floor: 3.4 }, { loops: [circleLoop(20, 15, 4.25)], floor: 0 }]);
+  assert.ok(has(depthLevelsFor(params, counterbore, tool), 3.4), depthLevelsFor(params, counterbore, tool).join());
+  // the same floor at the bottom of a hole the cutter does not go down
+  const narrow = plate([{ loops: [circleLoop(20, 15, 3.5)], floor: 3.4 }]);
+  assert.ok(!has(depthLevelsFor(params, narrow, tool), 3.4), depthLevelsFor(params, narrow, tool).join());
+  // and with the allowance on its walls it does not go down the first one either
+  assert.ok(!has(depthLevelsFor({ ...params, stockToLeave: 2 }, counterbore, tool), 5.4));
 });
 
 // The stepdown shares the depth out evenly and knows nothing about the part, so
@@ -147,6 +168,34 @@ test('a flat pass leaves the allowance on the floor, not the part', () => {
   assert.ok(!left.some((z) => Math.abs(z - 12) < 1e-6), 'and nothing lands on it');
 });
 
+// A clearing pass keeps its allowance under the cutter as well as beside it, so a level
+// that lands *on* a floor, or anywhere within the allowance above it, is walled off from
+// it. It used to count as clearing it, and round numbers land there all the time: a
+// floor half way down a plate, a stepdown of half the plate, 0.3 to leave, and five
+// millimetres stood on every floor of the part. Bottom Z set to the floor of a pocket,
+// which is the obvious thing to set it to, left a whole stepdown there.
+test('a floor that a level lands on is cleared to the allowance, not left standing', () => {
+  const mesh = makeMilled([rectLoop(0, 0, 80, 60)], 10, [
+    { loops: [rectLoop(-1, -1, 30, 61)], floor: 5 }, { loops: [rectLoop(40, 15, 70, 45, 6)], floor: 5 },
+  ]);
+  const stock = { min: [-2, -2, 0], max: [82, 62, 10] };
+  const tool = { ...TOOL, type: 'flat', diameter: 8 };
+  for (const type of ['clear2d', 'adaptive', 'pocket']) {
+    for (const bottomZ of [0, 5]) {
+      const params = {
+        topZ: 10, bottomZ, stepdown: 5, stockToLeave: 0.3, stepover: 0.4, engagement: 0.2, rampAngle: 5,
+        tolerance: 0.01, clearanceHeight: 20, finishPasses: 0,
+      };
+      const cl = generateToolpath({ type, name: type, tool, mesh, stock, params });
+      const sim = simulateRemoval({ stock, ops: [{ cl, tool }], maxCells: 20000 });
+      const at = (x, y) => sim.final[Math.round((y - sim.origin[1]) / sim.cellSize) * sim.width
+        + Math.round((x - sim.origin[0]) / sim.cellSize)];
+      if (type !== 'pocket') assert.close(at(15, 30), 5.3, 1e-3, `${type} to Z${bottomZ}: the step`);
+      assert.close(at(55, 30), 5.3, 1e-3, `${type} to Z${bottomZ}: the pocket`);
+    }
+  }
+});
+
 // The property the two tests above are instances of, and the one that was
 // false: asking for a *tighter* allowance must never leave more stock standing.
 // It used to break at exactly zero, where the promise was read as no promise —
@@ -241,20 +290,29 @@ test('contour never travels sideways below clearance height', () => {
 });
 
 test('face covers the stock and cuts at bottomZ only', () => {
+  const stock = { kind: 'box', min: [0, 0, 0], max: [10, 10, 6] };
   const cl = generateToolpath({
-    type: 'face', name: 'face', tool: TOOL,
-    stock: { min: [0, 0, 0], max: [10, 10, 6] },
+    type: 'face', name: 'face', tool: TOOL, stock,
     params: { topZ: 6, bottomZ: 5, stepdown: 2, stepover: 0.5, clearanceHeight: 15 },
   });
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  let first = null, last = null;
   eachMove(cl, (op, x, y, z, i, j, k, feed) => {
     if (op !== OP.LINE) return;
     assert.close(z, 5, 1e-6, 'single pass at bottomZ');
+    first ??= x;
+    last = x;
     if (feed === FEED.PLUNGE) return;
     minX = Math.min(minX, x); maxX = Math.max(maxX, x);
     minY = Math.min(minY, y); maxY = Math.max(maxY, y);
   });
-  assert.ok(minX <= 0 - 3 && maxX >= 10 + 3, 'X runs past stock');
+  // On to the billet from outside it and off it again; in between it turns round
+  // on the edge, which is as far out as a row has to go to be cut to its end.
+  const off = (x) => x <= 0 - 3 || x >= 10 + 3;
+  assert.ok(off(first) && off(last), `comes on and goes off clear of the stock (${first}, ${last})`);
+  assert.ok(minX <= 0 && maxX >= 10, 'X runs to both ends of the stock');
+  const { final } = simulateRemoval({ stock, ops: [{ tool: TOOL, cl }], maxCells: 40_000 });
+  assert.ok(final.every((z) => Math.abs(z - 5) < 1e-3), 'and nothing is left standing at the ends or the corners');
   assert.ok(minY - 3 <= 0, 'first row covers stock front edge');
   assert.ok(maxY + 3 >= 10, 'last row covers stock back edge');
 });

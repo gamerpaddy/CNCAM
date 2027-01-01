@@ -21,8 +21,9 @@ or a fold line — none of them are features of the part.
 **A machine, not a post.** A post says how a move is *spelled*; a machine says
 how far the table goes, how fast a rapid really is, what the spindle will turn
 and how long a tool change takes. All four change what the app tells you: the
-cycle-time estimate is measured with the machine's own rapid rate and its
-tool-change time, and a program that will not fit the envelope, or that asks for
+cycle-time estimate is measured with the machine's own rapid rate, its
+acceleration (see *One clock*) and its tool-change time, and a program that will
+not fit the envelope, or that asks for
 more rpm than the spindle has, says so in the setup panel before it is posted
 rather than as a soft-limit alarm halfway through. Machines are editable records
 in the project, with the posts as presets to build one from.
@@ -119,7 +120,7 @@ the clamp sample in one of ⌀1165 — a disc of air for every operation to roug
 belong to. Milling: facing; **Z-level** and **adaptive** roughing; 2D **contour** and
 **pocketing**; **drilling** with automatic circular-hole recognition and
 **helical boring**; **chamfering** and **engraving**; **3D parallel finishing**
-(drop-cutter over a rasterised heightmap, so ball and bull noses ride real
+(an exact drop-cutter on the triangles, so ball and bull noses ride real
 curved surfaces) and **waterline finishing** (level contours, the complement of
 a raster: best where a raster is worst). Settings cover ramp entries,
 **lead-in/out** (arc or tangent), climb vs conventional, raster pattern and
@@ -193,7 +194,70 @@ Which side of a boundary the tool runs is not asked, because it is not a choice:
 the outline is chamfered from outside it and a hole from inside it. Top Z is the
 *edge being broken*, so one operation breaks one edge plane; a stepped part
 wants one per step. Wide chamfers can be taken in several passes, each cutting a
-slightly wider chamfer than the last.
+slightly wider chamfer than the last. A chamfer that is already drawn on the part is
+cut where it is drawn: the cone is placed off the wall under it, not off what it has
+left of the top face, and a width or an angle that is not the drawn one is said so
+(`src/engine/edge-breaks.js` reads which edges have one). Where a wall stands on the
+line there is no edge, and the pass stops as far short of it as the cone is wide; where
+a ledge under the edge is higher than the tip would go, the edge is left and the note
+says how much of it.
+
+**Z-level clearing and pocketing cut their levels with the same code**
+(`strategies/clear-levels.js` `cutLevels`): each hands over its levels — a depth,
+where the tool centre is to go there, where it touches the part — and says where it
+may go besides. The ground is the whole of the difference between the two, so
+everything below holds for both.
+
+**Each piece of ground is cut once.** The depth is shared out
+evenly and every flat of the part the cutter gets over has a level of its own (a
+floor smaller than the cutter, such as the ring of a counterbore, is asked for with
+the drop cutter: `stock.js` `floorReached`), and a level used to clear all of the
+ground it could reach whatever the levels beside it were about to
+do: 0.7mm off a whole billet to finish the top of a boss. `clear-plan.js` tells
+them apart. As few levels as the stepdown allows are cut whole, chosen for the
+least area, and each one between two of those cuts only the ground the level below
+leaves standing, after it, as an island entered from its side. Every column still
+comes down in steps no deeper than the stepdown and ends at the level it ended at
+before, so the surface left is the same one. Where the regions do not nest (rest
+machining, where ground opens out on the way down) every level is cut whole, but
+patches with nothing to do with one another are told apart first and each is cut
+from its top to its floor: the four corners a big cutter leaves in a pocket are
+three trips and not three at every level.
+Within a level `clear-chain.js` keeps the tool down: a pass waits for the
+neighbours that have to go before it and is otherwise taken nearest first, slid
+onto at a shallow angle from the pass beside it or stepped onto from the air beside
+the billet, and ramped into only where there is no open ground to come down
+through. What counts as open is asked of the ground (the billet's outside, what the
+level below cleared, what earlier passes and earlier operations cut), and the tool
+centre is held out of the part and the clamps for every such move. What *will* be
+cut does not count: a level's region says where it goes and not where it has been,
+and only the pieces already cut may be flown over low or come down into.
+
+With *Even out the load* on (`evenLoad`, which a new operation has and a saved one
+without it does not), the stepdown and stepover are read as the chip they make
+rather than as two limits. A shallow level is ringed wider, up to three quarters of
+the cutter, with whatever rings that far apart leave between them found and cut
+(`rings.js` `spinesOf`); and the rim that is all that stands of the billet below a
+part's last step, one bite wide with air beside it and no inside corner in it, is
+taken several levels at a time, to two diameters or the length of the flutes
+(`clear-plan.js` `thinRims`). A sloping wall is not a rim: its levels are what
+follow the slope.
+
+**A slot and a pocket stay in the hole they are making.** A slot round a loop goes
+down it continuously, a stepdown a turn at the most and no steeper than the ramp
+angle, with one level lap at the bottom (`slot.js` `spiralDown`), and an open one
+is ramped into over its first stretch only and left at the end the next depth
+starts from. A pocket is cut to its floor, through whatever pockets open below it,
+before the tool crosses to the next (`pocket.js`). With finish passes it comes out to
+size: the levels cut its floors with nothing left on them, and the passes go round
+every wall where it ends — on the pocket's floor, and on each shelf above it. A
+zigzag facing pass comes on to the billet and leaves it clear of the edge, and in
+between turns round *on* it.
+
+**A spot is as deep as its cone and no deeper than the hole.** A cone as wide as a
+shallow recess has its point in the floor of it, so it stops there, or goes on down a
+narrower hole under that floor for as far as the point is the narrower of the two
+(`holes.js` `coneRoom`).
 
 **Boring.** Drilling gets you a hole the size of the drill. Everything else —
 a hole bigger than any drill in the rack, or one that has to be round and on
@@ -203,7 +267,16 @@ whatever pitch you allow, and the path that gets it to depth is the path that
 cuts. Holes come from the same recognition drilling uses, so an operation can be
 pointed at "every hole this cutter fits inside". Boring from solid steps out
 from a first pass that sweeps the centre; tell it what has already been drilled
-and it only opens the wall out.
+and it only opens the wall out. The pitch that is set is the first helix's, which
+runs in solid; the ones that open the hole out carry a narrower bite and come down
+further in a turn for the same chip (`bore.js` `pitchFor`), up to the cutter's
+width and a 5° helix.
+
+A slice cannot tell a hole from a recess in the *underside*, which is just as
+round. Recognition therefore asks how high the part comes inside each circle, and
+leaves out the ones it stands over (they need the part turned over) and the ones
+with a boss standing in them (they need a pocket), saying which. Before it did, the
+recess under a hub was bored from above, through the hub.
 
 **Engraving.** Every other milling strategy offsets the path by the cutter's
 radius, because every other strategy is cutting a surface the part keeps.
@@ -227,10 +300,10 @@ neighbours everywhere, and dropping all of them is a chord.
 **Lathe turning.** A setup is milled or turned, and a turned one machines a
 *profile* rather than a solid: the largest radius at each point along the
 spindle axis, taken as the envelope of the part so a hex bar or a part with a
-flat on it still turns to the shape that contains it. Four operations — face the
-end, rough down to the profile at a constant depth of cut, one finishing pass
-offset by the insert's nose radius, and part off with pecks. The **Lathe post**
-writes `G18 G7`: X words are **diameters**.
+flat on it still turns to the shape that contains it. The outside takes four
+operations — face the end, rough down to the profile at a constant depth of cut, one
+finishing pass offset by the insert's nose radius, and part off with pecks. The
+**Lathe post** writes `G18 G7`: X words are **diameters**.
 
 That last point is the whole design. Everything inside CNCAM holds X as a
 radius, because that is what the geometry is; exactly one function doubles it,
@@ -245,10 +318,30 @@ straight down the profile cuts every face a nose radius short and every diameter
 a nose radius deep. The profile is offset along its own normal before the pass
 is emitted, and the operation says which of the two it did.
 
+**Boring** is the same two jobs from the inside: passes parallel to the axis at one
+radius each, and then one along the bore's own wall with the nose offset inward
+(`cutAlongBore`). The passes alone leave the allowance on a straight wall and a
+staircase in a taper or a corner radius, and for a long time they were all there was:
+every bore came out 0.2 mm under size with no other operation that goes inside a hole.
+A through bore runs its nose out past the far face, where the drill ahead of it went
+far enough to let it, and says how much deeper the drill has to go where it did not.
+
+**A groove whose sides are not square** is the part's own shape and is cut to it
+(`bitesDownTheSides` in `strategies/turning.js`). How deep the blade gets, centred on
+each Z, is the highest of the part under its width. Plunges go where the most is still
+standing until no more than a stair is left, the deepest first and each with one side in
+the slot before it; then the blade goes down each side once, along that same curve. A
+floor deeper than anything the part has there is a groove that is not in the model, and
+is cut square, as typed. Every plunge starts from the metal that is over it
+(`metalOver`): the bar where nothing ahead has turned the outside, or as far out as a
+roughing could get behind the widest thing it passed.
+
 Material simulation is not the milling one with different words either: a Z-up
 height grid cannot describe a spinning bar. A turned part is a *radius for every
 Z*, because every angle sees the same tool, so it gets its own model — an outer
-radius and a bore, in the same event log and the same timeline.
+radius and a bore, in the same event log and the same timeline. A drill in it has its
+point: a hole is full size only behind that, and a bar sent in as deep as the drill's
+tip is cutting solid for the last third of a diameter.
 
 **Which outline a contour follows.** The silhouette at a depth is the shadow of
 everything *above* it, so on any part whose footprint is not constant the
@@ -268,6 +361,70 @@ which side of them to run: by default the *outer* profile only, which is what
 choice — it used to be the only behaviour, so a cut-out also sent the cutter
 down every bore on the part. Tool side (outside / inside / on) decides whether
 the pass leaves the profile standing, opens it up, or drives straight down it.
+
+**A wall that has been roughed is not a slot.** A contour steps down half a
+diameter at a time because an outline in a billet is cut full width. After an
+adaptive or Z-level rough there is a skin of 0.3 mm on the wall and air beside
+it, and seven laps with a ramp between each spent up to two thirds of their
+length cutting nothing. So with *Deep laps after roughing* on, which a new
+contour has, `contour.js` `roughedSkin` asks whether the rough can have left
+anything but its allowance — it went from this Top Z to this Bottom Z, and its
+cutter fitted, and was let go by the clamps and the regions it had, everywhere this
+one goes — and `skinLaps` takes the wall in as few laps as the flutes, two diameters, and a
+quarter of the load of an unroughed pass allow, from as high as the wall itself
+stands. An inside corner meets the skin of the wall ahead square on, so a loop
+with one goes no deeper than makes that as heavy as the slot. Each lap comes down
+in the clear ground beside the wall and arcs in; there is nothing to ramp
+through. On the four sample parts: 4.16 → 0.95, 2.37 → 0.84, 5.48 → 1.35 and
+4.04 → 1.40 minutes, for the same metal. A contour that knows of no rough ahead of
+it is the program it always was, to the byte.
+
+**Where a waterline's loops are.** Along the line where the cutter itself would
+stand exactly that high on the triangles (`geom/level-contours.js`): marching
+squares over a grid of exact drop-cutter heights says which loops there are, and
+every place one crosses a grid line is closed in on by asking the drop cutter
+again. It was a silhouette offset crossed with a raster drop cutter, and a raster
+errs high by a cell times the slope: the 27° face of the slope sample came out 0.05
+to 0.07 mm proud, at any stepdown. It is 0.007 now, which is the cusp. Down a wall
+the line is in the same place at every level, so the last answer still brackets the
+next and nothing is asked; that is most of a part and most of the time.
+
+**Which heights a waterline cuts at.** One even stepdown is five times too fine for a
+wall, where 0.25 mm leaves 0.003 of cusp, or too coarse for a slope. So the *cusp* is
+the setting (`cuspHeight`) and the stepdown a limit. `planLevels` puts a full lap at
+each floor and shares the depth between two of them out in the number of laps that
+suits the slopes there are; between those it halves the step for the ground that needs
+it, and `stretches` cuts the halves only along that ground. What a stretch needs is
+judged by how far the *touch* moves from one pass to the next, not by the slope the
+cutter is held at: over the sharp top edge of a wall a ball goes through every slope
+there is and touches nothing but the edge. Counting those as slopes made four fifths of
+the clamp part's program air. Ground under 10° gets 0.25 mm steps and no better: that
+is a raster's. After a rough, minutes and median mm left on the ground it finishes:
+
+| | step-plate | hole-plate | slope | clamp1 |
+|---|---|---|---|---|
+| ball ⌀6, before | 40.7 | 30.3 | 48.4, 0.073 | 26.9 |
+| ball ⌀6, now | 11.5 | 7.3 | 32.1, 0.007 | 9.9 |
+| bull ⌀8, before | 42.7 | 31.8 | 56.4, 0.078 | 31.1 |
+| bull ⌀8, now | 9.1 | 6.1 | 47.1, 0.004 | 11.3 |
+
+A lap a sixth of the diameter deep is light because the roughing left a skin there. So
+`standingBeside` stands the roughing cutter against the wall at the same place: where it
+did not fit, or left stairs, the laps are held to 0.05 of the diameter, and the heaviest
+stretches of the four parts are as long as they were and no heavier. With nothing roughed
+at all that is everywhere, and no rapid goes below the top of the billet. A pass without a
+`cuspHeight` — any project saved before there was one — is stepped evenly, as it was.
+
+**In what order.** The keepout only grows on the way down, so which ring is under
+which is a question of nesting and not of whose middle is nearest (`columnsOf`). A
+column runs from where a feature begins to where it ends, runs into another or comes
+apart, and what comes of that waits until the columns above it are cut. Within one the
+tool stays down: along the surface on a slope, by a short ramp along the wall where
+there is none, and every such step is asked of the exact drop cutter first. A ring that
+a clamp cuts open ends at the edge of it, as the next one does, so the step there goes
+along that edge (`wayRound`) and not up over the clamp, once more at every level.
+Where metal still stands beside the wall a lead would be a cut through it, so the ring
+goes without, and the program says how many did.
 
 **Holding tabs.** Tab width is the width of the bridge left standing in the
 part. The cutter lifts over that plus its own diameter, because a round cutter
@@ -300,6 +457,62 @@ deep pass with a light radial bite, and a finishing stepover is a cusp height
 rather than a fraction of the tool. Changing the strategy afterwards brings the
 new strategy's stepping with it and leaves the heights, tool and feeds alone.
 Operations can be duplicated and reordered (order is machining order).
+
+**Adaptive clearing.** The trade is a narrow bite taken deep, so the pass is
+arranged to be deep wherever it can be (`strategies/adaptive-plan.js`). The
+billet is taken in slabs of up to one stepdown, and a slab is cut *from its floor
+up*: the deep ground first, straight from the top, then the shelves and slopes
+over it, each level cutting only the ground the ones under it could not reach.
+Working from the top down, a level for every flat face was a pass over the whole
+billet at a narrow bite and a millimetre deep, over ground the next level cut
+again — 9.4m of a 23m program on the step plate. Which levels are floors is
+chosen by what the path then comes to. Where a level is shallower than the
+stepdown its bite is widened to keep depth times bite, the area of the chip,
+where the operation set it, up to `widestBite`; and where a bite is narrow enough
+to thin the chip the feed is raised until it is as thick as the table says
+(`chipThinning`), on ordinary cuts only.
+
+A level is peeled by a front that starts from open ground and moves a bite at a
+time (`strategies/adaptive-wave.js`). Each ring is grown from the last one after
+that was cut off at the walls, so it goes round a corner and never appears on the
+far side of a wall, which offsets of the billet's outline did. Between passes the
+tool stays down: a short step is fed, and a longer one is a rapid half a
+millimetre over the floor, round whatever stands in the way, as long as that is
+quicker than climbing out. Such a rapid is only made over cells that were swept
+*whole* (`ClearingMap.clearAt`): a cusp thinner than a cell is not in the raster
+of cell centres, and a rapid went through one 11mm tall.
+
+What a pass would take is worked out before it is cut, by cutting it in the raster
+and putting it back (`ClearingMap.trial`). The step onto a ring, the wedge a ring
+ends in at a wall and a tight bend are over the load for a millimetre or three,
+and in a deep slab that was full width at 12mm deep. Such a stretch is taken in a
+few level passes from the open floor behind it, and what is over by less is fed
+slower by as much (`LevelCutter.follow`).
+
+Ground no front reaches is walled off and has to be opened from above, and the way
+down is always round or along something: no cutter is sent straight down into solid
+because a path is short. A wide place is opened by a small helix in the middle and
+peeled outward. A place with no more room than the cutter is wide is cut by going
+down round its edge, each turn a slot as deep as the turn comes down and no deeper
+than half the cutter; and so is a ring round an island, which is then peeled inward in
+whole turns (`edgeFirst`). Peeled from the middle those were arcs from wall to wall
+with a way back after each: a 16mm groove took a ⌀12 four minutes instead of one, and
+a hole less than a few cells of the raster wider than the cutter was not opened at
+all. A wide ring is only done so while the slot is shallow enough to get rid of its
+chips, and a wide pocket without an island never, because peeling inward leaves the
+last of the stock standing free in the middle. What has less than a fifth of the
+cutter to go round is said to need one that cuts at its centre.
+
+**What a facing pass took off.** Every operation after one that faced the *whole*
+billet starts from where that left it (`rest.js` `billetTopAfter`, read off the facing
+program's own moves): it comes down to, steps down from and travels a gap above that
+height, whatever Top Z and the stock still say. Each used to be told the billet as it
+was clamped, and fed through millimetres that were not there any more: 7 % of a faced
+part's cycle, and half of a drilling pass. Held to picked faces or cut short beside a
+clamp a facing pass lowers nothing, because the rest still stands and is what a rapid
+has to clear. So every operation waits for the facing ahead of it to be computed, and
+is out of date when that changes (`programsBefore`); it waits for nothing else, unless
+it is a rest pass, which is made from everything ahead of it.
 
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
@@ -462,10 +675,24 @@ mean. Cutters are drawn in the grey of what they are made of rather than in a
 colour per family; the family is in the shape of the end, which is what the
 drawings are for.
 
-**Getting to a program is a checklist.** Import a model, pull a cutter, check
-the stock, add operations, generate — ticked off as each is done, with the step
-you are on as the button that does it. It stands down once there is a program,
-and it can be folded away before that.
+**Getting to a program is a checklist.** Import a model, check the stock, propose
+the operations, generate — ticked off as each is done, with the step you are on
+as the button that does it. It stands down once there is a program, and it can be
+folded away before that.
+
+It used to have two more steps, and they were the two a newcomer stopped at: *pull
+a cutter*, which put three hundred end mills between an imported part and its
+first toolpath, and *add a setup*, which was a button with one sensible answer. An
+import now makes the setup (`startSetup` in `app/actions/files.js`) and an
+operation is given a cutter (`cutterFor` in `doc/feature-tools.js`).
+
+What keeps that honest is `tool.suggested`: a cutter this app made up says so, in
+its panel, until somebody says they have one like it. `ownsRack` counts only the
+others. As soon as there is one — pulled, built, imported or adopted — the rack is
+the user's own, and nothing is invented for it again: a proposal with no cutter in
+it says what is missing. The flag is left out of the fingerprint, with the name
+and the photograph (`TOOL_LABELS` in `app/op-status.js`), because saying "I have
+this one" does not move a path.
 
 It sits at the top of the project tree, not over the viewport. A panel that
 explains the app by covering the thing you are working on is a bad trade after
@@ -531,10 +758,38 @@ The 2026-09 speed round found most of the waiting outside the engine:
   unchanged file with a 304. `sw.js` asks the network with `no-cache` rather
   than `no-store`: still never stale, but a reload re-validates instead of
   downloading the whole engine again for the page and each worker.
+* **…and asked once, all at once.** Every worker loads the engine for itself, so a
+  load was some 750 questions to the server, a round trip for each step down the
+  imports. `sw.js` now asks about each file once per opening, about all the files of
+  the last time together, and hands out its own copy when the answer is that nothing
+  changed. At a 150 ms round trip the workers are ready after 0.8 s instead of 2.5, and
+  one started after a Stop after 80 ms instead of 960. It found a hole in the promise
+  as well: Chrome gives a reloaded page its modules from memory while their `max-age`
+  lasts, ten minutes on GitHub Pages, and never asks the service worker. A reload
+  after a push ran the old page on the new engine. The copies say `no-cache`, so they
+  are asked for, and a worker started later gets the engine its page was opened with.
 * **Generating again only computes what changed.** The fingerprint the tree's
   "out of date" badge already trusted decides it, so an unchanged job
   regenerates in ~25ms instead of ~1.4s and a one-operation change waits for
   that operation alone. Paths are drawn as each job returns.
+* **Paths follow an edit.** `app/live-update.js` waits half a second after the last
+  change and asks for a *quiet* Generate: the same function, that opens nothing,
+  greys nothing out and leaves the status line to whatever the edit had to say. It
+  is one run at a time. An edit made during a run gives up the jobs it has made
+  pointless (`giveUpOutdated`), but only once they have been running for a second:
+  a strategy is one synchronous call, so giving one up means ending its worker and
+  compiling another, and a pass that takes 60ms is cheaper to finish than to stop.
+  Pressing Generate during one waits for it, which is usually most of the work it
+  would have done. Three things are left for the button: an operation whose last
+  run took more than ten seconds (`doc.took`, measured in the worker, without the
+  wait for one), one that failed or was stopped with exactly these settings, and
+  one that deducts either of those — made now, it would be stamped as current
+  against cuts nobody has computed.
+* **One gesture is one redraw.** A group of edits (`Document.group`), an undo and a
+  redo are announced once, when they are finished. Six proposed operations were
+  thirty changes, each redrawing the tree, the panel and the scene; and because a
+  group is put on the undo stack at its end, the last redraw had been told about
+  the stack before it was on it, which left Undo greyed out after an import.
 * **Posting the preview happens in a worker.** Printing and reading back a
   33,000-line program cost ~0.4s of main thread after every Generate; the
   document's toolpath store counts its own replacements (`epoch`), which is what
@@ -635,6 +890,24 @@ finely the stock is gridded is a *preference* — how good do you want it to
 look, how long will you wait — so it is in Options with the rest of them. How
 fast a rapid actually travels is a *fact about the machine*, so it is on the
 machine record and travels with the file.
+
+**One clock.** How long a move takes is worked out in one place,
+`src/engine/motion.js`, and read by three: the estimate on the panels, the
+timeline of the simulation, and the engine itself when two programs would cut the
+same ground and it wants the quicker (`toolpath.js` `quicker`). It plans the
+motion the way a controller does. Every move has a speed it would like, every
+corner a speed it can be taken at — by how far off it the control may pass
+(`pathTolerance`) or, on a curve written as chords, by the radius they are drawn
+on — and nothing changes speed faster than the axes accelerate; a pass backwards
+and one forwards settle what each corner is really taken at. Distance over feed
+is what it replaces, and that was short by up to a quarter on a scallop pass over
+a small part and by nothing worth mentioning on a long facing pass: which is to
+say it was wrong exactly when two paths were being compared. A plain number for a
+machine still means a weightless one, which is what most tests want.
+
+The corner tolerance is not only for the clock. The LinuxCNC posts write it as
+`G64 P`, because a control left in bare G64 keeps its speed "no matter how far
+away from the programmed point you end up".
 
 Cutting a height grid in place only ever runs forwards — scrubbing back would
 mean replaying from the start every frame. So `src/engine/simulate.js` records
@@ -1104,7 +1377,10 @@ against its own idea of the answer.
   true })` records width and depth per CL move; the key is **absent** otherwise,
   because the frozen simulation hashes hash every key. The optimiser returns a
   *new* CL sharing the same moves with feed events. Ceilings are floored, never
-  rounded across. `fastestFeedOf` makes the machine checks read the events.
+  rounded across. `fastestFeedOf` makes the machine checks read the events. A lead,
+  a ramp or the step onto a ring is slowed like any cut and never hurried; a plunge
+  is left alone. Feeds a strategy set along the way from its plan (adaptive) give
+  way to the ones measured, scaled from the feed most of the cutting ran at.
 - **Running order** (`engine/order.js`). Two operations may swap only if neither
   reads earlier, they are not in the spot→drill→tap chain, neither is a
   through cut-out, and their cut footprints (a grid, tool radius grown) do not
@@ -1113,12 +1389,137 @@ against its own idea of the answer.
   triangles, by slicing — the same way the strategies find holes, so a
   proposal is never a feature the generator cannot see. It sets no picks: an
   empty include list means "machine everything", which is what is wanted.
+
+  The plan is for the whole part, so it starts from the room the part leaves in its
+  billet (`engine/spaces.js`): which of it stands open to the side, which is closed
+  in, and what a disc of each size on sale cannot sweep of either. Open ground or a
+  slope anywhere: one roughing pass over everything, the floors with the same cutter
+  (`levelOnly`), one finisher for the slopes (rings, rows or levels by how steep most
+  of them are), the outline. Nothing open: pockets are entered from above, and the
+  outline, which then frees the part, is last. What the first cutter leaves is a
+  corner, a corner drawn sharp or a gap, and each names the largest cutter that
+  clears it; `Cutters` picks a run of up to three sizes from those by minutes, at the
+  cube of the diameter for clearing and a fixed price for a tool change, and every place
+  has to meet one that is stiff enough to go to the bottom of it. A pass is held to the
+  floors its cutter is stiff enough for (`bottomZ`). Roughing does not get into a gap
+  less than `ROOM` wider than its cutter, because it keeps an allowance off both walls;
+  a pocket and an outline are cut to size and go in with a tenth (`been`, `GAP_FOR`).
+
+  With nothing to rough, the outline, the pockets and the bores pick their cutters
+  together (`choose`): each tool change is paid once, so what is quickest for one
+  depends on what the others take. A 2 mm plate is cut out with the ⌀4 its slot was
+  made with, a 12 mm one with a ⌀12, which then does the bores. Outlines go by the area
+  of the wall over the diameter to the power 1.3, bores by the length of the helix
+  `bore.js` would really take. Both were measured with ⌀2 to ⌀16; before, the cutter made
+  for a small recess was used again for everything it went into, and a ⌀25 bore beside
+  one took three times as long. Over 600 random parts it is 8% off the time to cut them.
+
+  Each says how deep it goes, twice: `depth` between the walls of the place itself, and
+  `reach` below the top of the part, which is as deep as there can be a wall beside it.
+  A cutter that is made up for a proposal is given that reach (`lengthen` in
+  `doc/feature-tools.js`): a neck behind the flutes of an end mill, longer flutes on a
+  drill. A bore says `along` as well: there the whole length goes round against the
+  wall, and a shank as wide as the cutter rubs (`shankRubs`). One of the user's own is
+  picked by it, and is said to be missing when only short ones go in. Before that a ⌀5 went 23 mm down a gap with its ⌀6 shank in both
+  walls: `sim.bodyCut` finds it, and every plan that is tested is asked.
+
+  A hole is drilled, bored from ⌀16 up, and milled where a narrower one goes on from
+  its floor or it is shallow with a flat one.
+
+  `milling-plan.test.js` makes the plans the way the app does and lays the billet
+  against the part. Six hundred random parts through the same loop found most of
+  what is special-cased here and in the strategies, each one a cut that looked right
+  in the list; a plan may leave corners drawn sharp and the cone of a drill point,
+  which are said, and nothing else.
+- **A warning that is answered** (`ANSWERED` in `app/op-status.js`). A note can say what
+  it is `about` (`cl.warn(text, about)`). Roughing says what stands where its cutter was
+  too wide, and with a narrower one over the same ground further down the list that is
+  a note and no warning: else every plan of a part with a narrow slot had a triangle
+  beside its first line, and a triangle that is always there is not read.
+- **Recognition of a turned part** (`engine/turned-features.js`). From the two
+  profiles the strategies plan from (`turningProfile`, `boreProfile`), and with
+  `enclosedRecesses` from turning itself for the grooves, for the same reason. A
+  profile is a sample every couple of hundredths, dilated by one so that no pass
+  cuts into the part, which is right for a path and wrong for a number on a drawing: a
+  3 mm groove read 2.96 wide has no 3 mm blade that fits it. So sizes are read back
+  off the mesh's own corners (`drawnSizes`). The order is a turner's: the hole is
+  drilled while the bar is stiff, roughing before boring, grooves before the finishing
+  pass that has to cross them, parting off last. An operation added by hand to a program
+  that parts off goes in front of that. One blade does the grooves and the parting where
+  one fits, because every other blade is a tool change. `turned-features.test.js` makes
+  every plan and lays the simulated bar against the part.
 - **Pencil and scallop** (`strategies/pencil.js`, `scallop.js`, on
   `prepareFinish` in `parallel3d.js`). The residue a ball leaves is the *lowest*
   its underside reaches over every position that covers a cell (a minimum, not a
   maximum: a first version took the envelope and traced the outside of the
-  part). Scallop's distance field is over the *part's* surface, not the tool's
-  path, 16-neighbour Dijkstra, contours by marching squares for every level in one sweep.
+  part). The crease is the middle of the band that residue makes, thinned to a
+  line; on a line square to it the pencil sits where the cutter's height bends
+  upward most sharply, which is where it touches both faces. At its end it goes on for
+  as long as there is such a place, round a corner as well: the short side of a pocket
+  little wider than the cutter is all corner to the band. Scallop's distance
+  field is measured over the *part's* surface (over the geometric mean of that and
+  the tool's own path where the surface curves away), by 16-neighbour shortest
+  paths from an edge closed in on by the drop cutter; contours by marching squares
+  for every level in one sweep, and a line down the middle where the last two
+  leave more than a spacing between them.
+- **Surface finishing** (`geom/drop-cutter.js`, `strategies/surface-passes.js`).
+  The drop cutter is exact: a cutter is a convex height above its tip, so over a
+  triangle the contact is where the flank is parallel to it or on an edge, and
+  both have closed forms (a bull nose on an edge is the root of a quartic, closed
+  in on). Tiles of the plan that know their highest point keep it to 1–3 µs a
+  question on 300 triangles or 130,000. It also says *what* it touched, and that
+  is what plans the pass: resting on a face the cutter is finishing; on the head
+  of a wall with nothing under its axis it is only passing, and the rows stop.
+  They fall into fields, each worked from one side to the other, and the foot of
+  every wall is run along once, a radius off (`wallFeet`), instead of going up and
+  down the wall a stepover apart. Rows stop short of a wall by what the roughing
+  left on it, and laps come to it at a slant, because meeting 0.3 mm on a 10 mm
+  wall head-on is 26 mm² of chip. `angleAuto` picks the raster's angle from a
+  coarse survey (`quickestAngle`); extra rows on steep ground were tried and
+  dropped (1.3% more of test-slope within 0.02 mm for 22% more time). A cutter
+  with a flat end leaves no cusp on level ground, so behind a roughing pass it
+  takes that in rows `stepoverFlat` apart (`spareRows`): a third of the time on
+  test-step-plate for the same surface. `levelOnly` keeps it to that ground
+  (`onlyLevel`): elsewhere the cutter counts as passing, so rows and laps end at the
+  foot of a slope as they do at a wall, and a ball with rest machining on follows
+  with the slopes alone. A shelf narrower than half the cutter counts as that ground
+  too, though its axis never stands over it. Ground that is left out as finished still
+  counts as the head of the wall under it. The axis goes a radius past the billet,
+  because the lower edge of a slope is cut by the side of the cutter that hangs over it;
+  the 5-axis finisher shares the window and does not, standing square to the surface.
+- **Where the roughing never was** (`engine/standing.js`). A finisher takes the part
+  for all there is but for the steps a roughing leaves, and a channel as wide as the
+  roughing's cutter, which does not go in with its allowance, stands to the top of the
+  billet. Worked out from the part and the cutters of the passes ahead, since whoever
+  plans a finisher has no toolpath but its own. Hops go over what may stand there, a
+  pass over the floors leaves such ground to a clearing pass and says so, and any other
+  warns of it, where the place is longer than the cutter is wide. `at` errs to metal and
+  `missed` to none, so that a hop is never too low and a warning never false. A clamp keeps
+  a roughing cutter its own radius off and a smaller finisher only its own, so the band
+  between the two stands to the top of the billet round every clamp; a region does the same
+  along its edge. The app hands over where the operations ahead were kept out
+  (`operationsBefore` in `app/actions/program.js`), `roomOf` asks whether the cutter was
+  let stand at a place, and one whose region is not known in places counts for neither
+  answer. Whether a cutter stands in such a place is asked at
+  its own position, since in a channel as wide as itself it has a few tenths to stand in;
+  how long the place is, of the ground, three points to the radius.
+- **Cleared ground** (`engine/rest.js`). What the passes ahead took off is read off their
+  programs: the cutting moves at or below a height, each as wide as its cutter is there. The
+  window hands the worker those programs (`regions.before`) and the engine works the ground
+  out where it is needed (`clearedFor`), from the deepest level up, so a move is given its
+  width once and not again at every level over it.
+- **Waterline laps** (`planLevels` in `strategies/waterline.js`). Full laps for the steepest
+  ground, halved where a stretch needs finer. How many full laps decides what the halves come
+  to, so every number up to twice the fewest is tried against the rings at up to 24 heights,
+  with what each point of them needs: its slope for the cusp, and a light step where the
+  roughing left stairs.
+- **Holes left to the drill** (`engine/hole-caps.js`). To a milling strategy a round
+  hole is a way down that the cutter fits, so a roughing pass with a small cutter went
+  down every one of them in a helix, ten times as long as the drill takes, and a
+  finishing ball dived into holes nothing had opened yet. `drilledUpTo` closes the holes
+  up to that size with a disc over the mouth, on the copy of the part the strategy is
+  given and nowhere else. A cap lies in the face the hole is in, to the last digit: a
+  hundredth above it is one more level for the roughing to stop at.
 - **V-carve** (`strategies/vcarve.js`). At depth d the centreline is the shape
   inset by `tip/2 + d·tan(a)`; the groove wall is the flank of the V whatever is
   on the tip. A sharp V cannot make a flat floor: the clearing passes keep the
@@ -1137,8 +1538,9 @@ its cross-sections at and above the current depth — not against the bare slice
 at that depth. A vertical cutter is blocked by everything above its tip, so
 under an overhang the slice is small while the real obstruction is large;
 planning from the slice alone puts cuts where the tool can never reach. See
-`src/geom/silhouette.js`. The 3D strategies enforce the same thing through the
-drop-cutter in `src/geom/heightmap.js`, whose heightmap is deliberately
+`src/geom/silhouette.js`. The 3D strategies enforce the same thing through a
+drop cutter: the finishers' is exact, on the triangles (`src/geom/drop-cutter.js`),
+and the raster one in `src/geom/heightmap.js` works on a heightmap deliberately
 conservative (dilated by one cell) so rasterisation can never invite the cutter
 into the part.
 
@@ -1163,6 +1565,12 @@ belongs to two triangles cannot have such a crack and is not touched at all.
 browser, at `/test.html` on the dev server. Both hosts run the same list from
 `src/test/all.js`, so a new test file goes there or it runs nowhere.
 
+On the command line every file has a process of its own and one runs per core;
+in the browser they share a page and run in a row. So a test file may not lean
+on another having run first, and one that sets a global puts it back — the
+command line will not notice, and the browser will. `--serial` runs them on the
+command line the way the browser does, for telling the two apart.
+
 ## Layout
 
 ```
@@ -1184,7 +1592,7 @@ src/
   doc/    project schema, document model, undo stack, machines (travel, rapids,
           spindle range and dialect — the thing the program actually runs on)
   geom/   vector math, mesh utilities, slicing, clipper wrapper, silhouette
-          (reachability), heightmap + drop cutter, coverage raster, crease
+          (reachability), heightmap, exact drop cutter, coverage raster, crease
           shading (display normals + edges), face grouping — UI-independent
   engine/ five/ (the 5-axis beta: kinematics, the tilted-cutter solve and sweep,
           clamp collisions, setup checks, the assistant), CL data (canonical
@@ -1194,8 +1602,10 @@ src/
           revolution), lathe profiles inside and out, setup orientation, stock,
           clearance/entry heights, per-strategy operation defaults, fixtures
           (clamp keep-outs), leads/linking + pass ordering, machining regions,
-          drawing placement (where an imported DXF sits on the billet), removal
-          simulation, and strategies/
+          drawing placement (where an imported DXF sits on the billet), what is
+          on the part (features, the room round it in spaces.js, the chamfers
+          drawn on it in edge-breaks.js) and what the passes ahead leave of the
+          billet (rest.js, standing.js), removal simulation, and strategies/
   workers/ worker pool + job worker, occt import worker
   post/   G-code post engine (Phase 1)
   test/   unit tests (browser + node; ui.test.js runs in the browser only)

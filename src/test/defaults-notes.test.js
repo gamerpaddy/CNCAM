@@ -1182,6 +1182,26 @@ test('the pass count on screen is the pass count in the program', () => {
         && even.has(z.toFixed(2))) cut.add(z.toFixed(2));
       prev = [x, y, z];
     });
+    if (type === 'slot') {
+      // A ring is gone down without stopping at the levels (slot.js spiralDown),
+      // so its passes are the turns it makes: read where the first ring starts,
+      // each time round is one of them and that much deeper.
+      let start = null;
+      const heights = [];
+      eachMove(cl, (o, x, y, z, i, j, k, feed) => {
+        if (o !== OP.LINE || feed === FEED.RAPID) return;
+        start ??= [x, y];
+        if (Math.hypot(x - start[0], y - start[1]) < 1e-3
+          && !(heights.length && heights[heights.length - 1] - z < 1e-3)) heights.push(z);
+      });
+      assert.eq(heights.length - 1, Number(count), `slot goes round as often as it says: ${said}`);
+      for (let i = 1; i < heights.length; i++) {
+        // a shade more than it says where the billet stands over Top Z, and
+        // never more than the stepdown
+        assert.ok(heights[i - 1] - heights[i] <= 3 + 1e-3, `no turn deeper than the stepdown (${heights})`);
+      }
+      continue;
+    }
     if (upTo) {
       assert.ok(cut.size <= Number(count), `${type} cuts no more levels than it says: ${cut.size}`);
     } else {
@@ -1332,6 +1352,36 @@ test('a rest-machining pass goes out of date when the pass it follows does', () 
   doc.updateItem(rest.params, { stepdown: 0.4 }, 'stepdown');
   assert.eq(opFingerprint(doc, rough, setup), plainBefore,
     'a pass above is not affected by the one below it');
+});
+
+test('a contour goes out of date with the roughing ahead of it, and not with the drill', () => {
+  // It takes only what the roughing left on the wall (engine/strategies/contour.js
+  // roughedSkin): laps as deep as that allows, in ground the roughing cleared. A
+  // roughing that is switched off, or told to keep to one corner, is a wall with the
+  // billet still on it.
+  const doc = new Document();
+  const setup = createSetup();
+  doc.addSetup(setup);
+  const rough = createOperation('adaptive');
+  doc.addOperation(setup, rough);
+  const drill = createOperation('drill');
+  doc.addOperation(setup, drill);
+  const contour = createOperation('contour2d');
+  doc.addOperation(setup, contour);
+  const fp = () => opFingerprint(doc, contour, setup);
+  const before = fp();
+  for (const [what, item, patch] of [
+    ['its allowance', rough.params, { stockToLeave: 0.7 }],
+    ['switched off', rough, { enabled: false }],
+    ['held to a region', rough.regions, { include: [{ kind: 'point', x: 1, y: 2 }] }],
+  ]) {
+    doc.updateItem(item, patch, what);
+    assert.ok(fp() !== before, what);
+    doc.undo();
+    assert.eq(fp(), before, `${what}, undone`);
+  }
+  doc.updateItem(drill.params, { peck: 1.5 }, 'peck');
+  assert.eq(fp(), before, 'the drill has nothing to do with the wall');
 });
 
 test('a bore goes out of date when the drill ahead of it changes', () => {

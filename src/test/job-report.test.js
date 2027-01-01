@@ -65,7 +65,8 @@ test('the tool list is the tools used, in number order, each with what it is use
   assert.eq(JSON.stringify(r.tools.map((t) => t.number)), '[1,2]');
   assert.eq(r.tools[0].operations.length, 2);
   assert.eq(r.tools[1].operations.length, 1);
-  assert.ok(r.tools[0].stickOut > 0, 'the stick-out comes from the shank stack');
+  // tip to holder, which is what is set with a gauge: the flutes are part of it
+  assert.eq(r.tools[0].stickOut, 20 + 30);
   // an unused tool is not on the bench list
   doc.addTool(Object.assign(createTool('ball'), { number: 9, name: 'unused' }));
   assert.eq(buildJobReport(doc).tools.length, 2);

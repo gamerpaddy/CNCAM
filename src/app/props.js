@@ -13,7 +13,7 @@ import {
   toolLength, toolMaxRadius, fluteLengthOf, reachCheck, latheReachOf,
 } from '../engine/tool-geometry.js';
 import {
-  isLatheTool, insertIcOf, parseInsertCode,
+  isLatheTool, insertIcOf, parseInsertCode, worksDownAHole,
   INSERT_LETTERS, INSERT_SHAPE_LABELS, INSERT_SHAPES, INSERT_NOTES,
   INSERT_HANDS, INSERT_HAND_LABELS,
 } from '../engine/insert.js';
@@ -25,6 +25,7 @@ import {
   DRAWING_ORIGINS, DRAWING_ORIGIN_LABELS, DRAWING_ORIGIN_HINTS,
   placedPaths, boundsOfPaths, overhangOf,
 } from '../engine/drawing.js';
+import { barDiameter } from '../engine/stock.js';
 import { totalLength } from '../io/dxf.js';
 import { computeBounds } from '../geom/mesh.js';
 import {
@@ -352,7 +353,8 @@ export function renderProps(container, doc, app = {}) {
     ]);
 
   if (kind === 'tool') {
-    rows.unshift(toolPreviewRow(item));
+    if (item.suggested) rows.unshift(suggestedNote(doc, item, app));
+    rows.unshift(toolPreviewRow(item, barDiameter(doc.activeSetup()?.stock)));
     // The same checks the wizard runs while the tool is being built. They used
     // to exist only there, so every one of them could be typed into an existing
     // tool without a word — a corner radius bigger than the cutter, a bar that
@@ -639,12 +641,12 @@ function jobSummary(doc, app) {
  * comes to the work. Drawing only the flutes made the second unanswerable, and
  * a 40mm holder 20mm above the tip is a crash nothing on screen could show.
  */
-function toolPreviewRow(tool) {
+function toolPreviewRow(tool, bar = 0) {
   // A lathe tool answers different questions and is a different shape, so it
   // gets one wide drawing rather than two tall ones — and the numbers under it
   // are the insert and the reach, not the flute length of something that has
   // no flutes.
-  if (isLatheTool(tool.type)) return latheToolPreviewRow(tool);
+  if (isLatheTool(tool.type)) return latheToolPreviewRow(tool, bar);
 
   const lines = [
     ['Cutting edge', `${fluteLengthOf(tool).toFixed(0)} mm of ⌀${tool.diameter}`],
@@ -678,7 +680,7 @@ function toolPreviewRow(tool) {
  * carry, and it is the fact that decides whether a pass can reach up to a
  * shoulder or has to stop short of one.
  */
-function latheToolPreviewRow(tool) {
+function latheToolPreviewRow(tool, bar = 0) {
   const insert = tool.type === 'turning' || tool.type === 'boring';
   const reach = latheReachOf(tool);
   const lines = [];
@@ -694,7 +696,7 @@ function latheToolPreviewRow(tool) {
   if (tool.type === 'boring') lines.push(['Bar', `⌀${tool.diameter} mm`]);
   if (tool.minBore > 0) lines.push(['Needs a hole of', `⌀${tool.minBore} mm to get in`]);
   lines.push(['Reaches', Number.isFinite(reach) ? `${reach} mm` : 'as far as the slide goes']);
-  lines.push(['At these speeds', describeCutting(tool)]);
+  lines.push(['At these speeds', describeCutting(tool, bar)]);
 
   return el('div', {}, [
     el('div', { class: 'tool-preview tool-preview-lathe' }, [
@@ -733,14 +735,21 @@ function latheToolPreviewRow(tool) {
  * taking it is a click.
  */
 function speedSuggestion(doc, tool) {
+  const setup = doc.activeSetup();
+  const lathe = isLatheTool(tool.type);
+  // down a hole it is the hole that sets the speed, and which hole the tool cannot say
+  if (lathe && worksDownAHole(tool)) return [];
+  const bar = lathe ? barDiameter(setup?.stock) : 0;
   const want = suggestCutting({
     type: tool.type, diameter: tool.diameter, flutes: tool.flutes, tipAngle: tool.tipAngle,
-    material: doc.activeSetup()?.material,
+    noseRadius: tool.noseRadius, material: setup?.material, machine: doc.machineRecord() ?? undefined,
+    ...(bar > 0 ? { workDiameter: bar } : {}),
   });
   const off = (a, b) => a > 0 && b > 0 && Math.abs(a - b) / Math.max(a, b) > 0.35;
   if (!off(want.spindleRpm, tool.spindleRpm) && !off(want.feedCut, tool.feedCut)) return [];
   return [el('div', { class: 'prop-note' }, [
-    el('div', {}, [`For a ⌀${tool.diameter} of this family in ${materialOf(doc.activeSetup()?.material).name} the suggestion is `
+    el('div', {}, [`${lathe ? `On a ⌀${bar || 30} bar of` : `For a ⌀${tool.diameter} of this family in`} `
+      + `${materialOf(setup?.material).name} the suggestion is `
       + `${want.spindleRpm} RPM and ${want.feedCut} mm/min.`]),
     el('button', {
       style: 'margin-top: 6px',
@@ -754,6 +763,27 @@ function speedSuggestion(doc, tool) {
 }
 
 /**
+ * That this cutter is the app's idea and nobody's property, and the way to say
+ * otherwise. See doc/feature-tools.js ownsRack for what saying so changes.
+ */
+function suggestedNote(doc, tool, app) {
+  return el('div', { class: 'prop-note' }, [
+    el('div', {}, ['Made up to go with an operation: check that you have one like it, or give it the '
+      + 'sizes of the one you have.']),
+    el('div', { class: 'note-actions' }, [
+      el('button', {
+        title: 'From then on an operation is given a cutter from this list, and none is made up for it',
+        onclick: () => doc.updateItem(tool, { suggested: false }, `own T${tool.number}`),
+      }, ['I have this one']),
+      el('button', {
+        title: 'Pick cutters from the library instead',
+        onclick: () => app.actions?.addToolsFromLibrary?.(),
+      }, ['Library…']),
+    ]),
+  ]);
+}
+
+/**
  * The speeds in the units they are judged in.
  *
  * RPM and mm/min are what the control wants, and neither of them says whether
@@ -762,8 +792,9 @@ function speedSuggestion(doc, tool) {
  * chip load have the cutter's own size in them already, which is why the
  * catalogues quote those. See doc/tool-library.js cuttingReadout.
  */
-function describeCutting(tool) {
-  const { vc, load, loadLabel, workDiameter } = cuttingReadout(tool);
+function describeCutting(tool, bar = 0) {
+  const { vc, load, loadLabel, workDiameter } = cuttingReadout(tool,
+    bar > 0 && !worksDownAHole(tool) ? { workDiameter: bar } : {});
   if (!(tool.spindleRpm > 0)) return 'no spindle speed set';
   const on = workDiameter ? ` on a ⌀${workDiameter} bar` : '';
   return `${vc.toFixed(0)} m/min surface${on}, ${load.toFixed(3)} mm ${loadLabel}`;

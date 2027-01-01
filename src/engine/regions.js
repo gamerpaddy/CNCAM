@@ -21,7 +21,7 @@
 
 import {
   diffLoops, intersectLoops, clipOpenPaths, loopToOpenPath, offsetLoops, loopArea,
-  unionWithHoles, unionLoops,
+  unionWithHoles, unionLoops, loopsBounds,
 } from '../geom/clipper.js';
 import { pointInLoops } from '../geom/inside.js';
 
@@ -41,7 +41,7 @@ function hasAny(list) { return Array.isArray(list) && list.length > 0; }
  * slice, which is the smallest area and claims the least. The stack is deepest
  * first, so that is the head of it.
  */
-function clearedAt(regions, z) {
+export function clearedLoopsAt(regions, z) {
   const stack = regions?.cleared;
   if (!hasAny(stack)) return [];
   // an ordinary loop list, from before this was a stack
@@ -66,7 +66,8 @@ export function regionsActive(regions) {
  * and the wrong thing to say about a picked face — it sends somebody to the one
  * tab that is not the problem. A strategy that produced no motion asks this and
  * appends whatever comes back, so the Regions tab is named when it is the likely
- * cause and never claimed as the cause when there is no region at all.
+ * cause and never claimed as the cause when there is no region at all. What an
+ * earlier pass cleared is a region as well, and not one anybody finds on that tab.
  *
  * @returns a clause to append, or null when no region could be responsible
  */
@@ -77,12 +78,18 @@ export function regionRefusal(regions, radius = 0, tolerance = 0.01) {
     return 'the faces picked to machine have no footprint at all — pick a surface '
       + 'rather than an edge, or clear the picks to machine the whole part';
   }
+  // Behind a roughing pass that is the likely reason, and the one nobody has to act on
+  const before = hasAny(regions.cleared)
+    ? 'the passes before it may have cleared already all that this cutter gets to, or else ' : '';
   if (hasAny(regions.include)) {
-    return 'it is also restricted to the faces picked on the Regions tab, which may '
+    return `${before}it is ${before ? '' : 'also '}restricted to the faces picked on the Regions tab, which may `
       + 'leave it nothing to do at these heights';
   }
-  return 'the keep-outs on the Regions tab — and any clamps in the setup — may be '
-    + 'covering all of it';
+  if (hasAny(regions.avoid)) {
+    return `${before}the keep-outs on the Regions tab — and any clamps in the setup — may be `
+      + 'covering all of it';
+  }
+  return 'the passes before it have already cleared all that this cutter gets to';
 }
 
 /**
@@ -101,7 +108,7 @@ export function regionRefusal(regions, radius = 0, tolerance = 0.01) {
  */
 function toolAdjusted(regions, radius, tolerance, includeGrow = -radius, keepPick = false,
   z, minClearedWidth = 0) {
-  const cleared = clearedAt(regions, z);
+  const cleared = clearedLoopsAt(regions, z);
   return {
     avoid: hasAny(regions?.avoid) ? offsetLoops(regions.avoid, radius, tolerance) : [],
     include: hasAny(regions?.include)
@@ -387,7 +394,7 @@ export function mergeCleared(a, b) {
   const flank = Math.max(0, ...[...a, ...b].map((slice) => slice.flank ?? 0));
   return zs.map((z) => ({
     z,
-    loops: unionLoops([...clearedAt({ cleared: a }, z), ...clearedAt({ cleared: b }, z)]),
+    loops: unionLoops([...clearedLoopsAt({ cleared: a }, z), ...clearedLoopsAt({ cleared: b }, z)]),
     flank,
   })).filter((slice) => slice.loops.length > 0);
 }
@@ -463,13 +470,15 @@ export function applyRegionsToArea(loops, regions, {
   if (avoid.length) out = diffLoops(out, avoid);
   if (cleared.length) {
     out = diffLoops(out, cleared);
-    out = reachingMetal(out, clearedAt(regions, z), radius, tolerance);
+    out = reachingMetal(out, clearedLoopsAt(regions, z), radius, tolerance);
   }
   return out;
 }
 
 /** The thinnest film of standing metal a rest pass goes back for, in mm. */
 const FILM = 0.02;
+/** …where it is a film, all along a wall. A speck has to be thicker, or longer than this, mm. */
+const SPECK = { thick: 0.06, long: 2 };
 
 /**
  * What is left of a region once the cleared ground is out of it, less the
@@ -493,6 +502,13 @@ const FILM = 0.02;
  * there for. A piece is kept when some of that metal is thicker than a film,
  * and dropped when none of it is.
  *
+ * Nor is it there for a speck. A round hole is a polygon here, and a ⌀12 cutter on its
+ * way round one of 48 sides leaves 0.02mm in each of the 48 corners, three quarters of a
+ * millimetre long. A ⌀2 cutter sent after a narrow slot called at every one of them on
+ * every level, 13mm down the wall of a ⌀26 hole: that was most of its ten minutes.
+ * An allowance as thin is another matter. It is all along the wall, and is what the
+ * pass is for.
+ *
  * Whole pieces, kept or dropped; never trimmed. Trimming would put a new edge
  * through a region the walker is about to offset, for the sake of a few
  * millimetres of path.
@@ -501,7 +517,7 @@ function reachingMetal(loops, cleared, radius, tolerance) {
   if (loops.length === 0 || cleared.length === 0 || !(radius > 0)) return loops;
   const film = Math.max(FILM, 2 * tolerance);
   const metal = diffLoops(offsetLoops(loops, radius, tolerance), cleared);
-  const thick = metal.length ? offsetLoops(metal, -film / 2, tolerance) : [];
+  const thick = metal.length ? withoutSpecks(offsetLoops(metal, -film / 2, tolerance), film, tolerance) : [];
   if (thick.length === 0) return [];
   // back out to full size, and then to every centre whose cutter touches it
   const within = offsetLoops(thick, film / 2 + radius + tolerance, tolerance);
@@ -513,6 +529,18 @@ function reachingMetal(loops, cleared, radius, tolerance) {
     kept.push(outer, ...holes);
   }
   return dropped ? kept : loops;
+}
+
+/** Standing metal, `film` of its thickness off, less the pieces that are a SPECK. */
+function withoutSpecks(metal, film, tolerance) {
+  const kept = [];
+  for (const { outer, holes } of unionWithHoles(metal)) {
+    const { min, max } = loopsBounds([outer]);
+    if (Math.hypot(max[0] - min[0], max[1] - min[1]) < SPECK.long
+      && offsetLoops([outer, ...holes], (film - SPECK.thick) / 2, tolerance).length === 0) continue;
+    kept.push(outer, ...holes);
+  }
+  return kept;
 }
 
 /**
@@ -578,7 +606,45 @@ export function applyRegionsToPaths(loops, regions, {
     }
     closed.push(byKey.get(loopKey(survivor) ?? '') ?? survivor);
   }
-  return { closed, open };
+  return { closed, open: joinedAtSeams(open, loops) };
+}
+
+/** Two ends this close together are one point, mm: the clipper works on a grid. */
+const SAME = 1e-3;
+
+/**
+ * Spans that meet where their loop was opened, as the one span they are.
+ *
+ * The clipper is handed a loop as a line from its first point round to it again, and
+ * where that point stays and some other part of the loop does not, what runs from one
+ * side of a clamp all the way round to the other comes back in two halves. A tool that
+ * does not know cuts the one, climbs over the clamp to the far end of the other, and
+ * does so again at every depth.
+ */
+function joinedAtSeams(open, loops) {
+  if (open.length < 2) return open;
+  const out = [...open];
+  for (const loop of loops) {
+    const atSeam = (path, i) => Math.abs(path[i] - loop[0]) < SAME && Math.abs(path[i + 1] - loop[1]) < SAME;
+    const there = [];
+    out.forEach((path, i) => {
+      if (atSeam(path, path.length - 2)) there.push({ i, ends: true });
+      else if (atSeam(path, 0)) there.push({ i, ends: false });
+    });
+    if (there.length !== 2) continue;
+    const [into, from] = there[0].ends ? there : [there[1], there[0]];
+    const before = into.ends ? out[into.i] : backwards(out[into.i]);
+    const after = from.ends ? backwards(out[from.i]) : out[from.i];
+    out[Math.min(into.i, from.i)] = [...before, ...after.slice(2)];
+    out.splice(Math.max(into.i, from.i), 1);
+  }
+  return out;
+}
+
+function backwards(path) {
+  const out = [];
+  for (let i = path.length - 2; i >= 0; i -= 2) out.push(path[i], path[i + 1]);
+  return out;
 }
 
 /**
@@ -637,6 +703,24 @@ export function regionAllowsPoint(regions, x, y, { radius = 0, tolerance = 0.01,
   if (avoid.length && pointInLoops(avoid, x, y)) return false;
   if (cleared.length && pointInLoops(cleared, x, y)) return false;
   return true;
+}
+
+/**
+ * Where a clearing pass may stand its axis: `(x, y) => boolean`, or null where nothing
+ * holds it anywhere.
+ *
+ * For whoever wants to know afterwards where such a pass has been (engine/standing.js).
+ * What was cleared before it is no part of the answer: ground it leaves out for that is
+ * gone all the same. A hair inside the line, since the line itself is where the pass goes.
+ */
+export function centreRoom(regions, { radius = 0, tolerance = 0.01 } = {}) {
+  const only = { include: regions?.include, avoid: regions?.avoid };
+  if (!regionsActive(only)) return null;
+  const inside = Math.max(0, radius - 2 * tolerance);
+  const { avoid, include } = toolAdjusted(only, inside, tolerance, -inside, true);
+  if (includeVanished(only, include)) return () => false;
+  return (x, y) => !(include.length && !pointInLoops(include, x, y))
+    && !(avoid.length && pointInLoops(avoid, x, y));
 }
 
 /** Whether a polyline ends where it started — see applyRegionsToPaths. */

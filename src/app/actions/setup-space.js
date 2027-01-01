@@ -53,10 +53,13 @@ export function makeSetupSpace(doc) {
    * on the way to a first operation. They used to be two, and only one of them
    * made sure the name was not already taken — so on a job whose mill had a
    * "Setup 2", the lathe's first setup could arrive as a second "Setup 2".
+   *
+   * @param modelIds the parts it is for; none named is every part in the project
    */
-  function newSetup() {
+  function newSetup({ modelIds = [] } = {}) {
     const setup = createSetup(uniqueSetupName(`Setup ${doc.project.setups.length + 1}`),
       doc.machine);
+    setup.modelIds = modelIds;
     sizeNewStock(setup);   // one rule for every new setup — see below
     addMachineChuck(setup);
     doc.addSetup(setup);
@@ -118,7 +121,7 @@ export function makeSetupSpace(doc) {
    */
   function sizeNewStock(setup) {
     if (isRoundStock(setup.stock)) {
-      const derived = deriveCylinder([...doc.meshes.values()], setup.mode ?? 'mill');
+      const derived = deriveCylinder(setupMeshes(setup), setup.mode ?? 'mill');
       if (derived) setup.stock.cylinder = derived;
       return;
     }

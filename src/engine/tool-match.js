@@ -159,6 +159,14 @@ export function noSideToCutWith(type, tool) {
 }
 
 /**
+ * Whether this is a kind of cutter the strategy asks for, and not merely one it
+ * could be made to run with.
+ */
+export function suitsStrategy(type, tool) {
+  return (PREFERRED[type] ?? []).includes(tool?.type) && !UNUSABLE[type]?.(tool);
+}
+
+/**
  * Cutters the machine running this strategy can actually hold.
  *
  * The rack is shared between the mill and the lathe, so "the first tool in the

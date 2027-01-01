@@ -19,6 +19,7 @@
 import { CLBuilder } from '../cl.js';
 import { plural, verb, allOf } from '../text.js';
 import { computeBounds } from '../../geom/mesh.js';
+import { surfaceProbe } from '../../geom/heightmap.js';
 import { sliceMeshZ } from '../../geom/slice.js';
 import { unionLoops, loopArea } from '../../geom/clipper.js';
 import { distanceToLoops } from '../../geom/inside.js';
@@ -74,10 +75,14 @@ export function generateDrill({
       + 'this one has only open lines in it');
     return cl.finish();
   }
-  const found = drawn ?? (hasPart ? findHoles(mesh, { topZ, bottomZ, bounds }) : []);
-  const matched = found.filter((h) => Math.abs(h.r * 2 - tool.diameter) <= matchTol);
+  const covered = [];
+  const found = drawn ?? (hasPart ? findHoles(mesh, { topZ, bottomZ, bounds, covered }) : []);
+  const fitsDrill = (h) => Math.abs(h.r * 2 - tool.diameter) <= matchTol;
+  const matched = found.filter(fitsDrill);
+  noteCovered(cl, covered.filter(fitsDrill));
 
   if (matched.length === 0) {
+    if (covered.some(fitsDrill)) return cl.finish();   // said above, and there is nothing else to say
     cl.warn(found.length === 0
       ? `no round holes found between Z${topZ.toFixed(2)} and Z${bottomZ.toFixed(2)}`
       : `no ${drawn ? 'circle' : 'hole'} matches ⌀${tool.diameter}±${matchTol} — `
@@ -321,9 +326,74 @@ function holesFromDrawing(paths) {
  * on every slice it passes through, and what we want is one entry per hole
  * carrying its top (where it first appears) and its bottom (the last slice that
  * still shows it).
+ *
+ * Only the ones a tool can come down into. A slice cannot tell a hole from a
+ * recess in the *underside*, which is just as round and has the part standing on
+ * top of it: the ⌀30 recess under the hub of `clamp1` was bored from above,
+ * through 28mm of the hub, on a pass that reported "4 bores". The groove round a
+ * boss is the same mistake sideways — its outer wall is a round hole and the boss
+ * is standing in it. Both are left out, and handed to `opts.covered` (an array)
+ * for the caller that has something to say about them: see noteCovered.
+ *
+ * @param opts.centreOnly only the hole's centre has to be open, not its whole
+ *   width: for spotting, which goes in at the centre and asks separately how wide
+ *   the way down to it is
  */
 export function findHoles(mesh, opts) {
-  return findRoundFeatures(mesh, { ...opts, outward: false });
+  const holes = findRoundFeatures(mesh, { ...opts, outward: false });
+  if (holes.length === 0) return holes;
+  const top = surfaceProbe(mesh, { walls: false });
+  return holes.filter((h) => {
+    const standing = opts.centreOnly ? top(h.cx, h.cy) : highestInside(top, h);
+    if (!(standing > h.bottom + STANDS_IN_A_HOLE)) return true;
+    opts.covered?.push({ ...h, roofed: standing > h.top + STANDS_IN_A_HOLE });
+    return false;
+  });
+}
+
+/**
+ * How far above a hole's floor the part has to come, inside the hole, to be
+ * something standing in it: more than a scan that finds the floor to a hundredth
+ * can be out, and less than any roof or boss that was modelled on purpose.
+ */
+const STANDS_IN_A_HOLE = 0.1;
+
+/**
+ * The highest the part comes within a hole's own circle: at the centre and on a
+ * ring just inside the wall — a tenth inside it, which is how far a wall can lean
+ * before the scan calls it a different hole.
+ */
+function highestInside(top, { cx, cy, r }) {
+  let z = top(cx, cy);
+  for (let i = 0; i < 12; i++) {
+    const a = (i * Math.PI) / 6;
+    z = Math.max(z, top(cx + 0.9 * r * Math.cos(a), cy + 0.9 * r * Math.sin(a)));
+  }
+  return z;
+}
+
+/**
+ * Say which holes an operation left alone because the part is standing over them
+ * or in them, and what would reach them.
+ *
+ * @param passing it was asked for no size and had other holes to do: then these were
+ *   never its business, and it says in passing what it did about them
+ */
+export function noteCovered(cl, covered, passing = false) {
+  const say = (text) => (passing ? cl.info(text) : cl.warn(text));
+  const roofed = covered.filter((h) => h.roofed);
+  const round = covered.filter((h) => !h.roofed);
+  if (roofed.length) {
+    say(`${plural(roofed.length, 'hole')} (${describeSizes(roofed)}) `
+      + `${verb(roofed.length, 'opens', 'open')} on the underside only, with the part standing over `
+      + `${roofed.length === 1 ? 'it' : 'them'} — cutting ${roofed.length === 1 ? 'it' : 'them'} from here `
+      + 'would go through the part. Turn the part over in a second setup');
+  }
+  if (round.length) {
+    say(`${plural(round.length, 'round opening')} (${describeSizes(round)}) `
+      + `${verb(round.length, 'has', 'have')} a boss standing in ${round.length === 1 ? 'it' : 'them'} and `
+      + `${verb(round.length, 'was', 'were')} left alone — a pocket goes round the boss`);
+  }
 }
 
 /**
@@ -494,7 +564,53 @@ export function fitCircle(loop) {
     const d = Math.hypot(loop[i * 2] - cx, loop[i * 2 + 1] - cy);
     if (Math.abs(d - r) > tol) return null;
   }
-  return { cx, cy, r };
+  return facetedAllRound(loop, cx, cy) ? { cx, cy, r } : null;
+}
+
+/** The longest side a circle is drawn with, as the angle it is seen under: a hexagon's. */
+const LONGEST_SIDE = (62 * Math.PI) / 180;
+/** Sides shorter than this make a circle whatever the others are like. */
+const FINE_SIDE = (12 * Math.PI) / 180;
+
+/**
+ * Whether the sides between the points go round as the points do.
+ *
+ * Points on a circle are not a circle. A pocket near enough square with its corners
+ * rounded has points only in its corners, and all of those are as far from the middle
+ * as each other: a 55×50 with 5mm corners passed for a ⌀69 hole. What gives it away is
+ * the straight runs between: a circle's sides are all about as long as each other,
+ * and a rounded square has four long ones and a great many short.
+ */
+function facetedAllRound(loop, cx, cy) {
+  const n = loop.length / 2;
+  const sides = [];        // the angle each straight run is seen under from the middle
+  let runX = 0;
+  let runY = 0;
+  let seen = 0;
+  const turn = (i, j) => {
+    const ax = loop[i * 2] - cx, ay = loop[i * 2 + 1] - cy;
+    const bx = loop[j * 2] - cx, by = loop[j * 2 + 1] - cy;
+    return Math.abs(Math.atan2(ax * by - ay * bx, ax * bx + ay * by));
+  };
+  // where one facet of a wall is two triangles, the slice has a point in the middle of
+  // a side: a run goes on for as long as the direction does
+  const carriesOn = (dx, dy) => Math.abs(runX * dy - runY * dx) < 0.02 * Math.hypot(runX, runY) * Math.hypot(dx, dy);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const dx = loop[j * 2] - loop[i * 2];
+    const dy = loop[j * 2 + 1] - loop[i * 2 + 1];
+    if (seen > 0 && carriesOn(dx, dy)) { seen += turn(i, j); runX += dx; runY += dy; continue; }
+    if (seen > 0) sides.push(seen);
+    seen = turn(i, j);
+    runX = dx;
+    runY = dy;
+  }
+  sides.push(seen);
+  const longest = Math.max(...sides);
+  if (longest <= FINE_SIDE) return true;
+  if (longest > LONGEST_SIDE) return false;
+  const alike = sides.reduce((sum, a) => sum + (a >= longest / 2 ? a : 0), 0);
+  return alike > 1.5 * Math.PI;
 }
 
 /** Gaussian elimination on a 3×4 augmented matrix. */

@@ -13,9 +13,17 @@
 //
 // Columns
 //   gen    seconds to generate the toolpath
+//   time   minutes on a real machine: acceleration, corners and rapids included
+//          (engine/motion.js). The one to make smaller; the next two are what it
+//          is made of, at distance over feed
 //   cut    minutes at cutting feeds     (cut + lead + ramp + plunge)
 //   rapid  minutes travelling at rapid  (rapidFeed below)
 //   air    share of the cutting distance that removed < 0.02mm of material
+//   gouge  how far below the part's own surface the deepest point ends, mm
+//   left   metal standing over the part's surface: median, 95th percentile, mm.
+//          For a finishing pass, over the ground it brought within half a
+//          millimetre; for a roughing pass, over the whole part. Then the volume
+//          still over the part, cm³ — what the next pass has to take
 //   w95    the 95th percentile radial width of cut, in cutter diameters
 //   wMax   the widest bite of any ordinary cut, in cutter diameters
 //   deep   the deepest cut taken at more than 0.9xD of width (mm)
@@ -27,15 +35,19 @@
 import { generateToolpath, MILLING_OPS } from '../../src/engine/toolpath.js';
 import { defaultParamsFor } from '../../src/engine/op-defaults.js';
 import { eachMove, OP, FEED } from '../../src/engine/cl.js';
+import { TYPICAL_MACHINE } from '../../src/engine/motion.js';
 import { clearanceProfile, cuttingRadiusOf } from '../../src/engine/tool-geometry.js';
 import { readFileSync } from 'node:fs';
 import { parseSTL } from '../../src/io/stl.js';
+import { buildHeightmap } from '../../src/geom/heightmap.js';
 import { meshFromSoup, computeBounds } from '../../src/geom/mesh.js';
 import { createSetup } from '../../src/doc/schema.js';
 import { resolveSetup } from '../../src/engine/setup.js';
 import { computeStock } from '../../src/engine/stock.js';
 
 export const RAPID_FEED = 5000;
+/** The machine `time` is worked out on: engine/motion.js's own typical mill. */
+export const MACHINE = TYPICAL_MACHINE;
 export const TOOLS = {
   flat: { number: 1, type: 'flat', diameter: 6, fluteLength: 24, flutes: 3, spindleRpm: 9000, feedCut: 800, feedPlunge: 300 },
   ball: { number: 2, type: 'ball', diameter: 6, fluteLength: 24, flutes: 2, spindleRpm: 9000, feedCut: 800, feedPlunge: 300 },
@@ -121,6 +133,10 @@ export class Material {
     const dy = y1 - y0;
     const lenSq = dx * dx + dy * dy;
     const plane = Math.min(z0, z1) + 1e-4;
+    // straight down is not a line to be nearest to: it leaves the hole its deep end
+    // makes. Read at its start, a plunge took nothing off until the move after it, and
+    // that move's rapid was counted as a crash into the metal.
+    const from = lenSq > 0 ? z0 : Math.min(z0, z1);
     let cells = 0;
     let depth = 0;
     let volume = 0;
@@ -133,7 +149,7 @@ export class Material {
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         const d = Math.hypot(px - (x0 + dx * t), py - (y0 + dy * t));
         if (d > radius) continue;
-        const surface = Math.max(z0 + (z1 - z0) * t + profile(d), this.floor - 1);
+        const surface = Math.max(from + (z1 - from) * t + profile(d), this.floor - 1);
         const was = this.top[row + i];
         if (was <= surface + 1e-6) continue;
         if (was > -1e8) {
@@ -181,6 +197,12 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
   };
   let prev = null;
   let maxCutZ = -Infinity;
+  // The chip itself, metal removed per mm of travel, over a millimetre of path at a
+  // time. `areas` above is the swath times the deepest cut anywhere in it, which is
+  // the same thing for a clearing pass and twenty times too much for a finishing one
+  // that skims a floor and a wall together.
+  const chips = [];
+  let window = { length: 0, volume: 0, at: null };
   const feeds = { cut: tool.feedCut, plunge: tool.feedPlunge };
   eachMove(cl, (op, x, y, z, i, j, k, feed, index) => {
     if (op === OP.DRILL) {
@@ -238,6 +260,12 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
       const { swath, depth, volume } = m.carve(ax, ay, z0, bx, by, z1, radius, profile);
       vol += volume;
       if (z1 > maxCutZ) maxCutZ = z1;
+      if (feed !== FEED.PLUNGE) {
+        window.length += Math.hypot(piece, z1 - z0);
+        window.volume += volume;
+        window.at = [+bx.toFixed(1), +by.toFixed(1), +z1.toFixed(1)];
+        if (window.length >= 1) { chips.push([window.volume / window.length, window.length, window.at]); window = { length: 0, volume: 0, at: null }; }
+      }
       if (descending || piece < 1e-9) continue;
       const w = Math.min(swath / piece, 2 * radius) / (2 * radius);
       if (feed === FEED.CUT) {
@@ -280,9 +308,110 @@ export function measure(cl, tool, stock, shared = null, hook = null) {
   r.area99 = 0;
   for (const [a, l] of r.areas) { ac += l; if (ac >= 0.99 * at) { r.area99 = a; break; } }
   r.areaMax = r.areas.length ? r.areas[r.areas.length - 1][0] : 0;
+  const cut = chips.filter((c) => c[0] > 0.02).sort((a, b) => a[0] - b[0]);
+  const cutLength = cut.reduce((t, c) => t + c[1], 0);
+  let along = 0;
+  r.chip99 = 0;
+  for (const [a, l] of cut) { along += l; if (along >= 0.99 * cutLength) { r.chip99 = a; break; } }
+  r.chipMax = cut.length ? cut[cut.length - 1][0] : 0;
+  r.chipAt = cut.length ? cut[cut.length - 1][2] : null;
+  r.chips = cut;
+  r.material = m;
   return r;
 }
 
+
+/**
+ * What is left standing, against the part itself: how near the surface the
+ * program came, and whether it went through it.
+ *
+ * Every cell of the material is a point the cutter was swept over exactly, so the
+ * reading is the depth of metal over that point and not an average round it. The
+ * part's own top is read at the same points, near-vertical walls left out (they
+ * have no height), and the distance is taken square to the surface: a pass that
+ * stands 0.05mm off an 80° wall stands 0.28mm *above* it, and it is the 0.05 that
+ * is wrong with the part. Cells beside a step are left out of `gouge` and `left`:
+ * which side of a wall a point falls on is a coin toss there.
+ *
+ * @returns gouge (mm the deepest point is below the part), left50/left95/leftMax
+ *   (mm standing over the points the pass is answerable for: those it brought
+ *   within `near` of the surface), volume (mm³ over the whole part), `through`
+ *   (mm³ in the openings that go right through it), and `distance`, the reading
+ *   for every cell (NaN where there is none)
+ */
+export function compare(material, part, { near = Infinity } = {}) {
+  const { width, height, cell, min, top } = material;
+  const bounds = {
+    min: [min[0], min[1], part.bounds.min[2]],
+    max: [min[0] + (width - 1.5) * cell, min[1] + (height - 1.5) * cell, part.bounds.max[2]],
+  };
+  const surface = buildHeightmap(part.mesh, {
+    cellSize: cell, bounds, floor: -1e9, dilate: false, walls: false,
+  });
+  if (surface.width !== width || surface.height !== height) throw new Error('grids do not line up');
+  const h = surface.data;
+  const distance = new Float32Array(width * height).fill(NaN);
+  const over = [];
+  let gouge = 0;
+  let gougeAt = null;
+  let volume = 0;
+  let leftAt = null;
+  for (let j = 1; j < height - 1; j++) {
+    for (let i = 1; i < width - 1; i++) {
+      const k = j * width + i;
+      if (h[k] < -1e8 || top[k] < -1e8) continue;
+      const above = top[k] - h[k];
+      if (above > 0) volume += above * material.area;
+      let step = false;
+      for (const n of [k - 1, k + 1, k - width, k + width, k - width - 1, k - width + 1, k + width - 1, k + width + 1]) {
+        if (h[n] < -1e8 || Math.abs(h[n] - h[k]) > STEEPEST * cell) { step = true; break; }
+      }
+      if (step) continue;
+      const gx = (h[k + 1] - h[k - 1]) / (2 * cell);
+      const gy = (h[k + width] - h[k - width]) / (2 * cell);
+      const d = above / Math.sqrt(1 + gx * gx + gy * gy);
+      distance[k] = d;
+      if (-d > gouge) { gouge = -d; gougeAt = [min[0] + i * cell, min[1] + j * cell, h[k]]; }
+      if (d <= near) {
+        const v = Math.max(0, d);
+        over.push(v);
+        if (!leftAt || v > leftAt[3]) leftAt = [min[0] + i * cell, min[1] + j * cell, h[k], v];
+      }
+    }
+  }
+  // Right through the part — a window, a slot, a hole — there is no surface to be
+  // above, and nothing left in it is what the surface says either.
+  let through = 0;
+  for (const k of enclosed(h, width, height)) through += Math.max(0, top[k] - part.bounds.min[2]) * material.area;
+  over.sort((a, b) => a - b);
+  const at = (q) => (over.length ? over[Math.min(over.length - 1, Math.floor(q * over.length))] : 0);
+  return {
+    gouge, gougeAt, left50: at(0.5), left95: at(0.95), leftMax: at(1), leftAt, volume, through, distance, cells: over.length,
+  };
+}
+
+/** The cells with no part under them that the part goes all the way round. */
+function enclosed(h, width, height) {
+  const outside = new Uint8Array(width * height);
+  const queue = [];
+  const reach = (k) => { if (h[k] < -1e8 && !outside[k]) { outside[k] = 1; queue.push(k); } };
+  for (let i = 0; i < width; i++) { reach(i); reach((height - 1) * width + i); }
+  for (let j = 0; j < height; j++) { reach(j * width); reach(j * width + width - 1); }
+  while (queue.length) {
+    const k = queue.pop();
+    const i = k % width;
+    if (i > 0) reach(k - 1);
+    if (i < width - 1) reach(k + 1);
+    if (k >= width) reach(k - width);
+    if (k < width * (height - 1)) reach(k + width);
+  }
+  const out = [];
+  for (let k = 0; k < h.length; k++) if (h[k] < -1e8 && !outside[k]) out.push(k);
+  return out;
+}
+
+/** Rise over run past which two neighbouring cells are a wall rather than a slope (80°). */
+const STEEPEST = 5.7;
 
 export function generate(type, tool, part, extra = {}, earlier = undefined) {
   const { mesh, stock, bounds: b } = part;

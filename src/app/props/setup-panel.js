@@ -20,6 +20,8 @@ import { boreProfile, boreNarrowestSection } from '../../engine/lathe.js';
 import { computeBounds, mergeMeshes } from '../../geom/mesh.js';
 import { opStatus, formatTime, toolChangesIn } from '../op-status.js';
 import { machineWarnings } from '../../doc/machines.js';
+import { speedFixes } from '../../doc/machine-fit.js';
+import { withKey } from '../shortcuts.js';
 import { effectiveCutting, fastestFeedOf } from '../../engine/cutting.js';
 import { MOVE_STRIDE, OP } from '../../engine/cl.js';
 import { fieldRow, roundMicron, propRow } from './fields.js';
@@ -141,9 +143,31 @@ function isRound(setup) { return isRoundStock(setup.stock); }
  * need to sanity-check a setup — three tool changes when two would do, a finish
  * pass before the roughing that feeds it — and there was nowhere to see it.
  */
-function jobSummarySection(doc, setup) {
+function jobSummarySection(doc, setup, app) {
   const rows = [el('h2', {}, ['Program'])];
   const ops = setup.operations.filter((op) => op.enabled);
+  if (setup.operations.length === 0) {
+    // The step that follows setting the part up, where the setting up was done
+    const readable = doc.project.models.length > 0;
+    rows.push(el('div', { class: 'prop-note' }, [readable
+      ? `No operations yet. The part can be read for the ones it needs: its ${milling(setup)
+        ? 'top, pockets, holes, slopes and outline' : 'end, outside, hole and grooves'}.`
+      : 'No operations yet.']));
+    rows.push(el('div', { class: 'prop-actions' }, [
+      ...(readable ? [el('button', {
+        type: 'button',
+        class: 'primary',
+        title: 'Reads the part and offers the operations for it, with cutters — you choose which to add',
+        onclick: () => app?.actions?.proposeOperations(setup),
+      }, ['Propose operations…'])] : []),
+      el('button', {
+        type: 'button',
+        title: withKey('Choose a machining strategy yourself', 'addOperation'),
+        onclick: () => app?.actions?.addOperation(setup),
+      }, ['Add by hand…']),
+    ]));
+    return rows;
+  }
   if (ops.length === 0) {
     rows.push(el('div', { class: 'prop-note' }, ['No enabled operations in this setup.']));
     return rows;
@@ -191,7 +215,7 @@ function jobSummarySection(doc, setup) {
       `${plural(stale, 'operation')} ${stale === 1 ? 'has' : 'have'} changed since generation.`,
     ]));
   }
-  rows.push(...machineFitRows(doc, setup));
+  rows.push(...machineFitRows(doc, setup, app));
   return rows;
 }
 
@@ -207,7 +231,7 @@ function jobSummarySection(doc, setup) {
  * Shown here rather than only in the status bar, because a status line is gone
  * by the time you have finished reading the panel.
  */
-function machineFitRows(doc, setup) {
+function machineFitRows(doc, setup, app) {
   const machine = doc.machineRecord();
   if (!machine) return [];
   const programs = [];
@@ -266,7 +290,16 @@ function machineFitRows(doc, setup) {
       `Fits ${machine.name}: ${used(0)} × ${used(1)} × ${used(2)} mm of travel used.`,
     ])];
   }
-  return warnings.map((w) => el('div', { class: 'prop-note warn' }, [`${machine.name}: ${w.text}.`]));
+  const rows = warnings.map((w) => el('div', { class: 'prop-note warn' }, [`${machine.name}: ${w.text}.`]));
+  const fixes = speedFixes(setup, doc.project.tools, machine);
+  if (fixes.length) {
+    rows.push(el('div', { class: 'prop-actions' }, [el('button', {
+      type: 'button',
+      title: fixes.map((f) => f.label).join('\n'),
+      onclick: () => app?.actions?.fitSpeeds(setup),
+    }, [`Fit the speeds to ${machine.name}`])]));
+  }
+  return rows;
 }
 
 export function setupSections(doc, setup, app) {
@@ -279,9 +312,9 @@ export function setupSections(doc, setup, app) {
         + 'the largest radius at each point along it. X in the G-code is a diameter.'
       : 'Mill setup. The part is held still and the cutter moves in X, Y and Z.',
   ])];
+  rows.push(...jobSummarySection(doc, setup, app));
   rows.push(...partRows(doc, setup));
-  if (milling(setup)) rows.push(...arrayRows(doc, setup, app));
-  rows.push(...jobSummarySection(doc, setup), el('h2', {}, ['Orientation']));
+  rows.push(el('h2', {}, ['Orientation']));
   rows.push(orientationPresetRow(doc, setup));
   for (const f of ORIENTATION_FIELDS) rows.push(fieldRow(doc, setup, f, null, null, app));
   if (milling(setup)) rows.push(...rotaryRows(doc, setup, app));
@@ -299,6 +332,7 @@ export function setupSections(doc, setup, app) {
     if (f.path === 'stock.cylinder.innerDiameter') rows.push(snapBoreRow(doc, setup));
   }
   rows.push(stockSummaryRow(doc, setup));
+  if (milling(setup)) rows.push(...arrayRows(doc, setup, app));
   return rows;
 }
 

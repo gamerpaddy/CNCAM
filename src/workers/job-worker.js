@@ -4,7 +4,7 @@
 //
 // There is no cooperative cancel: a handler is one synchronous call and never
 // reads a message while it runs. Stop terminates the worker instead — see
-// WorkerPool.cancelAll.
+// WorkerPool.cancel and cancelAll.
 
 import { generateToolpath } from '../engine/toolpath.js';
 import { simulateProgram, simulateTurning } from '../engine/simulate.js';
@@ -16,6 +16,11 @@ const jobs = {
   async ping(args, ctx) {
     ctx.progress(1);
     return { result: { pong: args?.value ?? null } };
+  },
+
+  /** The files this worker is made of, for the copy that starts without a network: see sw.js. */
+  async loaded() {
+    return { result: [self.location.href, ...performance.getEntriesByType('resource').map((entry) => entry.name)] };
   },
 
   async toolpath(args, ctx) {
@@ -115,8 +120,9 @@ self.onmessage = async (e) => {
   try {
     const handler = jobs[job];
     if (!handler) throw new Error(`unknown job: ${job}`);
+    const started = performance.now();
     const { result, transfer = [] } = await handler(args, ctx);
-    self.postMessage({ id, ok: true, result }, transfer);
+    self.postMessage({ id, ok: true, result, took: performance.now() - started }, transfer);
   } catch (err) {
     self.postMessage({ id, ok: false, error: String(err && err.message || err) });
   }

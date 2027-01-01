@@ -29,7 +29,7 @@ import { CLBuilder, FEED, lastXY, lastZ } from '../cl.js';
 import { plural, pluralEs } from '../text.js';
 import { mergeTolerance } from '../simplify.js';
 import {
-  offsetLoops, loopArea, unionWithHoles, diffLoops, clipOpenPaths, loopToOpenPath,
+  offsetLoops, loopArea, unionLoops, unionWithHoles, diffLoops, intersectLoops, clipOpenPaths, loopToOpenPath,
 } from '../../geom/clipper.js';
 import { SilhouetteStack, silhouetteAbove } from '../../geom/silhouette.js';
 import { depthPasses, stockReach, isRoundStock } from '../stock.js';
@@ -46,11 +46,12 @@ import { applyCutting } from '../cutting.js';
 import {
   cutPerimeterWithTabs, spansBetweenTabs, tabAnchors, tabLift, startClearOfTabs,
 } from '../tabs.js';
-import { Ground, sweptBy } from '../ground.js';
-import { fluteLengthOf } from '../tool-geometry.js';
+import { Ground, GRAZE, RAPID_GRAZE, sweptBy } from '../ground.js';
+import { roomOf } from '../standing.js';
+import { fluteLengthOf, tipLengthOf } from '../tool-geometry.js';
 
 export function generateContour({
-  mesh, tool, params, regions, stock, fixtures,
+  mesh, tool, params, regions, stock, fixtures, earlier = null,
 }) {
   const r = tool.diameter / 2;
   const stockToLeave = params.stockToLeave ?? 0;
@@ -131,6 +132,8 @@ export function generateContour({
   // Loops started again from the top of the metal rather than from the level
   // above — see emitLevel.
   let restarted = 0;
+  // The deepest lap taken down a wall a roughing pass had left its allowance on.
+  let deepened = 0;
   // The tool-centre loops the first pass of the cut follows, kept to say how much
   // of it is a slot — see fullWidthShare.
   let centreLoops = null;
@@ -257,8 +260,19 @@ export function generateContour({
     const { closed, open } = applyRegionsToPaths(raw, regions, { ...clip, z: params.bottomZ });
     centreLoops = closed;
     const leadRoom = lead.type !== 'none' && closed.length ? roomFor(raw) : null;
+    // What a roughing pass ahead of this one left on the wall, where one did.
+    const skin = side === 'outside' && params.deepLaps
+      ? roughedSkin({ shadow: profiles, params, tool, stock, earlier, tolerance }) : null;
+    if (skin) ground.cut(skin.clear, params.bottomZ);
     // Each closed loop is one continuous descent.
     for (const loop of orderByProximity(closed, cl.count > 0 ? lastXY(cl) : null)) {
+      const wall = skin ? skinLaps(loop, skin, { mesh, tool, params, tolerance }) : null;
+      if (wall) {
+        if (cutSkin(cl, loop, wall, skin.width, {
+          clearance, direction, lead, params, tabs, tabTop, crossAt, entry, leadRoom,
+        })) { cutAnything = true; deepened = Math.max(deepened, wall.depth); }
+        continue;
+      }
       if (cutLoopColumn(cl, loop, params.topZ, levels, {
         clearance, direction, lead, params, tabs, tabTop, crossAt, entry, leadRoom, onSteepen,
       })) cutAnything = true;
@@ -347,6 +361,11 @@ export function generateContour({
       + 'wholly outside the billet, where the cutter has nothing to remove.');
   }
   if (cutAnything) ramps.report(cl, params.rampAngle ?? 0);
+  if (deepened > params.stepdown + 1e-9) {
+    cl.info(`the wall is taken in laps ${(Math.round(deepened * 10) / 10)}mm deep rather than the `
+      + `${params.stepdown}mm stepdown: the roughing before this left only its allowance on it. `
+      + 'Untick “Deep laps after roughing” to step down as set.');
+  }
   // How hard the cut is on the cutter, which the depth of it says nothing about.
   // An outline inside a billet that stands round it is a slot, cut full width at
   // every level; on three of the twelve real parts this was measured on, a
@@ -354,7 +373,13 @@ export function generateContour({
   // what the slot operation takes of the same cutter.
   if (cutAnything && side === 'outside' && centreLoops?.length && stock
     && params.stepdown > SLOT_STEPDOWN_D * tool.diameter + 1e-9) {
-    const share = fullWidthShare(centreLoops, stock, r);
+    // …unless a rough ahead of this one has been round it: then the billet is not
+    // there any more, whether or not this pass goes deeper for it
+    const roughed = finalShadow && roughedSkin({
+      shadow: selectProfiles(finalShadow, params.profile ?? 'outer'), params, tool, stock, earlier, tolerance,
+    });
+    const slots = roughed ? centreLoops.filter((loop) => !roughCameBy(loop, roughed, r)) : centreLoops;
+    const share = fullWidthShare(slots, stock, r);
     if (share >= SLOT_SHARE_WORTH_SAYING) {
       cl.warn(`${Math.round(share * 100)}% of this contour is a full-width slot — the billet stands on `
         + `both sides of the ⌀${tool.diameter} cutter — cut ${params.stepdown.toFixed(1)}mm a pass `
@@ -366,7 +391,9 @@ export function generateContour({
   if (!cutAnything && offBillet > 0) {
     cl.warn('contour produced no passes — the billet does not reach past the part on the '
       + `side the cutter works (${side}), so there is no stock for it to remove. Give the stock `
-      + 'some margin, or choose the other side.');
+      + 'some margin, or choose the other side'
+      + (dropped > 0 ? `. ${plural(dropped, 'opening')} in it ${dropped === 1 ? 'is' : 'are'} too narrow `
+        + `for this ⌀${tool.diameter} cutter` : '') + '.');
   } else if (!cutAnything) {
     // A pick that leaves the pass nowhere to go is not a heights problem, and
     // sending somebody to the Heights tab for it wastes their time in the one
@@ -378,6 +405,192 @@ export function generateContour({
   }
   goHome(cl, clearance);
   return cl.finish();
+}
+
+/** The passes that take the billet off the whole outside of the part, level by level. */
+const CLEARS_OUTSIDE = new Set(['adaptive', 'clear2d']);
+
+/**
+ * How far from the part a rough may have stopped beyond its allowance and still
+ * be said to have left only that, in mm: its raster and its chords.
+ */
+const SKIN_SLACK = 0.15;
+
+/**
+ * What stands round the outside of the part after the roughing ahead of this
+ * pass — or null where nothing says it has been roughed, and then the pass cuts
+ * as though the billet stood there whole.
+ *
+ * A contour steps down half a diameter at a time because an outline in a billet
+ * is a slot, cut full width. After a rough it is not: three tenths of a
+ * millimetre stand on the wall, and seven laps with a ramp between each spent
+ * most of their length in the air (34 to 66% of it on three of the four sample
+ * parts). A rough is only believed when nothing about it could have kept it off
+ * this wall: it covered the whole depth, over the whole part, with a cutter that
+ * comes down square.
+ *
+ * @returns { width, shadow, clear, corners } — how much stands on the wall
+ *   beyond the size this pass leaves; the outline; the ground with nothing on
+ *   it; and where the roughing cutter did not fit, so that more stands there
+ */
+function roughedSkin({ shadow, params, tool, stock, earlier, tolerance }) {
+  if (!stock || !(params.stepdown > 0)) return null;
+  let rough = null;
+  for (const op of earlier ?? []) {
+    const q = op.params ?? {};
+    if (op.enabled === false || !CLEARS_OUTSIDE.has(op.type) || !(op.tool?.diameter > 0)) continue;
+    // told to keep to a region, or off one, by who does not say where: which walls it
+    // reached is not known
+    if (!roomOf(op).known) continue;
+    if (!(q.topZ >= params.topZ - 1e-6) || !(q.bottomZ + tipLengthOf(op.tool) <= params.bottomZ + 1e-6)) continue;
+    const allowance = Math.max(0, q.stockToLeave ?? 0);
+    if (!rough || allowance < rough.allowance) rough = { allowance, radius: op.tool.diameter / 2, regions: op.regions };
+  }
+  if (!rough) return null;
+  const width = rough.allowance - Math.max(0, params.stockToLeave ?? 0);
+  // no more than a finishing cut: anything thicker is roughing still to do
+  if (width > MAX_SKIN_D * tool.diameter) return null;
+  const far = 1000;
+  const frame = [stock.min[0] - far, stock.min[1] - far, stock.max[0] + far, stock.min[1] - far,
+    stock.max[0] + far, stock.max[1] + far, stock.min[0] - far, stock.max[1] + far];
+  // As far as the roughing cutter could get in: a gap or an inside corner it
+  // did not fit is closed by growing the part by its radius and coming back.
+  let shut = offsetLoops(shadow, rough.radius + rough.allowance, tolerance);
+  const { include, avoid } = rough.regions ?? {};
+  if (avoid?.length) shut = unionLoops([...shut, ...offsetLoops(avoid, rough.radius, tolerance)]);
+  if (include?.length) shut = unionLoops([...shut, ...diffLoops([frame], offsetLoops(include, -rough.radius, tolerance))]);
+  const reached = offsetLoops(shut, -rough.radius, tolerance);
+  // …and this cutter does not get into a corner either: what it leaves there is
+  // not in its way, so the skin is measured off the wall it can cut.
+  const r = tool.diameter / 2;
+  const wall = offsetLoops(offsetLoops(shadow, r, tolerance), -r, tolerance);
+  const skin = offsetLoops(wall, rough.allowance + SKIN_SLACK, tolerance);
+  return {
+    width: Math.max(0, width),
+    allowance: rough.allowance,
+    shadow,
+    corners: diffLoops(reached, skin),
+    clear: diffLoops(diffLoops([frame], reached), skin),
+  };
+}
+
+/** Whether the roughing cutter fitted everywhere round this loop. */
+function roughCameBy(loop, skin, r) {
+  if (!skin.corners.length) return true;
+  const uncut = intersectLoops(skin.corners, sweptBy(loop, r, true));
+  return !(uncut.length && offsetLoops(uncut, -GRAZE / 2, 0.001).length);
+}
+
+/** The widest skin that is still a finishing cut, in cutter diameters. */
+const MAX_SKIN_D = 0.1;
+/** The deepest a skin is taken in one lap, in cutter diameters: past it a cutter bends off the wall. */
+const DEEP_LAP_D = 2;
+/**
+ * The most a lap may have in the cut, as a share of what this pass takes when
+ * it has not been roughed: the stepdown set, across the whole width of the
+ * cutter. A quarter — so a stepdown turned down for a frail cutter still means
+ * something here.
+ */
+const DEEP_LAP_LOAD = 0.25;
+
+/**
+ * How much of the cutter's width is in the cut as it runs into an inside corner
+ * with a skin on both walls, in diameters: the skin of the wall ahead is met
+ * square on, right across the front of the cutter. For a millimetre or so — but
+ * at 7mm deep that millimetre was the heaviest cut in the program, half as much
+ * again as the full-width slot this pass is set up to take, so a loop with such
+ * a corner in it goes no deeper than makes the two equal.
+ */
+const CORNER_BITE_D = 0.67;
+
+/** Whether an outside loop (material inside it) turns in on itself at an angle rather than round a curve. */
+function hasInsideCorner(loop) {
+  const n = loop.length / 2;
+  for (let i = 0; i < n; i++) {
+    const a = (i + n - 1) % n;
+    const b = (i + 1) % n;
+    const ux = loop[i * 2] - loop[a * 2];
+    const uy = loop[i * 2 + 1] - loop[a * 2 + 1];
+    const vx = loop[b * 2] - loop[i * 2];
+    const vy = loop[b * 2 + 1] - loop[i * 2 + 1];
+    if (Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy) < -Math.PI / 6) return true;
+  }
+  return false;
+}
+
+/**
+ * The depths a roughed wall is taken at: as few laps as the flutes, the cutter's
+ * stiffness and the load allow, from as high as anything stands on this wall —
+ * on a stepped part the outline is the base, and what is above the base is air.
+ *
+ * @returns { depths, depth } top first, or null where the loop runs through
+ *   ground the rough did not clear
+ */
+function skinLaps(loop, skin, { mesh, tool, params, tolerance }) {
+  // a hole's boundary: whether the rough opened it at all is not known
+  if (!(loopArea(loop) > 0)) return null;
+  const r = tool.diameter / 2;
+  if (!roughCameBy(loop, skin, r)) return null;
+  const band = sweptBy(loop, r, true);
+
+  const width = skin.width + SKIN_SLACK;
+  const most = Math.min(0.9 * fluteLengthOf(tool), DEEP_LAP_D * tool.diameter,
+    (DEEP_LAP_LOAD * tool.diameter * params.stepdown) / Math.max(width, 1e-6),
+    hasInsideCorner(loop) ? params.stepdown / CORNER_BITE_D : Infinity);
+  if (!(most > params.stepdown)) return null;
+
+  const { topZ, bottomZ } = params;
+  const looks = 24;
+  const step = (topZ - bottomZ) / looks;
+  const stack = new SilhouetteStack(mesh, { tolerance });
+  let top = topZ;
+  for (let k = 1; k <= looks; k++) {
+    const z = topZ - k * step;
+    // the rough leaves its allowance on top of a face as well as beside it
+    const standing = stack.down(z - skin.allowance);
+    if (standing.length === 0) { top = z; continue; }
+    const metal = intersectLoops(offsetLoops(standing, skin.allowance + SKIN_SLACK, tolerance), band);
+    if (metal.length && offsetLoops(metal, -GRAZE / 2, 0.001).length) break;
+    if (k < looks) top = z;
+  }
+  const laps = Math.max(1, Math.ceil((top - bottomZ) / most - 1e-9));
+  const depth = (top - bottomZ) / laps;
+  const depths = [];
+  for (let i = 1; i < laps; i++) depths.push(top - i * depth);
+  depths.push(bottomZ);
+  return { depths, depth };
+}
+
+/**
+ * Take the skin off a roughed wall, a lap at each depth.
+ *
+ * Down in the clear ground beside the wall and in along the lead, rather than
+ * down the wall in a ramp: a ramp steep enough for a depth like these is a lap
+ * of its own, and there is nothing to ramp through. From one lap to the next the
+ * tool stays down — it leaves the wall by the lead-out, steps across to where
+ * the lead-in starts and drops from there — wherever the ground between is clear.
+ */
+function cutSkin(cl, loop, { depths }, width, {
+  tabs, tabTop, entry, params, ...pass
+}) {
+  let any = false;
+  const across = (a, b) => {
+    const z = lastZ(cl);
+    return entry.ground.topIn(sweptBy([...a, ...b], entry.radius), RAPID_GRAZE) <= z + 1e-9 ? z : null;
+  };
+  depths.forEach((z, i) => {
+    if (cutLoopPass(cl, loop, z, z, {
+      ...pass,
+      params,
+      entry,
+      tabs: z < tabTop - 1e-9 ? tabs : null,
+      stepIn: width + SKIN_SLACK + RAPID_GRAZE,
+      link: i > 0 ? across : null,
+      // left standing at depth for the next lap, which says how it gets there
+      exitAt: i < depths.length - 1 ? z : null,
+    })) any = true;
+  });
+  return any;
 }
 
 /**
@@ -826,7 +1039,8 @@ export function finishLaps(topZ, bottomZ, flute) {
  */
 function arrive(cl, x, y, home) {
   const here = lastZ(cl);
-  if (here == null || !(here > home + 1e-9)) {
+  // CL data is single precision: a height read back is a hair off the one written
+  if (here == null || !(here > home + 1e-4)) {
     cl.rapid(x, y, home);
     return;
   }
