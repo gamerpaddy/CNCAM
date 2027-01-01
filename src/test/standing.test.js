@@ -10,7 +10,7 @@ import { defaultParamsFor } from '../engine/op-defaults.js';
 import { standingStock } from '../engine/standing.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { CLBuilder, eachMove, OP, FEED } from '../engine/cl.js';
-import { makeMilled, rectLoop, circleLoop } from './fixtures.js';
+import { makeBox, makeMilled, rectLoop, circleLoop } from './fixtures.js';
 
 const MILL = { number: 1, type: 'flat', diameter: 12, flutes: 3, fluteLength: 30, stickout: 45, spindleRpm: 8000, feedCut: 1200, feedPlunge: 300 };
 const BALL = { ...MILL, number: 2, type: 'ball', diameter: 6, flutes: 2, fluteLength: 20 };
@@ -91,6 +91,31 @@ test('a pass over everything does go in, with a warning, and never at rapid', ()
     assert.ok(/never got into 1 place of this surface, \d+mm long/.test(warned), `${type} ${tool.type}: ${said(finish.cl)}`);
     const { rapidCut } = simulateRemoval({ stock: STOCK, ops: [ROUGH, finish], maxCells: 60_000, logEvents: false });
     assert.eq(rapidCut.count, 0, `${type} ${tool.type}: a rapid ${rapidCut.depth.toFixed(2)}mm deep in metal`);
+  }
+});
+
+test('round a clamp the roughing kept off the billet still stands, and a finisher comes down through it at feed', () => {
+  // The ⌀12 stays 6mm off the clamp and the ⌀6 after it 3mm: between the two is a band
+  // nobody has cut, all the way up to the top of the billet.
+  const block = makeBox(50, 40, 14);
+  const stock = { kind: 'box', min: [-12, -12, 0], max: [62, 52, 15] };
+  const clamps = [rectLoop(-14, 12, -8.5, 28), rectLoop(20, 47, 34, 54)];
+  const regions = { include: [], avoid: clamps };
+  const pass = (type, tool, over, earlier) => {
+    const params = { ...defaultParamsFor(type, { stock, tool, modelBounds: { min: [0, 0, 0], max: [50, 40, 14] } }), ...over };
+    return { type, tool, params, regions, enabled: true, cl: generateToolpath({ type, name: type, tool, mesh: block, stock, params, regions, earlier }) };
+  };
+  const rough = pass('adaptive', MILL, { stockToLeave: 0.3 });
+  const known = standingStock({ mesh: block, tool: BALL, earlier: [rough], top: 15 });
+  // (the ⌀12 stood on the edge of the block there, and no lower)
+  assert.ok(known.clearAt(-5, 20, 1) >= 14, 'between the clamp and the block');
+  assert.ok(known.clearAt(-5, 2, 1) <= 1, 'and not where the clamp has ended');
+  assert.ok(known.held);
+  for (const [type, over] of [['waterline', {}], ['waterline', { leadType: 'arc', leadRadius: 2 }], ['parallel3d', {}], ['scallop', {}]]) {
+    const finish = pass(type, BALL, over, [rough]);
+    assert.ok(finish.cl.count > 50, `${type}: ${finish.cl.count} moves`);
+    const { rapidCut } = simulateRemoval({ stock, ops: [rough, finish], maxCells: 60_000, logEvents: false });
+    assert.eq(rapidCut.count, 0, `${type}: a rapid ${rapidCut.depth.toFixed(2)}mm deep in metal`);
   }
 });
 

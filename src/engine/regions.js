@@ -606,7 +606,45 @@ export function applyRegionsToPaths(loops, regions, {
     }
     closed.push(byKey.get(loopKey(survivor) ?? '') ?? survivor);
   }
-  return { closed, open };
+  return { closed, open: joinedAtSeams(open, loops) };
+}
+
+/** Two ends this close together are one point, mm: the clipper works on a grid. */
+const SAME = 1e-3;
+
+/**
+ * Spans that meet where their loop was opened, as the one span they are.
+ *
+ * The clipper is handed a loop as a line from its first point round to it again, and
+ * where that point stays and some other part of the loop does not, what runs from one
+ * side of a clamp all the way round to the other comes back in two halves. A tool that
+ * does not know cuts the one, climbs over the clamp to the far end of the other, and
+ * does so again at every depth.
+ */
+function joinedAtSeams(open, loops) {
+  if (open.length < 2) return open;
+  const out = [...open];
+  for (const loop of loops) {
+    const atSeam = (path, i) => Math.abs(path[i] - loop[0]) < SAME && Math.abs(path[i + 1] - loop[1]) < SAME;
+    const there = [];
+    out.forEach((path, i) => {
+      if (atSeam(path, path.length - 2)) there.push({ i, ends: true });
+      else if (atSeam(path, 0)) there.push({ i, ends: false });
+    });
+    if (there.length !== 2) continue;
+    const [into, from] = there[0].ends ? there : [there[1], there[0]];
+    const before = into.ends ? out[into.i] : backwards(out[into.i]);
+    const after = from.ends ? backwards(out[from.i]) : out[from.i];
+    out[Math.min(into.i, from.i)] = [...before, ...after.slice(2)];
+    out.splice(Math.max(into.i, from.i), 1);
+  }
+  return out;
+}
+
+function backwards(path) {
+  const out = [];
+  for (let i = path.length - 2; i >= 0; i -= 2) out.push(path[i], path[i + 1]);
+  return out;
 }
 
 /**
@@ -665,6 +703,24 @@ export function regionAllowsPoint(regions, x, y, { radius = 0, tolerance = 0.01,
   if (avoid.length && pointInLoops(avoid, x, y)) return false;
   if (cleared.length && pointInLoops(cleared, x, y)) return false;
   return true;
+}
+
+/**
+ * Where a clearing pass may stand its axis: `(x, y) => boolean`, or null where nothing
+ * holds it anywhere.
+ *
+ * For whoever wants to know afterwards where such a pass has been (engine/standing.js).
+ * What was cleared before it is no part of the answer: ground it leaves out for that is
+ * gone all the same. A hair inside the line, since the line itself is where the pass goes.
+ */
+export function centreRoom(regions, { radius = 0, tolerance = 0.01 } = {}) {
+  const only = { include: regions?.include, avoid: regions?.avoid };
+  if (!regionsActive(only)) return null;
+  const inside = Math.max(0, radius - 2 * tolerance);
+  const { avoid, include } = toolAdjusted(only, inside, tolerance, -inside, true);
+  if (includeVanished(only, include)) return () => false;
+  return (x, y) => !(include.length && !pointInLoops(include, x, y))
+    && !(avoid.length && pointInLoops(avoid, x, y));
 }
 
 /** Whether a polyline ends where it started — see applyRegionsToPaths. */

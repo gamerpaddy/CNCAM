@@ -39,8 +39,8 @@
 import { CLBuilder, FEED, lastXY, lastZ } from '../cl.js';
 import { plural } from '../text.js';
 import { mergeTolerance } from '../simplify.js';
-import { offsetLoops, unionLoops, loopArea, clipOpenPaths } from '../../geom/clipper.js';
-import { pointInLoops } from '../../geom/inside.js';
+import { offsetLoops, unionLoops, loopArea } from '../../geom/clipper.js';
+import { pointInLoops, segmentInLoops, wayWithin } from '../../geom/inside.js';
 import { createLevelContours, grownTool } from '../../geom/level-contours.js';
 import { createDropCutter } from '../../geom/drop-cutter.js';
 import { SilhouetteStack } from '../../geom/silhouette.js';
@@ -54,6 +54,9 @@ import {
   crossingPlane, goHome, entryGapOf, clearOfRoughing, roughingNote,
 } from '../heights.js';
 import { applyCutting } from '../cutting.js';
+import {
+  CLEARS_ALL, levelUnder, roomOf, standingStock,
+} from '../standing.js';
 import { tipLengthOf, cuttingPoints, cuttingRadiusOf } from '../tool-geometry.js';
 
 /**
@@ -419,10 +422,11 @@ export function generateWaterline({
   // Leads left off because they would have swung into the part or a clamp — see
   // leads.js leadRoomFor. A waterline ring's lead swings off the wall into
   // what the roughing left, and the next feature of the part may be in the way.
-  const leadNotes = { gouged: 0 };
+  // Or the billet may, where the roughing has not been (`standing`).
+  const leadNotes = { gouged: 0, standing: 0 };
   const leading = lead.type !== 'none' && lead.radius > 0;
   const rooms = new Map();   // a level's keepout → its lead room, built when asked
-  const roomOf = (z) => {
+  const leadRoomAt = (z) => {
     if (!rooms.has(z)) {
       const { region } = levels.find((l) => l.z === z);
       rooms.set(z, roomOutside(region, { stock, regions, radius: r, tolerance, notes: leadNotes }));
@@ -430,11 +434,15 @@ export function generateWaterline({
     return rooms.get(z);
   };
 
+  const gap = entryGapOf(params);
   const way = new Way(cl, {
-    contours, levels, ceiling, regions, radius: r, tolerance, roughed, topZ: params.topZ,
-    gap: entryGapOf(params),
+    contours, levels, ceiling, regions, radius: r, tolerance, roughed, gap,
     // what the roughing leaves standing beside a wall, which a rapid keeps off
     skirt: Math.max(0.3, clear.leftover > 0 ? 0.5 : 0),
+    // and what it never got to: all of the billet, for want of any roughing
+    standing: standingStock({ mesh, tool, earlier, top: stock?.max?.[2] ?? params.topZ }),
+    // as much of the gap as is not for its steps may be found standing and no harm done
+    spare: Math.max(0, gap - clear.leftover - 0.1),
     mesh, tool,
     feeds,
   });
@@ -444,9 +452,11 @@ export function generateWaterline({
       while (strands.length) {
         const [strand] = strands.splice(nearestPiece(strands.map(([first]) => first), way.at()), 1);
         for (const { path, closed, z } of strand) {
-          if (closed && leading) {
+          const swings = closed && leading && way.clearBeside(path, z, lead.radius);
+          if (closed && leading && !swings) leadNotes.standing++;
+          if (swings) {
             if (cutLoopPass(cl, path, z, z, {
-              clearance, direction, lead, params, leadRoom: roomOf(z),
+              clearance, direction, lead, params, leadRoom: leadRoomAt(z),
               crossAt: ceiling, exitAt: z, link: (p, q) => way.over(p, q, z),
             })) cutAnything = true;
             continue;
@@ -462,6 +472,10 @@ export function generateWaterline({
   if (leadNotes.gouged > 0 && cutAnything) {
     cl.info(`the ${lead.type} lead is left off ${plural(leadNotes.gouged, 'pass', 'passes')} `
       + 'where it would have swung into the part or a clamp — a smaller lead radius keeps it.');
+  }
+  if (leadNotes.standing > 0 && cutAnything) {
+    cl.info(`the ${lead.type} lead is left off ${plural(leadNotes.standing, 'pass', 'passes')}: it would have gone `
+      + `through metal beside the wall that ${roughed ? 'the roughing before this has not cleared' : 'nothing before this has cleared'}.`);
   }
   if (!cutAnything) {
     // see engine/regions.js regionRefusal — a picked face that leaves the
@@ -535,9 +549,6 @@ function remembered(contours) {
   };
 }
 
-/** The roughing passes that go round the whole of the part. */
-const CLEARS_ALL = new Set(['adaptive', 'clear2d']);
-
 /**
  * (x, y, nx, ny, z) => whether more than a skin stands beside a wall where the cutter
  * comes past it at tip height z — n the way into the metal.
@@ -556,12 +567,12 @@ function standingBeside(mesh, tool, earlier) {
   const roughs = [];
   for (const op of earlier ?? []) {
     if (op.enabled === false || !CLEARS_ALL.has(op.type) || !(op.tool?.diameter > 0)) continue;
-    // held to a region, or kept off one: where it has been is not known
-    if ((op.regions?.include?.length ?? 0) + (op.regions?.avoid?.length ?? 0) > 0) continue;
+    // held to a region, or kept off one, and nobody says where that is: nor where it has been
+    if (!roomOf(op).known) continue;
     const q = op.params ?? {};
     const allowance = Math.max(0, q.stockToLeave ?? 0);
     const reach = op.tool.diameter / 2 + allowance;
-    const drop = createDropCutter(mesh, { type: 'flat', diameter: 2 * reach });
+    const drop = levelUnder(mesh, op);
     let stairs = q.stepdown ?? 0;
     if (op.type === 'adaptive' && q.stepUp > 0) stairs = Math.min(stairs, q.stepUp * op.tool.diameter);
     roughs.push({
@@ -598,8 +609,8 @@ function standingBeside(mesh, tool, earlier) {
   });
 }
 
-/** Whether `ask(x, y, nx, ny)` is so anywhere round a loop, looked at about every millimetre; n is to its left. */
-function anyPoint(loop, ask) {
+/** Whether `ask(x, y, nx, ny)` is so anywhere round a loop, looked at about every `every` mm; n is to its left. */
+function anyPoint(loop, ask, every = 1) {
   const pts = dense(loop, true);
   const n = pts.length / 2;
   let since = Infinity;
@@ -609,7 +620,7 @@ function anyPoint(loop, ask) {
     const dy = pts[j * 2 + 1] - pts[i * 2 + 1];
     const len = Math.hypot(dx, dy);
     since += len;
-    if (since < 1 || !(len > 1e-6)) continue;
+    if (since < every || !(len > 1e-6)) continue;
     since = 0;
     if (ask(pts[i * 2], pts[i * 2 + 1], -dy / len, dx / len)) return true;
   }
@@ -959,10 +970,18 @@ class Way {
     this.drop = contours.drop;
     // a rapid stands off a wall by what may still be standing on it
     this.wide = this.drop ? createDropCutter(mesh, grownTool(tool, skirt).tool) : null;
+    // And from ring to ring it may come as near the surface as they do, which is by their
+    // chords nearer than it can stand. Held to the cutter itself the very place a ring
+    // ended at was inside a sheer wall, and every step to the next one went over the top.
+    const { tool: slim, up } = thinned(tool, contours.sink > 0 ? 2 * SKIN : given.tolerance);
+    const near = this.drop ? createDropCutter(mesh, slim) : null;
+    this.near = near && ((x, y) => near(x, y) - up);
     this.linker = this.drop ? null : zLevelLinker(given.levels, {
       entryGap: given.gap, ceiling: given.ceiling, probeStep: Math.max(given.tolerance * 4, given.radius / 2, 0.05),
     });
-    this.avoid = given.regions?.avoid?.length ? offsetLoops(given.regions.avoid, given.radius, given.tolerance) : null;
+    const avoid = given.regions?.avoid?.length ? offsetLoops(given.regions.avoid, given.radius, given.tolerance) : [];
+    // everywhere the tool may go: all there is but the clamps and the regions to be left alone
+    this.allowed = avoid.length ? [[-FAR, -FAR, FAR, -FAR, FAR, FAR, -FAR, FAR], ...avoid] : null;
   }
 
   at() {
@@ -1030,7 +1049,7 @@ class Way {
     const from = this.at();
     const here = lastZ(cl);
     if (from && this.staysDown(from, here, x, y, z)) {
-      const round = this.roundCorner(from[0], from[1], x, y, here);
+      const round = this.wayRound(from[0], from[1], x, y, here);
       if (round.length) {
         for (const [px, py] of round) cl.cut(px, py, here, FEED.LEAD);
         cl.cut(x, y, here, FEED.LEAD);
@@ -1051,9 +1070,9 @@ class Way {
     const over = from ? this.over(from, [x, y], z) : this.ceiling;
     if (from && here < over - 1e-9) cl.rapid(from[0], from[1], over);
     cl.rapid(x, y, Math.max(over, from ? here : over));
-    // with nothing roughed the billet may stand over this, and the way down
+    // where nothing has roughed the billet may stand over this, and the way down
     // through it is fed
-    const fast = this.roughed ? z + this.gap : Math.max(z, this.topZ) + this.gap;
+    const fast = (this.metalAt(x, y, z) ?? z) + this.gap;
     if (fast < over - 1e-9) cl.rapid(x, y, fast);
     cl.cut(x, y, z, FEED.PLUNGE);
     return 0;
@@ -1061,52 +1080,75 @@ class Way {
 
   /** Whether the next pass is reached sooner with the tool down, and can be. */
   staysDown(from, here, x, y, z) {
-    if (!this.drop || here < z - 1e-9 || here - z > 4 * this.radius) return false;
-    const across = Math.hypot(x - from[0], y - from[1]);
+    // (a height comes back from the program rounded to what a 32-bit number holds)
+    if (!this.drop || here < z - 1e-5 || here - z > 4 * this.radius) return false;
+    const way = this.wayRound(from[0], from[1], x, y, here);
+    if (!way) return false;
+    const stops = [from, ...way, [x, y]];
+    let across = 0;
+    for (let k = 1; k < stops.length; k++) across += Math.hypot(stops[k][0] - stops[k - 1][0], stops[k][1] - stops[k - 1][1]);
     // through metal nobody has roughed only as far as the ring it came off reaches
-    if (!this.roughed && across > this.radius) return false;
-    const down = across / (this.feeds.cut / 60);
-    const lift = HOP_SECONDS + this.gap / (this.feeds.plunge / 60) + across / 60;
-    if (down > lift) return false;
-    if (this.crossesAvoided(from[0], from[1], x, y)) return false;
-    return this.roundCorner(from[0], from[1], x, y, here) !== null;
+    if (across > this.radius && stops.some((stop, k) => k > 0 && this.metalBetween(stops[k - 1], stop, here) !== null)) return false;
+    return across / (this.feeds.cut / 60) <= this.liftTakes(Math.hypot(x - from[0], y - from[1]));
+  }
+
+  /** What going up, over and back down takes, seconds. */
+  liftTakes(across) {
+    return HOP_SECONDS + this.gap / (this.feeds.plunge / 60) + across / 60;
   }
 
   /**
-   * The point to go by to get from one place to another at height `z`: none where
-   * the straight line is clear, one to the side of it where that takes the tool
-   * round a corner of the part, or null.
+   * The points to go by to get from one place to another at height `z`, or null: none
+   * where the straight line is clear, one to the side of it where that takes the tool
+   * round a corner of the part, and along the edge of it where a clamp is in the way.
+   *
+   * Every ring a clamp stands on ends at the edge of it, and so does the next one down:
+   * from one to the other is a step along that edge. Taken for a way across the clamp it
+   * was a climb at every level.
    */
-  roundCorner(ax, ay, bx, by, z) {
+  wayRound(ax, ay, bx, by, z) {
+    if (this.crossesAvoided(ax, ay, bx, by)) {
+      const most = this.liftTakes(Math.hypot(bx - ax, by - ay)) * (this.feeds.cut / 60);
+      const way = wayWithin(this.allowed, ax, ay, bx, by, most);
+      if (!way) return null;
+      const stops = [[ax, ay], ...way, [bx, by]];
+      return stops.every(([x, y], k) => k === 0 || this.clearLine(...stops[k - 1], z, x, y, z)) ? way : null;
+    }
     if (this.clearLine(ax, ay, z, bx, by, z)) return [];
-    if (this.avoid) return null;
     for (const aside of [0.25, -0.25, 0.6, -0.6]) {
       const x = (ax + bx) / 2 - (by - ay) * aside;
       const y = (ay + by) / 2 + (bx - ax) * aside;
+      if (this.crossesAvoided(ax, ay, x, y) || this.crossesAvoided(x, y, bx, by)) continue;
       if (this.clearLine(ax, ay, z, x, y, z) && this.clearLine(x, y, z, bx, by, z)) return [[x, y]];
     }
     return null;
   }
 
-  /** Whether the part leaves the straight line from one point to the other clear. */
+  /**
+   * Whether the part leaves the straight line from one point to the other clear: no
+   * deeper in it anywhere than the tool is where it stands, which on a slope may be a few
+   * microns, a level being where it is to the tolerance and no closer.
+   */
   clearLine(ax, ay, az, bx, by, bz) {
     const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 0.1));
-    for (let k = 0; k <= steps; k++) {
+    const most = Math.min(this.tolerance, Math.max(SKIN, this.near(ax, ay) - az)) + 1e-6;
+    for (let k = 1; k <= steps; k++) {
       const t = k / steps;
-      if (this.drop(ax + (bx - ax) * t, ay + (by - ay) * t) > az + (bz - az) * t + SKIN) return false;
+      if (this.near(ax + (bx - ax) * t, ay + (by - ay) * t) > az + (bz - az) * t + most) return false;
     }
     return true;
   }
 
   crossesAvoided(ax, ay, bx, by) {
-    return !!this.avoid && clipOpenPaths([[ax, ay, bx, by]], this.avoid, 'intersect').length > 0;
+    return !!this.allowed && !segmentInLoops(this.allowed, ax, ay, bx, by, this.tolerance);
   }
 
   /** How high to travel from `a` to `b`, which is entered at `z`. */
   over(a, b, z) {
     if (!this.roughed || this.crossesAvoided(a[0], a[1], b[0], b[1])) return this.ceiling;
     const here = lastZ(this.cl) ?? z;
-    if (!this.drop) return this.linker([...a, here], [...b, z]);
+    const metal = this.metalBetween(a, b, z) ?? -Infinity;
+    if (!this.drop) return Math.min(this.ceiling, Math.max(this.linker([...a, here], [...b, z]), metal + this.gap));
     const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
     const steps = Math.max(1, Math.ceil(length / 0.4));
     let need = Math.min(here, z);
@@ -1115,15 +1157,50 @@ class Way {
       const y = a[1] + ((b[1] - a[1]) * k) / steps;
       // beside its own two walls the tool has been, or is about to come down
       const away = Math.min(k, steps - k) * (length / steps);
-      const h = away > 1 ? this.wide(x, y) : this.drop(x, y);
+      const h = away > 1 ? this.wide(x, y) : this.near(x, y);
       if (h > need) need = h;
     }
-    return Math.min(this.ceiling, Math.max(need, z) + this.gap);
+    return Math.min(this.ceiling, Math.max(need, metal, z) + this.gap);
   }
+
+  /** How high the tip has to be there to clear metal the roughing never got to, or null where at `z` it does. */
+  metalAt(x, y, z) {
+    const enough = z + this.spare;
+    const high = this.standing.clearAt(x, y, enough);
+    return high > enough ? high : null;
+  }
+
+  /** The same for the way from one place the tool has cut at to another. */
+  metalBetween([ax, ay], [bx, by], z) {
+    const steps = Math.max(1, Math.ceil((2 * Math.hypot(bx - ax, by - ay)) / this.radius));
+    let high = null;
+    for (let k = 1; k <= steps; k++) {
+      high = this.metalAt(ax + ((bx - ax) * k) / steps, ay + ((by - ay) * k) / steps, high ?? z) ?? high;
+    }
+    return high;
+  }
+
+  /** Whether the ground out to `reach` beside a ring at `z` is known to be clear, all the way round. */
+  clearBeside(path, z, reach) {
+    return !anyPoint(path, (x, y, nx, ny) => [0, 0.5, 1].some((share) => (
+      this.metalAt(x - nx * reach * share, y - ny * reach * share, z) !== null)), this.radius / 2);
+  }
+}
+
+/** The same cutter `by` thinner all round, and how much higher its tip is for it. */
+function thinned(tool, by) {
+  if (tool.type === 'flat') return { tool: { ...tool, diameter: tool.diameter - 2 * by }, up: 0 };
+  const rounding = roundingOf(tool);
+  if (!(rounding > 2 * by)) return { tool, up: 0 };
+  return {
+    tool: { ...tool, diameter: tool.diameter - 2 * by, ...(tool.type === 'bull' ? { cornerRadius: rounding - by } : {}) }, up: by,
+  };
 }
 
 /** How far along a wall the tool ramps down for each millimetre it comes down: fifteen degrees. */
 const RAMP_RUN = 4;
+/** Past the end of any table, mm. */
+const FAR = 1e5;
 
 function lengthOf(loop) {
   const n = loop.length / 2;

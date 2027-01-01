@@ -305,6 +305,12 @@ const ENTERS_AT_STOCK_TOP = new Set(['pocket', 'clear2d', 'adaptive', 'slot']);
 const FINISHING_3D = new Set(['waterline', 'parallel3d', 'pencil', 'scallop', 'finish5']);
 const ROUGHS_BEFORE_FINISHING = new Set(['clear2d', 'adaptive', 'pocket']);
 
+/** Whether this is a finishing pass with nothing ahead of it that clears the billet. */
+function finishesUnroughed({ type, earlier }) {
+  return FINISHING_3D.has(type) && Array.isArray(earlier)
+    && !earlier.some((op) => ROUGHS_BEFORE_FINISHING.has(op.type));
+}
+
 /**
  * `params` with `entryTopZ` set, for a strategy that enters through the top of
  * the billet.
@@ -314,8 +320,8 @@ const ROUGHS_BEFORE_FINISHING = new Set(['clear2d', 'adaptive', 'pocket']);
 function enterThroughStockTop(args) {
   const top = args.stock?.max?.[2];
   const { topZ, bottomZ } = args.params ?? {};
-  if (!ENTERS_AT_STOCK_TOP.has(args.type) || !Number.isFinite(top) || !Number.isFinite(topZ)
-    || !(top > topZ + 0.05) || !(bottomZ < topZ)) {
+  if (!(ENTERS_AT_STOCK_TOP.has(args.type) || finishesUnroughed(args)) || !Number.isFinite(top)
+    || !Number.isFinite(topZ) || !(top > topZ + 0.05) || !(bottomZ < topZ)) {
     return { args, above: 0 };
   }
   return { args: { ...args, params: { ...args.params, entryTopZ: top } }, above: top - topZ };
@@ -474,7 +480,7 @@ export function generateToolpath(given) {
   if (heldNotes.length) {
     cl.notes = [...(cl.notes ?? []), ...heldNotes.map((text) => ({ level: 'warn', text }))];
   }
-  const below = ENTERS_AT_STOCK_TOP.has(clamped.type) ? 0 : standingAboveTopZ(clamped);
+  const below = above > 0 ? 0 : standingAboveTopZ(clamped);
   if (below > 0.05 && cl.count > 0) {
     const mm = (v) => Math.round(v * 1000) / 1000;
     cl.notes = [...(cl.notes ?? []), {
@@ -485,14 +491,12 @@ export function generateToolpath(given) {
         + 'operation before this one, or the tool rapids into it',
     }];
   }
-  if (FINISHING_3D.has(clamped.type) && Array.isArray(clamped.earlier) && cl.count > 0
-    && !clamped.earlier.some((op) => ROUGHS_BEFORE_FINISHING.has(op.type))) {
+  if (finishesUnroughed(clamped) && cl.count > 0) {
     cl.notes = [...(cl.notes ?? []), {
       level: 'warn',
-      text: 'Nothing before this pass clears the billet off the part, and a finishing pass '
-        + 'enters and links as though only the allowance of a roughing pass stood round the '
-        + 'part — so it rapids into the stock. Rough the part first (Z-level or adaptive '
-        + 'clearing), or accept that this cuts the billet itself.',
+      text: 'Nothing before this pass clears the billet off the part, so this one takes all of it, '
+        + 'as deep as it stands and across the whole width of the cutter wherever it is met. Rough '
+        + 'the part first (Z-level or adaptive clearing), or accept that this cuts the billet itself.',
     }];
   }
   if (above > 0.05 && cl.count > 0) {

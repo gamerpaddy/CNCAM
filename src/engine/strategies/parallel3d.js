@@ -222,7 +222,7 @@ export function prepareFinish({
   const tolerance = params.tolerance ?? 0.01;
   const clearance = params.clearanceHeight;
   const stockToLeave = params.stockToLeave ?? 0;
-  const feedPlane = entryPlane(params, params.topZ, params.bottomZ);
+  const feedPlane = entryPlane(params, params.entryTopZ ?? params.topZ, params.bottomZ);
 
   const cl = new CLBuilder().simplify(mergeTolerance(tolerance));
   cl.toolChange(tool.number);
@@ -399,7 +399,7 @@ export function prepareFinish({
    * threshold is in tool diameters because that is what "just round the corner"
    * scales with.
    */
-  const top = Math.min(stock?.max?.[2] ?? Infinity, params.topZ);
+  const top = Math.min(stock?.max?.[2] ?? Infinity, params.entryTopZ ?? params.topZ);
   const standing = Number.isFinite(top) && Number.isFinite(stock?.max?.[2])
     ? standingStock({ mesh, tool, earlier, top }) : null;
   const link = {

@@ -11,6 +11,7 @@ import { FEED, OP, eachMove } from '../engine/cl.js';
 import { generateToolpath } from '../engine/toolpath.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
 import { stepFor } from '../engine/strategies/waterline.js';
+import { simulateRemoval } from '../engine/simulate.js';
 import { createLevelContours } from '../geom/level-contours.js';
 import { loopArea } from '../geom/clipper.js';
 import { computeBounds } from '../geom/mesh.js';
@@ -319,3 +320,37 @@ test('a clamp is not touched, and only the ring that meets it is cut open', () =
   assert.ok(near >= 3 - 0.02, `the cutter's centre came within ${near.toFixed(2)}mm of the clamp`);
   assert.ok(lengthByLevel(cl).length >= 8, 'and the rest of the wall is cut');
 });
+
+test('beside a clamp each ring goes on from where the last one ended', () => {
+  // The clamp takes a corner of every ring. The one end of a ring is a step along the
+  // edge of the clamp from the same end of the next, and on the far side of the corner
+  // the other: nothing to climb for, eighty times over.
+  const clamp = [-4, -4, 10, -4, 10, 5, -4, 5];
+  for (const tool of [BALL, FLAT]) {
+    const held = job(makeRoundedBox(40, 30, 12, 4), tool, { regions: { include: [], avoid: [clamp] } });
+    const climbs = movesOf(held.cl).filter(({ from, to, rapid }) => rapid && to[2] > from[2] + 1).length;
+    const levels = lengthByLevel(held.cl).length;
+    assert.ok(levels >= 20, `${levels} levels`);
+    assert.ok(climbs <= levels / 4, `${tool.type}: up ${climbs} times over ${levels} levels`);
+  }
+});
+
+test('with no roughing ahead of it a waterline comes down at feed, lead or no lead', () => {
+  for (const leadType of ['none', 'arc', 'tangent']) {
+    const over = { leadType, leadRadius: 3 };
+    const { cl, stock } = job(makeBox(30, 24, 12), BALL, { roughed: false, margin: 3, over });
+    assert.eq(crashes({ stock, ops: [{ cl, tool: BALL }] }), 0, `${leadType}: a rapid in metal`);
+    if (leadType !== 'none') {
+      assert.ok(cl.notes.some((n) => /lead is left off \d+ passes: it would have gone through metal beside the wall that nothing/.test(n.text)),
+        cl.notes.map((n) => n.text).join(' / '));
+    }
+  }
+  // and with the roughing there, the leads are
+  const { cl } = job(makeBox(30, 24, 12), BALL, { margin: 3, over: { leadType: 'arc', leadRadius: 3 } });
+  assert.ok(!cl.notes.some((n) => /lead is left off/.test(n.text)), cl.notes.map((n) => n.text).join(' / '));
+});
+
+/** How often a rapid of the last of these operations goes through what the ones before it left. */
+function crashes({ stock, ops }) {
+  return simulateRemoval({ stock: { kind: 'box', ...stock }, ops, maxCells: 60_000, logEvents: false }).rapidCut.count;
+}

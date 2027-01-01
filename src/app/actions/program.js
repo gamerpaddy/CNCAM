@@ -115,19 +115,23 @@ export function makeProgramActions(ctx, space) {
    * already have been done when it runs. The same walk rest machining and the
    * fingerprint make (see op-status.js earlierFingerprints), so the three cannot
    * disagree about which passes count.
+   *
+   * @param held (op, tool) => where it was told to go, or to keep out of, as regions-ui.js
+   *   resolveRegions has it
    */
-  function operationsBefore(setup, op) {
+  function operationsBefore(setup, op, held) {
     const out = [];
     for (const previous of setup.operations) {
       if (previous.id === op.id) break;
       if (!previous.enabled || previous.type === 'command') continue;
       const tool = doc.project.tools.find((t) => t.id === previous.toolId);
       if (!tool) continue;
+      // A rough that was held to one region has not been round the rest of the part, and
+      // one that had a clamp to keep off has left the billet standing round that
+      const { include = [], avoid = [] } = held(previous, tool) ?? {};
       out.push({
         type: previous.type, tool: structuredClone(tool), params: structuredClone(previous.params),
-        // where it was told to go, or to keep out of: a rough that was held to one
-        // region has not been round the rest of the part
-        regions: structuredClone(previous.regions),
+        regions: { include, avoid },
       });
     }
     return out;
@@ -297,7 +301,8 @@ export function makeProgramActions(ctx, space) {
         // pass enters clear of the steps the roughing leaves
         // (engine/heights.js clearOfRoughing). See toolpath.js READS_EARLIER.
         earlier: (setup.mode ?? 'mill') === 'turn' || READS_EARLIER.has(op.type)
-          ? operationsBefore(setup, op) : undefined,
+          ? operationsBefore(setup, op, (previous, cutter) => (
+            resolveRegions(doc, previous, intoSetup, setup, cutter, mesh, stock))) : undefined,
       }, {
         signal: job.controller.signal,
         onStart: () => { job.started = performance.now(); },

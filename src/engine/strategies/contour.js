@@ -29,7 +29,7 @@ import { CLBuilder, FEED, lastXY, lastZ } from '../cl.js';
 import { plural, pluralEs } from '../text.js';
 import { mergeTolerance } from '../simplify.js';
 import {
-  offsetLoops, loopArea, unionWithHoles, diffLoops, intersectLoops, clipOpenPaths, loopToOpenPath,
+  offsetLoops, loopArea, unionLoops, unionWithHoles, diffLoops, intersectLoops, clipOpenPaths, loopToOpenPath,
 } from '../../geom/clipper.js';
 import { SilhouetteStack, silhouetteAbove } from '../../geom/silhouette.js';
 import { depthPasses, stockReach, isRoundStock } from '../stock.js';
@@ -47,6 +47,7 @@ import {
   cutPerimeterWithTabs, spansBetweenTabs, tabAnchors, tabLift, startClearOfTabs,
 } from '../tabs.js';
 import { Ground, GRAZE, RAPID_GRAZE, sweptBy } from '../ground.js';
+import { roomOf } from '../standing.js';
 import { fluteLengthOf, tipLengthOf } from '../tool-geometry.js';
 
 export function generateContour({
@@ -438,28 +439,32 @@ function roughedSkin({ shadow, params, tool, stock, earlier, tolerance }) {
   for (const op of earlier ?? []) {
     const q = op.params ?? {};
     if (op.enabled === false || !CLEARS_OUTSIDE.has(op.type) || !(op.tool?.diameter > 0)) continue;
-    // told to keep to a region, or off one: which walls it reached is not known
-    if ((op.regions?.include?.length ?? 0) + (op.regions?.avoid?.length ?? 0) > 0) continue;
+    // told to keep to a region, or off one, by who does not say where: which walls it
+    // reached is not known
+    if (!roomOf(op).known) continue;
     if (!(q.topZ >= params.topZ - 1e-6) || !(q.bottomZ + tipLengthOf(op.tool) <= params.bottomZ + 1e-6)) continue;
     const allowance = Math.max(0, q.stockToLeave ?? 0);
-    if (!rough || allowance < rough.allowance) rough = { allowance, radius: op.tool.diameter / 2 };
+    if (!rough || allowance < rough.allowance) rough = { allowance, radius: op.tool.diameter / 2, regions: op.regions };
   }
   if (!rough) return null;
   const width = rough.allowance - Math.max(0, params.stockToLeave ?? 0);
   // no more than a finishing cut: anything thicker is roughing still to do
   if (width > MAX_SKIN_D * tool.diameter) return null;
+  const far = 1000;
+  const frame = [stock.min[0] - far, stock.min[1] - far, stock.max[0] + far, stock.min[1] - far,
+    stock.max[0] + far, stock.max[1] + far, stock.min[0] - far, stock.max[1] + far];
   // As far as the roughing cutter could get in: a gap or an inside corner it
   // did not fit is closed by growing the part by its radius and coming back.
-  const reached = offsetLoops(
-    offsetLoops(shadow, rough.radius + rough.allowance, tolerance), -rough.radius, tolerance);
+  let shut = offsetLoops(shadow, rough.radius + rough.allowance, tolerance);
+  const { include, avoid } = rough.regions ?? {};
+  if (avoid?.length) shut = unionLoops([...shut, ...offsetLoops(avoid, rough.radius, tolerance)]);
+  if (include?.length) shut = unionLoops([...shut, ...diffLoops([frame], offsetLoops(include, -rough.radius, tolerance))]);
+  const reached = offsetLoops(shut, -rough.radius, tolerance);
   // …and this cutter does not get into a corner either: what it leaves there is
   // not in its way, so the skin is measured off the wall it can cut.
   const r = tool.diameter / 2;
   const wall = offsetLoops(offsetLoops(shadow, r, tolerance), -r, tolerance);
   const skin = offsetLoops(wall, rough.allowance + SKIN_SLACK, tolerance);
-  const far = 1000;
-  const frame = [stock.min[0] - far, stock.min[1] - far, stock.max[0] + far, stock.min[1] - far,
-    stock.max[0] + far, stock.max[1] + far, stock.min[0] - far, stock.max[1] + far];
   return {
     width: Math.max(0, width),
     allowance: rough.allowance,

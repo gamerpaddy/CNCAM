@@ -83,7 +83,7 @@ export function generateFinish5({
   const stockToLeave = params.stockToLeave ?? 0;
   const oneWay = (params.pattern ?? 'zigzag') === 'oneway';
   const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;
-  const feedPlane = entryPlane(params, params.topZ, params.bottomZ);
+  const feedPlane = entryPlane(params, params.entryTopZ ?? params.topZ, params.bottomZ);
   const lead = (params.leadAngle ?? 0) * RAD;
   const side = (params.tiltAngle ?? 0) * RAD;
   const maxTilt = Math.min(85, Math.max(0, params.maxTilt ?? 35)) * RAD;

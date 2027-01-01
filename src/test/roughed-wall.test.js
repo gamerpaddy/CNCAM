@@ -113,6 +113,23 @@ test('a corner the roughing cutter did not fit is not taken in one deep lap', ()
   assert.ok(lapDepths(contour(pair, [roughOf(pair)])).length <= 4, 'and is not after a ⌀6');
 });
 
+test('a wall a clamp kept the roughing away from is not taken in one deep lap', () => {
+  // 9mm between the clamp and the wall: the ⌀12 before it did not get through, this ⌀6 does
+  const j = job(makeBox(60, 40, 24), 14);
+  const wide = { ...roughOf(j), tool: tool({ diameter: 12 }) };
+  const clampAt = (gap) => {
+    const regions = { include: [], avoid: [[20, -gap - 8, 40, -gap - 8, 40, -gap, 20, -gap]] };
+    return lapDepths(contour(j, [{ ...wide, regions }], {}, { regions })).length;
+  };
+  assert.ok(clampAt(9) >= 8, `${clampAt(9)} laps past metal that stands the full height`);
+  assert.ok(clampAt(13) <= 4, `${clampAt(13)} laps, and there was room for it`);
+  // the same for a rough that was only let go part of the way along
+  const only = { include: [[-20, -20, 30, -20, 30, 60, -20, 60]], avoid: [] };
+  assert.ok(lapDepths(contour(j, [{ ...wide, regions: only }])).length >= 8);
+  const all = { include: [[-20, -20, 80, -20, 80, 60, -20, 60]], avoid: [] };
+  assert.ok(lapDepths(contour(j, [{ ...wide, regions: all }])).length <= 4);
+});
+
 function shift(mesh, dx) {
   const p = Array.from(mesh.positions);
   for (let i = 0; i < p.length; i += 3) p[i] += dx;
