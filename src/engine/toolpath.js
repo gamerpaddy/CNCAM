@@ -8,7 +8,7 @@ import { estimateSeconds, TYPICAL_MACHINE } from './motion.js';
 import { fixtureTop } from './fixtures.js';
 import { clampParams, nonNumeric } from './param-limits.js';
 import { capHoles, LEAVES_DRILLED } from './hole-caps.js';
-import { clearedFor } from './rest.js';
+import { billetTopAfter, clearedFor } from './rest.js';
 import { generateCommand } from './strategies/command.js';
 import { generateFace } from './strategies/face.js';
 import { generateContour } from './strategies/contour.js';
@@ -269,6 +269,18 @@ function clampTopToStock(args) {
 }
 
 /**
+ * The billet as the facing passes ahead left it, for an operation that is handed them.
+ *
+ * @returns { args, faced } — `faced` how far they took the top of it down, in mm
+ */
+function onFacedBillet(args) {
+  const top = args.stock?.max?.[2];
+  const now = billetTopAfter(args.stock, args.faced);
+  if (!(now < top)) return { args, faced: 0 };
+  return { args: { ...args, stock: { ...args.stock, max: [args.stock.max[0], args.stock.max[1], now] } }, faced: top - now };
+}
+
+/**
  * The strategies that come down onto Top Z at rapid, and so have to be told
  * where the metal over it really stands.
  *
@@ -374,7 +386,10 @@ function unreadableSetting({ type, params, tool }) {
 }
 
 /**
- * @param args { type, params, tool, stock, mesh?, fixtures? }
+ * @param args { type, params, tool, stock, mesh?, fixtures?, regions?, earlier?, faced? } —
+ *   `earlier` the settings of the operations ahead (READS_EARLIER), `regions.before` the
+ *   programs of the ones whose ground this one leaves out (rest.js deductedBefore) and
+ *   `faced` the facing ones among them (rest.js facedBefore), `[{ cl, tool }]`
  * @returns finished CL program { version, moves, count, events }
  */
 export function generateToolpath(given) {
@@ -440,7 +455,8 @@ export function generateToolpath(given) {
   // so. See engine/param-limits.js.
   const { params: held, notes: heldNotes } = clampParams(args.params, args.type);
   if (held !== args.params) args = { ...args, params: held };
-  const { args: lowerClamped, lowered } = clampTopToStock(clampSafeArgs(args));
+  const { args: onBillet, faced } = onFacedBillet(args);
+  const { args: lowerClamped, lowered } = clampTopToStock(clampSafeArgs(onBillet));
   const { args: entered, above } = enterThroughStockTop(lowerClamped);
   const clamped = withClearedGround(entered);
   // A cut that ends above where it starts has no depth to take. The panel keeps
@@ -491,11 +507,14 @@ export function generateToolpath(given) {
     }];
   }
   if (lowered > 0.001) {
+    const mm = (v) => Math.round(v * 1000) / 1000;
     cl.notes = [...(cl.notes ?? []), {
       level: 'info',
-      text: `Top Z is ${Math.round(lowered * 1000) / 1000}mm above the billet, so the cut `
-        + `starts at its top, Z${Math.round(clamped.params.topZ * 1000) / 1000}, rather than `
-        + 'feeding through air',
+      text: faced > 0
+        ? `The cut starts at Z${mm(clamped.params.topZ)}, where the facing ahead of it leaves the billet, `
+          + `and not at Top Z, ${mm(lowered)}mm above that`
+        : `Top Z is ${mm(lowered)}mm above the billet, so the cut starts at its top, `
+          + `Z${mm(clamped.params.topZ)}, rather than feeding through air`,
     }];
   }
   return cl;

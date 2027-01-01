@@ -12,7 +12,7 @@ import { toolForSpec } from '../doc/feature-tools.js';
 import { createMachine } from '../doc/machines.js';
 import { createOperation, createTool } from '../doc/schema.js';
 import { defaultParamsFor } from '../engine/op-defaults.js';
-import { deductedBefore } from '../engine/rest.js';
+import { deductedBefore, facedBefore } from '../engine/rest.js';
 import { generateToolpath, estimateSeconds } from '../engine/toolpath.js';
 import { simulateRemoval } from '../engine/simulate.js';
 import { verifyRun } from '../engine/verify.js';
@@ -94,12 +94,14 @@ function make(part, { rack = [], rackOnly = false, sizes = null } = {}) {
       ...defaultParamsFor(p.opType, { stock: part.stock, modelBounds: part.bounds, tool }), ...p.params,
     };
     const op = { id: p.id, type: p.opType, tool, params, enabled: true };
-    // what the app's regions-ui.js clearedByEarlier hands over
-    const before = deductedBefore(op, [...ops, op]).map((o) => ({ cl: o.cl, tool: o.tool }));
+    // what the app's regions-ui.js clearedByEarlier and facedByEarlier hand over
+    const programs = (list) => list.map((o) => ({ cl: o.cl, tool: o.tool }));
+    const before = programs(deductedBefore(op, [...ops, op]));
     const cl = generateToolpath({
       type: p.opType, name: p.id, tool, mesh: part.mesh, stock: part.stock, params, fixtures: [],
       earlier: ops.map(({ type, tool: t, params: q }) => ({ type, tool: t, params: q, enabled: true })),
       regions: before.length ? { include: [], avoid: [], before, edgePaths: [] } : null,
+      faced: programs(facedBefore(op, [...ops, op])),
     });
     ops.push({ ...op, cl });
   }

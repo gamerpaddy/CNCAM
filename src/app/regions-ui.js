@@ -11,7 +11,7 @@ import {
   buildFaces, buildEdges, faceFootprint, edgeFootprint, edgePolylines, edgeAtPoint,
 } from '../geom/faces.js';
 import { fixtureKeepouts, resolveFixtures } from '../engine/fixtures.js';
-import { deductedBefore } from '../engine/rest.js';
+import { deductedBefore, facedBefore } from '../engine/rest.js';
 import { regionReachFor, POINT_OPS } from '../engine/op-reach.js';
 import { offsetLoops, unionWithHoles, unionLoops } from '../geom/clipper.js';
 
@@ -274,15 +274,22 @@ export function syncRegionOverlays(doc, viewport) {
  * run and its ground is still standing.
  */
 function clearedByEarlier(doc, op, setup) {
-  const before = [];
   // Which passes count is rest.js's to say: all of them with rest machining
   // on, and the facing ones regardless for a roughing pass.
-  for (const previous of setup ? deductedBefore(op, setup.operations) : []) {
-    const cl = doc.toolpaths.get(previous.id);
-    const tool = doc.project.tools.find((t) => t.id === previous.toolId);
-    if (cl && tool) before.push({ cl: { moves: cl.moves, count: cl.count }, tool });
-  }
-  return before;
+  return setup ? programsOf(doc, deductedBefore(op, setup.operations)) : [];
+}
+
+/** The same of the facing passes, which every milling operation after them starts from. */
+export function facedByEarlier(doc, op, setup) {
+  return setup ? programsOf(doc, facedBefore(op, setup.operations)) : [];
+}
+
+function programsOf(doc, operations) {
+  return operations.flatMap(({ id, toolId }) => {
+    const cl = doc.toolpaths.get(id);
+    const tool = doc.project.tools.find((t) => t.id === toolId);
+    return cl && tool ? [{ cl: { moves: cl.moves, count: cl.count }, tool }] : [];
+  });
 }
 
 /**

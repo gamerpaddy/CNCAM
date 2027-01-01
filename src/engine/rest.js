@@ -80,10 +80,7 @@ const FINISHES_FLATS = new Set(['parallel3d', 'scallop']);
  * The operations ahead of `op` whose cuts it leaves out, in program order.
  *
  * All of them with rest machining on; the facing passes otherwise, for the
- * strategies above. One answer, because three places need it and they may not
- * disagree: what is deducted (app/regions-ui.js), what the operation's
- * fingerprint is made from (app/op-status.js), and which jobs have to finish
- * before this one is described (app/actions/program.js).
+ * strategies above. See programsBefore for who else has to know.
  *
  * Disabled operations are skipped — a pass that is not going to run has cleared
  * nothing.
@@ -98,6 +95,63 @@ export function deductedBefore(op, operations) {
     if (all || previous.type === 'face') out.push(previous);
   }
   return out;
+}
+
+/** How far inside its edge the billet is asked whether it was faced, in mm: a row may end on the edge. */
+const BILLET_EDGE = 0.02;
+
+/**
+ * The facing passes ahead of `op`, for every milling operation but another of them.
+ *
+ * Where the billet stands is what nearly all of them start from: a hole is entered a gap
+ * above it, a pass travels to the next one a gap above it, and a cut that steps down steps
+ * down from it. Each was told the billet as it was clamped, with the millimetre or two on
+ * it that a facing pass had taken off at the start of the program: drills fed down through
+ * them, a bore went round in them, and a roughing pass spent a level on them. Measured on
+ * sixty random parts that are faced, seven minutes in a hundred.
+ */
+export function facedBefore(op, operations) {
+  if (op?.type === 'face' || op?.type === 'command') return [];
+  const out = [];
+  for (const previous of operations ?? []) {
+    if (previous.id === op?.id) break;
+    if (previous.enabled && previous.type === 'face') out.push(previous);
+  }
+  return out;
+}
+
+/**
+ * Every operation ahead of `op` whose program goes into making it. One answer, because
+ * three places need it and they may not disagree: what is handed over
+ * (app/regions-ui.js), what the operation's fingerprint is made from
+ * (app/op-status.js), and which jobs have to finish before this one is described
+ * (app/actions/program.js).
+ */
+export function programsBefore(op, operations) {
+  return [...new Set([...facedBefore(op, operations), ...deductedBefore(op, operations)])];
+}
+
+/**
+ * How high the billet stands once these facing passes have been over it.
+ *
+ * Read off the programs, like everything in here: only a pass that took the *whole* of
+ * the billet down counts. One held to picked faces, or cut short beside a clamp, leaves
+ * the rest standing as high as it was, and that is what a rapid has to clear.
+ *
+ * @param faced [{ cl, tool }] in program order
+ */
+export function billetTopAfter(stock, faced) {
+  let top = stock?.max?.[2];
+  if (!faced?.length || !Number.isFinite(top)) return top;
+  const billet = stockOutline(stock, -BILLET_EDGE);
+  for (const program of programsOf(faced)) {
+    // the corner of a bull nose leaves a ridge between two rows, as high as itself
+    const lowest = program.tops[0];
+    const at = [lowest, lowest + program.profile.edge].find((z) => z < top - 1e-6
+      && diffLoops(billet, unionLoops(sweptBetween(program, -Infinity, z + SAME_LEVEL, z, 0.01))).length === 0);
+    if (at !== undefined) top = at;
+  }
+  return top;
 }
 
 /**

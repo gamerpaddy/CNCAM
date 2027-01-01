@@ -5,9 +5,9 @@
 // empty viewport will never look. This turns that into something the tree and
 // the properties panel can put in front of them.
 
-import { toolpathStats, READS_EARLIER, readsEarlier } from '../engine/toolpath.js';
+import { toolpathStats, readsEarlier } from '../engine/toolpath.js';
 import { machineKey } from '../engine/motion.js';
-import { deductedBefore } from '../engine/rest.js';
+import { programsBefore } from '../engine/rest.js';
 import {
   roughingLeftover as leftoverAfter, suggestedEntryGap, stepsTooTallFor, DEFAULT_ENTRY_GAP,
 } from '../engine/heights.js';
@@ -226,8 +226,8 @@ export function opFingerprint(doc, op, setup = null) {
     // of it made (see engine/strategies/turning.js drilledHole), so changing
     // that drill changes the bore without touching the bore's own settings.
     //
-    // And a roughing pass leaves out what a facing pass ahead of it took off,
-    // with rest machining off (engine/rest.js deductedBefore) — so that facing
+    // And everything after a facing pass starts from the billet as that left it,
+    // with rest machining off (engine/rest.js facedBefore) — so that facing
     // pass is part of it too, and only that one: a roughing pass must not go
     // out of date because a drill above it changed its peck.
     setup ? earlierFingerprints(doc, op, setup) : null,
@@ -241,7 +241,9 @@ function fiveMachineFacts(doc) {
 }
 
 /**
- * The fingerprints of the passes a rest-machining operation cleans up after.
+ * The fingerprints of the operations above this one that it is made from: the ones whose
+ * programs it is handed (engine/rest.js programsBefore) and the ones whose settings it
+ * reads (engine/toolpath.js READS_EARLIER).
  *
  * The same walk `clearedByEarlier` makes — enabled operations above this one in
  * this setup — so the two cannot disagree about which passes count. Their
@@ -250,19 +252,16 @@ function fiveMachineFacts(doc) {
  * this function answers, one operation up.
  *
  * It only ever looks backwards, so the recursion ends at the first operation in
- * the setup, and it is only entered for an operation that reads what came before
- * it: rest machining, and the strategies in `READS_EARLIER`.
+ * the setup, and it is only entered for what this one reads of them.
  */
 function earlierFingerprints(doc, op, setup) {
-  const deducted = deductedBefore(op, setup.operations);
-  if (!READS_EARLIER.has(op.type)) {
-    return deducted.length ? deducted.map((previous) => opFingerprint(doc, previous, setup)) : null;
-  }
+  const programs = new Set(programsBefore(op, setup.operations));
   const out = [];
   for (const previous of setup.operations ?? []) {
     if (previous.id === op.id) break;
-    if (!previous.enabled || !readsEarlier(op.type, previous.type)) continue;
-    out.push(opFingerprint(doc, previous, setup));
+    if (programs.has(previous) || (previous.enabled && readsEarlier(op.type, previous.type))) {
+      out.push(opFingerprint(doc, previous, setup));
+    }
   }
   return out;
 }

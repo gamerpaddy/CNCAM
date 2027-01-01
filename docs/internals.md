@@ -499,6 +499,17 @@ chips, and a wide pocket without an island never, because peeling inward leaves 
 last of the stock standing free in the middle. What has less than a fifth of the
 cutter to go round is said to need one that cuts at its centre.
 
+**What a facing pass took off.** Every operation after one that faced the *whole*
+billet starts from where that left it (`rest.js` `billetTopAfter`, read off the facing
+program's own moves): it comes down to, steps down from and travels a gap above that
+height, whatever Top Z and the stock still say. Each used to be told the billet as it
+was clamped, and fed through millimetres that were not there any more: 7 % of a faced
+part's cycle, and half of a drilling pass. Held to picked faces or cut short beside a
+clamp a facing pass lowers nothing, because the rest still stands and is what a rapid
+has to clear. So every operation waits for the facing ahead of it to be computed, and
+is out of date when that changes (`programsBefore`); it waits for nothing else, unless
+it is a rest pass, which is made from everything ahead of it.
+
 **Clamps and jaws.** A setup carries keep-out areas — rectangular jaws, round
 clamps — that every operation in it machines around. Machining regions are
 picked off faces of the *model*, which cannot express the commonest keep-out
