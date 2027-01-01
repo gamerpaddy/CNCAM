@@ -31,12 +31,13 @@ import {
   loopsBounds, offsetLoops, intersectLoops, unionWithHoles,
 } from '../../geom/clipper.js';
 import { silhouetteAbove } from '../../geom/silhouette.js';
+import { flatLevels } from '../../geom/mesh.js';
 import {
   applyRegionsToArea, regionsActive, regionRefusal, clearedProbe,
 } from '../regions.js';
 import { pointInLoops } from '../../geom/inside.js';
 import { applyCutting } from '../cutting.js';
-import { standingStock, noteMissed } from '../standing.js';
+import { standingStock, missedPlaces, noteMissed } from '../standing.js';
 import {
   approach, entryPlane, entryGapOf, clearOfRoughing, roughingNote,
 } from '../heights.js';
@@ -505,13 +506,22 @@ export function generateParallel3d({
   const level = (x, y, z) => Math.abs(ground(x, y) + prepared.stockToLeave - z) < 1e-3;
   // Under the axis, or, on a shelf narrower than half the cutter, out towards the rim
   // of it: the wall behind keeps the axis off the shelf altogether.
+  // Nothing is level at a height where the part has no level face, which is most of a
+  // slope and is answered without asking what is under the cutter.
+  let floors = null;
   const levelAt = (x, y, z) => {
+    floors ??= new Set(flatLevels(mesh).flatMap((f) => [-2, -1, 0, 1, 2].map((d) => Math.round(f.z * 1000) + d)));
+    if (!floors.has(Math.round((z - prepared.stockToLeave) * 1000))) return false;
     ground ??= surfaceProbe(mesh);
     return level(x, y, z) || TOWARDS_THE_RIM.some(([dx, dy]) => level(x + dx * r, y + dy * r, z)
       && prepared.surfaceAt(x + dx * r, y + dy * r) > z + 1e-3);
   };
-  const left = levelOnly ? prepared.standing?.leftAt(clear.leftover) : null;
-  const { visit, link, leaves } = levelOnly ? onlyLevel(prepared, levelAt, left) : prepared;
+  // where the roughing never was: a pass over the floors leaves that alone, and any
+  // other runs into it
+  const missed = missedPlaces(prepared.standing, {
+    tool, leftover: clear.leftover, bottom: params.bottomZ, ground: (x, y) => (ground ??= surfaceProbe(mesh))(x, y),
+  });
+  const { visit, link } = levelOnly ? onlyLevel(prepared, levelAt, missed) : prepared;
   const pattern = params.pattern ?? 'zigzag';
   const oneWay = pattern === 'oneway';
   const angle = ((params.angleDeg ?? 0) * Math.PI) / 180;   // flow's, where the ground is level
@@ -520,11 +530,7 @@ export function generateParallel3d({
   // or why there are none
   const wrapUp = (what) => {
     const spared = leftOut();
-    if (leaves || cl.count > 0) {
-      noteMissed(cl, prepared.standing, survey, {
-        finishing: DOING.FINISHING, leftover: clear.leftover, tool, leaves,
-      });
-    }
+    noteMissed(cl, missed, { tool, leaves: levelOnly });
     if (cl.count > 0) {
       noteLeftOut(cl, spared, { cutAnything: true, what });
     } else if (!noteLeftOut(cl, spared, { cutAnything: false, what, most: levelOnly ? 0.01 : 0.5 })) {
@@ -627,32 +633,28 @@ export function generateParallel3d({
  * top of the billet, a slot as wide as the cutter and all of its depth, and a pass for
  * light cuts on floors went down it in one.
  *
- * @param left (x, y, z) => whether that is so of a place, or null where nothing is known
+ * @param missed where that is so: see standing.js missedPlaces
  */
-function onlyLevel({ visit: whole, link }, levelAt, left) {
+function onlyLevel({ visit: whole, link }, levelAt, missed) {
   const visit = (x, y) => {
     const p = whole(x, y);
     visit.doing = whole.doing;
     if (p[2] === null) return p;
+    const isLevel = levelAt(x, y, p[2]);
     // nothing to do there, and not a wall: a lap along the foot of one would go in
-    if (left?.(x, y, p[2]) && levelAt(x, y, p[2])) { visit.doing = DOING.NOTHING; return [x, y, null, false]; }
-    if (visit.doing === DOING.FINISHING && !levelAt(x, y, p[2])) visit.doing = DOING.PASSING;
+    if (isLevel && missed.at(x, y, p[2])) { visit.doing = DOING.NOTHING; return [x, y, null, false]; }
+    if (visit.doing === DOING.FINISHING && !isLevel) visit.doing = DOING.PASSING;
     return p;
   };
   visit.doing = DOING.NOTHING;
   return {
     visit,
-    // the height of a place that was left alone, or null where it was not
-    leaves: left && ((x, y) => {
-      const [, , z] = whole(x, y);
-      return z !== null && left(x, y, z) && levelAt(x, y, z) ? z : null;
-    }),
     link: {
       ...link,
       // over the top of what was left alone, and not through it
-      surfaceAt: !left || !(link.standsTo > -Infinity) ? link.surfaceAt : (x, y) => {
+      surfaceAt: (x, y) => {
         const z = link.surfaceAt(x, y);
-        return Number.isFinite(z) && left(x, y, z) ? Math.max(z, link.standsTo) : z;
+        return Number.isFinite(z) && levelAt(x, y, z) && missed.at(x, y, z) ? Math.max(z, link.standsTo) : z;
       },
       cuttableAt: (x, y) => { const p = visit(x, y); return visit.doing === DOING.FINISHING ? p[2] : null; },
     },

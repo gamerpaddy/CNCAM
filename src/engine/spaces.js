@@ -28,11 +28,11 @@ const CRUMB = 0.05;
 const ROUND_IT = 25;
 /** A floor, a pocket or a leftover smaller than this is not one, mm². */
 export const SMALLEST = 4;
-/** An end mill is run in a gap no narrower than this many of its diameters. */
-const GAP_FOR = 1 / 0.9;
+/** An end mill that cuts to size is run in a gap no narrower than this many of its diameters. */
+export const GAP_FOR = 1 / 0.9;
 /**
- * …and does not get into one that is not this much wider than it is, mm: an allowance on
- * either wall, and some way to go between them.
+ * …and one that leaves an allowance does not get into a gap that is not this much wider
+ * than it is, mm: the allowance on either wall, and some way to go between them.
  */
 export const ROOM = 0.8;
 /** The smallest cutter for a rounded corner. A tighter one is as good as sharp, mm. */

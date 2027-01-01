@@ -1425,8 +1425,11 @@ against its own idea of the answer.
   billet. Worked out from the part and the cutters of the passes ahead, since whoever
   plans a finisher has no toolpath but its own. Hops go over what may stand there, a
   pass over the floors leaves such ground to a clearing pass and says so, and any other
-  warns of it. `at` errs to metal and `missed` to none, so that a hop is never too low
-  and a warning never false: an operation held to a region counts for neither.
+  warns of it, where the place is longer than the cutter is wide. `at` errs to metal and
+  `missed` to none, so that a hop is never too low and a warning never false: an operation
+  held to a region counts for neither. Whether a cutter stands in such a place is asked at
+  its own position, since in a channel as wide as itself it has a few tenths to stand in;
+  how long the place is, of the ground, three points to the radius.
 - **Holes left to the drill** (`engine/hole-caps.js`). To a milling strategy a round
   hole is a way down that the cutter fits, so a roughing pass with a small cutter went
   down every one of them in a helix, ten times as long as the drill takes, and a

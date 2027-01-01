@@ -24,7 +24,7 @@
 // finished, and the tool is dropped on the same surface and judged by the same
 // links as the parallel pass (see parallel3d.js prepareFinish).
 
-import { noteMissed } from '../standing.js';
+import { missedPlaces, noteMissed } from '../standing.js';
 import { surfaceProbe } from '../../geom/heightmap.js';
 import { thin, tracePaths } from '../../geom/skeleton.js';
 import {
@@ -99,7 +99,6 @@ export function generateScallop({
     nx, ny, x0, y0, h, z, doing,
   } = survey;
   const feet = wallFeet({ visit, survey, radius: r, tolerance });
-  noteMissed(cl, standing, survey, { finishing: DOING.FINISHING, leftover: clear.leftover, tool });
   const bridges = bridgesOf(survey, r);
   const N = nx * ny;
   // `on` is where the cutter may go at all; `part` is the part's own surface,
@@ -236,6 +235,9 @@ export function generateScallop({
   for (const path of nearestFirst(paths)) emitPath(cl, path, state, context);
   emitLaps(cl, feet, state, context, { visit, r });
   if (state.cutting) cl.rapid(...lastXY(cl), clearance);
+  noteMissed(cl, missedPlaces(standing, {
+    tool, leftover: clear.leftover, bottom: prepared.params.bottomZ, ground: under,
+  }), { tool });
   return cl.finish();
 }
 

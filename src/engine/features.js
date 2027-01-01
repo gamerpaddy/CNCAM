@@ -29,7 +29,7 @@ import { surfaceProbe } from '../geom/heightmap.js';
 import { findHoles, fitCircle, roomAroundHole } from './strategies/drill.js';
 import { tapDrillDiameter, opensHole } from './strategies/holes.js';
 import { drawnChamfers, slopedFaces } from './edge-breaks.js';
-import { readSpaces, SMALLEST, ROOM } from './spaces.js';
+import { readSpaces, SMALLEST, ROOM, GAP_FOR } from './spaces.js';
 import { plural } from './text.js';
 
 /** Metric coarse threads and the pitch each is tapped at. */
@@ -267,7 +267,8 @@ class Cutters {
     if (!wanted.length) return { passes: [], cannot, minutes: 0 };
     const smallest = Math.min(...wanted.map((n) => n.size));
     let best = null;
-    const leaves = (d) => spaces.volumeLeft(kind, d + ROOM, cutter + ROOM);
+    // the one before kept an allowance, and these cut to size
+    const leaves = (d) => spaces.volumeLeft(kind, d * GAP_FOR, cutter + ROOM);
     const least = leaves(smallest);
     for (const middle of [null, ...this.owned.filter((d) => d > smallest && d < cutter)]) {
       // one that leaves nothing for the smallest to do is enough by itself

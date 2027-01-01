@@ -57,17 +57,19 @@ test('where the roughing never fitted the billet is known to stand, and where it
 
 test('what the passes ahead say nothing certain about is not called standing, nor relied on as gone', () => {
   const ask = (earlier) => standingStock({ mesh: MESH, tool: MILL, earlier, top: 15 });
+  const known = ({ missed }) => missed?.(35, 25.15, 6) ?? 0;
   // held to a region: it may have been anywhere
   const held = ask([{ ...ROUGH, regions: { include: [{ loops: [rectLoop(0, 0, 10, 10)] }] } }]);
   assert.eq(held.at(5, 25), 15, 'not relied on');
   // an outline cut ahead of it may have gone down the channel
   const unknown = ask([ROUGH, { type: 'contour2d', tool: { ...MILL, diameter: 6 }, params: {} }]);
-  assert.eq(unknown.missed(35, 25.15, 6), 0);
-  assert.eq(ask(null).missed(35, 25.15, 6), 0, 'and with no word about what ran before');
+  assert.eq(known(unknown), 0);
+  assert.eq(known(ask(null)), 0, 'and with no word about what ran before');
   assert.eq(ask([{ ...ROUGH, enabled: false }]).at(5, 25), 15, 'an operation that is switched off cleared nothing');
   // a smaller cutter sent after it has been down there
   const rest = ask([ROUGH, { type: 'clear2d', tool: { ...MILL, diameter: 8 }, params: { stockToLeave: 0.3 } }]);
-  assert.eq(rest.missed(35, 25.15, 6), 0, 'but for what it leaves on the walls');
+  assert.eq(known(rest), 0, 'but for what it leaves on the walls');
+  assert.ok(known(ask([ROUGH])) >= 8);
 });
 
 test('a pass over the floors leaves a channel the roughing never got into to a clearing pass, and says so', () => {

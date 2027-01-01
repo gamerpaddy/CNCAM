@@ -12,6 +12,7 @@
 // toolpath, which whoever plans this pass has not got.
 
 import { createDropCutter } from '../geom/drop-cutter.js';
+import { eachMove, OP, FEED } from './cl.js';
 import { plural } from './text.js';
 
 /** The roughing that goes over the whole part. A pocketing pass stays in the pockets. */
@@ -77,16 +78,15 @@ function loweredBy(mesh, r, ops, slack = () => 0) {
  * @param earlier the passes ahead of it, `[{ type, tool, params, regions, enabled }]`, or
  *   null when they are not known
  * @param top how high the billet stands at most
- * @returns `{ at, missed, leftAt }`:
+ * @returns `{ at, missed, missedOver }`:
  *   `at(x, y)` how high the metal may stand under the cutter there, the steps of a slope
  *   aside: `top` where none of them is known to have been, which is everywhere when one
  *   was held to a region;
- *   `missed(x, y, z)` how much stands over `z` that none of them can have taken, mm, and
- *   0 wherever that is not known for certain. What an allowance leaves along a wall is
- *   not missed;
- *   `leftAt(leftover)` the same for a pass that leaves such ground to another, as a
- *   `(x, y, z) => boolean` that may be asked everywhere: whether more stands there than
- *   the steps of `leftover` mm the pass expects
+ *   `missed(x, y, z, care)` how much stands over `z` that none of them can have taken, mm,
+ *   and 0 wherever that is not known for certain or is no more than `care`, which saves
+ *   most of the asking. What an allowance leaves along a wall is
+ *   not missed. null where nothing at all can be said of it;
+ *   `missedOver(x, y, z)` the same for a point of the ground instead of a cutter over it
  */
 export function standingStock({ mesh, tool, earlier, top }) {
   const r = tool.diameter / 2;
@@ -97,103 +97,138 @@ export function standingStock({ mesh, tool, earlier, top }) {
   const at = (x, y) => (lowest ? Math.min(top, lowest(x, y)) : top);
 
   const accounted = roughs.length > 0 && before.every((op) => SKIMS.has(op.type) || TAKES_ALL_IT_FITS.has(op.type));
-  let been = null;
-  const missed = (x, y, z) => {
-    if (!accounted || !(top > z)) return 0;
-    been ??= loweredBy(mesh, r, before.filter((op) => TAKES_ALL_IT_FITS.has(op.type)),
-      (op) => 1.5 * allowanceOf(op) + 0.1);
-    return Math.max(0, Math.min(top, been(x, y, z)) - z);
-  };
-  const leftAt = (leftover) => {
-    if (!accounted) return () => false;
-    const cell = r / 6;
-    const answers = new Map();
-    return (x, y, z) => {
-      const [i, j] = [Math.round(x / cell), Math.round(y / cell)];
-      const key = `${i},${j},${Math.round(z * 100)}`;
-      let answer = answers.get(key);
-      if (answer === undefined) {
-        answer = missed(i * cell, j * cell, z) > leftover + r / 2;
-        answers.set(key, answer);
-      }
-      return answer;
+  const passes = before.filter((op) => TAKES_ALL_IT_FITS.has(op.type));
+  const over = (radius, slack) => {
+    let been = null;
+    return (x, y, z, care = 0) => {
+      if (!(top > z + care)) return 0;
+      been ??= loweredBy(mesh, radius, passes, slack);
+      const mm = Math.min(top, been(x, y, z + care)) - z;
+      return mm > care ? mm : 0;
     };
   };
-  return { at, missed, leftAt };
+  return {
+    at,
+    missed: accounted ? over(r, (op) => 1.5 * allowanceOf(op) + 0.1) : null,
+    missedOver: accounted ? over(0, allowanceOf) : null,
+  };
+}
+
+/** How much of a cutter's radius apart the ground is asked about, to see how far a place goes. */
+const ASKED = 1 / 3;
+/** A place is no longer followed past this many of those. */
+const MOST_ASKED = 20_000;
+
+/**
+ * The places the roughing never got into, by more than the steps a pass expects of it and
+ * half the radius of its cutter.
+ *
+ * Places longer than the cutter is wide, that is. What stands in an inside corner is met
+ * by a part of its edge for a moment, and every finishing pass does that. Whether a cutter
+ * is in one is asked where it stands, to the micron: in a channel as wide as itself it has
+ * three tenths of a millimetre to stand in. How far the place goes is asked of the ground,
+ * a few points to the cutter, and only once there is one.
+ *
+ * @param standing see standingStock
+ * @param options.ground (x, y) => how high the part is there, −∞ beside it
+ * @param options.bottom how deep the pass goes
+ * @param options.leftover the steps it expects, mm
+ * @returns `{ at(x, y, z), found }` — `at` the place a cutter at that height is in, as
+ *   `{ long, deep }`, or null; `found` the ones that were asked about so far
+ */
+export function missedPlaces(standing, {
+  ground, bottom, leftover, tool,
+}) {
+  const found = new Set();
+  if (!standing?.missed) return { at: () => null, found };
+  const r = tool.diameter / 2;
+  const most = leftover + r / 2;
+  const h = r * ASKED;
+  const asked = new Map();
+  const nodeAt = (i, j) => {
+    const key = `${i},${j}`;
+    let node = asked.get(key);
+    if (!node) {
+      const z = Math.max(bottom, ground(i * h, j * h));
+      asked.set(key, node = { i, j, over: standing.missedOver(i * h, j * h, z, most), place: null });
+    }
+    return node;
+  };
+  const placeOf = (start) => {
+    if (start.place) return start.place;
+    const place = { long: 0, deep: 0 };
+    const box = [start.i, start.j, start.i, start.j];
+    const open = [start];
+    start.place = place;
+    for (let n = 0; n < open.length && n < MOST_ASKED; n++) {
+      const { i, j, over } = open[n];
+      place.deep = Math.max(place.deep, over);
+      box[0] = Math.min(box[0], i); box[1] = Math.min(box[1], j);
+      box[2] = Math.max(box[2], i); box[3] = Math.max(box[3], j);
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const next = nodeAt(i + di, j + dj);
+        if (next.over > 0 && !next.place) { next.place = place; open.push(next); }
+      }
+    }
+    place.long = Math.hypot(box[2] - box[0] + 1, box[3] - box[1] + 1) * h;
+    return place;
+  };
+  return {
+    found,
+    at: (x, y, z) => {
+      // the ground is asked first: its answers are kept, and nearly all of them are no
+      const [i, j] = [Math.round(x / h), Math.round(y / h)];
+      for (const [di, dj] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const node = nodeAt(i + di, j + dj);
+        if (!(node.over > 0)) continue;
+        const place = placeOf(node);
+        if (place.long <= tool.diameter) continue;
+        if (!(standing.missed(x, y, z, most) > 0)) return null;
+        found.add(place);
+        return place;
+      }
+      return null;
+    },
+  };
 }
 
 /**
- * Say so when a finishing pass runs into ground the roughing never got to, which it
- * then takes at its full height and the full width of its cutter — or, where the pass
- * leaves that ground alone, that somebody else has to cut it.
+ * Say so when a finishing pass ran into ground the roughing never got to, which it takes
+ * at its full height and the full width of its cutter — or, where the pass left such
+ * ground alone (`leaves`), that somebody else has to cut it.
  *
- * A place longer than the cutter is wide, that is. What stands in an inside corner is
- * met by a part of its edge for a moment, and every finishing pass does that.
- *
- * @param standing see standingStock
- * @param survey the surface the pass is over, see surface-passes.js surveySurface
- * @param options.finishing the mark of the nodes it cuts
- * @param options.leftover the steps it expects, mm
- * @param options.leaves (x, y) => the height of the floor where the pass left it out for
- *   that reason, and null where it did not
+ * @param cl the path, while it is being built
+ * @param missed see missedPlaces
  */
-export function noteMissed(cl, standing, survey, {
-  finishing, leftover, tool, leaves = null,
-}) {
-  if (!standing) return;
-  const { nx, ny, x0, y0, h, z, doing } = survey;
-  const r = tool.diameter / 2;
-  const every = Math.max(1, Math.round(r / 2 / h));
-  const cols = Math.ceil(nx / every);
-  const rows = Math.ceil(ny / every);
-  const over = new Float32Array(cols * rows);
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const k = j * every * nx + i * every;
-      const [x, y] = [x0 + i * every * h, y0 + j * every * h];
-      const floor = leaves ? leaves(x, y) : doing[k] === finishing ? z[k] : null;
-      if (floor === null) continue;
-      const mm = standing.missed(x, y, floor);
-      if (mm > leftover + r / 2) over[j * cols + i] = mm;
-    }
+export function noteMissed(cl, missed, { tool, leaves = false }) {
+  if (!leaves) {
+    // what it cuts, and not what it might have
+    const every = tool.diameter / 4;
+    let last = null;
+    cl.flushMerged();
+    eachMove({ moves: cl.data, count: cl.count }, (op, x, y, z, i, j, k, feed) => {
+      if (last && op === OP.LINE && feed !== FEED.RAPID) {
+        const steps = Math.max(1, Math.ceil(Math.hypot(x - last[0], y - last[1]) / every));
+        for (let n = 1; n <= steps; n++) {
+          const t = n / steps;
+          missed.at(last[0] + (x - last[0]) * t, last[1] + (y - last[1]) * t, last[2] + (z - last[2]) * t);
+        }
+      }
+      last = [x, y, z];
+    });
   }
-  let places = 0;
-  let longest = 0;
-  let most = 0;
-  for (let k = 0; k < over.length; k++) {
-    if (!(over[k] > 0)) continue;
-    let deep = 0;
-    const box = [cols, rows, -1, -1];
-    const open = [k];
-    while (open.length) {
-      const at = open.pop();
-      if (!(over[at] > 0)) continue;
-      deep = Math.max(deep, over[at]);
-      over[at] = 0;
-      const i = at % cols;
-      const j = (at - i) / cols;
-      box[0] = Math.min(box[0], i); box[1] = Math.min(box[1], j);
-      box[2] = Math.max(box[2], i); box[3] = Math.max(box[3], j);
-      if (i > 0) open.push(at - 1);
-      if (i < cols - 1) open.push(at + 1);
-      if (j > 0) open.push(at - cols);
-      if (j < rows - 1) open.push(at + cols);
-    }
-    const long = Math.hypot(box[2] - box[0] + 1, box[3] - box[1] + 1) * every * h;
-    if (long <= tool.diameter && !leaves) continue;
-    places++;
-    longest = Math.max(longest, long);
-    most = Math.max(most, deep);
-  }
-  if (!places) return;
-  const where = `${plural(places, 'place')} of this surface`;
+  const places = [...missed.found];
+  if (!places.length) return;
+  const one = places.length === 1;
+  const where = `${plural(places.length, 'place')} of this surface`;
+  const most = Math.max(...places.map((p) => p.deep)).toFixed(1);
   if (leaves) {
-    cl.info(`${where} ${places === 1 ? 'is' : 'are'} left out, where the roughing before this never got in and `
-      + `up to ${most.toFixed(1)}mm of metal stands: that is for a clearing pass with a smaller cutter, with Rest machining on`);
+    cl.info(`${where} ${one ? 'is' : 'are'} left out, where the roughing before this never got in and up to `
+      + `${most}mm of metal stands: that is for a clearing pass with a smaller cutter, with Rest machining on`);
     return;
   }
-  cl.warn(`the roughing before this never got into ${where}, `
-    + `${places === 1 ? '' : 'the longest '}${Math.round(longest)}mm long: its cutter does not fit there, and up to `
-    + `${most.toFixed(1)}mm of metal is left for this pass to take in one go. Put a clearing pass with a smaller `
-    + 'cutter ahead of it, with Rest machining on');
+  cl.warn(`the roughing before this never got into ${where}, ${one ? '' : 'the longest '}`
+    + `${Math.round(Math.max(...places.map((p) => p.long)))}mm long: its cutter does not fit there, and up to ${most}mm of `
+    + 'metal is left for this pass to take in one go. Put a clearing pass with a smaller cutter ahead of it, with '
+    + 'Rest machining on');
 }
