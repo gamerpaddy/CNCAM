@@ -865,7 +865,7 @@ function boot() {
   window.cncam = ctx; // debug/testing handle (live reference)
 
   reportUncaughtErrors();
-  registerServiceWorker();
+  registerServiceWorker(ctx.pool);
   showBuildBadge();
 
   // Compile the engine in the workers now, while the user is opening a model
@@ -902,17 +902,30 @@ function reportUncaughtErrors() {
 /**
  * Register the cache-busting service worker (see sw.js).
  *
- * It fetches every module fresh from the network, so a push is visible on the
+ * It asks the network about every module, so a push is visible on the
  * next reload without a Ctrl-F5. `updateViaCache: 'none'` keeps the worker
  * script itself out of the HTTP cache; the path is resolved from this module's
  * URL so it works both at the site root and under a GitHub Pages project path.
  * It is a progressive enhancement — a browser without service workers, or the
  * file: protocol, simply loads as before.
+ *
+ * The page that brings it in was loaded without it, so it is told what that page and
+ * its workers are made of: the next visit then finds all of it there, with a network
+ * or without.
  */
-function registerServiceWorker() {
+function registerServiceWorker(pool) {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   const url = new URL('../../sw.js', import.meta.url);
-  navigator.serviceWorker.register(url, { updateViaCache: 'none' }).catch(() => {});
+  const first = !navigator.serviceWorker.controller;
+  navigator.serviceWorker.register(url, { updateViaCache: 'none' })
+    .then(async () => {
+      if (!first) return;
+      await pool.warm();
+      const [{ active }, engine] = await Promise.all([navigator.serviceWorker.ready, pool.run('loaded')]);
+      const loaded = performance.getEntriesByType('resource').map((entry) => entry.name);
+      active?.postMessage({ keep: [...new Set([location.href.split('#')[0], ...loaded, ...engine])] });
+    })
+    .catch(() => {});
 }
 
 /**

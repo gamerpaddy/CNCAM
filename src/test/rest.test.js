@@ -206,6 +206,27 @@ test('a pass repeated with rest machining on cuts next to nothing', () => {
     + `against ${plain.toFixed(0)}mm with it off — ${(100 * rest / plain).toFixed(0)}%`);
 });
 
+// "None fit a ⌀6mm tool, try a smaller cutter" sent somebody to buy one, and "the
+// keep-outs on the Regions tab" to a tab with nothing on it.
+test('a pass that finds its ground cleared says so, and not that its cutter is too large or kept out', () => {
+  for (const type of ['pocket', 'clear2d', 'adaptive']) {
+    const make = (regions, tool = BIG, mesh = block.mesh) => generateToolpath({
+      type, name: 'p', tool, mesh, stock: STOCK, params: { ...params, optimalLoad: 0.25, stepover: 0.4 }, regions,
+    });
+    const first = make(null);
+    const again = make({ include: [], avoid: [], before: [{ cl: { moves: first.moves, count: first.count }, tool: BIG }] });
+    const said = again.notes.filter((n) => n.level === 'warn').map((n) => n.text).join(' / ');
+    assert.ok(cutLength(again) < 0.02 * cutLength(first), `${type}: ${cutLength(again).toFixed(0)}mm`);
+    assert.ok(/the passes before it have already cleared all that/.test(said), `${type}: ${said}`);
+    assert.ok(!/smaller cutter|Regions tab/.test(said), `${type}: ${said}`);
+  }
+  // one that does not fit is too large whatever has been there before
+  const wide = { ...BIG, diameter: 26 };
+  const first = run(BIG);
+  const never = run(wide, { include: [], avoid: [], before: [{ cl: { moves: first.moves, count: first.count }, tool: BIG }] });
+  assert.ok(never.notes.some((n) => /none fit a ⌀26mm tool/.test(n.text)), never.notes.map((n) => n.text).join(' / '));
+});
+
 // The other half of the same change, and the half that costs a cutter rather
 // than an hour: what a *shaped* tool cleared is what it was wide at the height
 // being asked about, not what it is called. A ⌀6 ball whose tip passed 1mm below

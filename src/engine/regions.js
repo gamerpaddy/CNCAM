@@ -66,7 +66,8 @@ export function regionsActive(regions) {
  * and the wrong thing to say about a picked face — it sends somebody to the one
  * tab that is not the problem. A strategy that produced no motion asks this and
  * appends whatever comes back, so the Regions tab is named when it is the likely
- * cause and never claimed as the cause when there is no region at all.
+ * cause and never claimed as the cause when there is no region at all. What an
+ * earlier pass cleared is a region as well, and not one anybody finds on that tab.
  *
  * @returns a clause to append, or null when no region could be responsible
  */
@@ -77,12 +78,16 @@ export function regionRefusal(regions, radius = 0, tolerance = 0.01) {
     return 'the faces picked to machine have no footprint at all — pick a surface '
       + 'rather than an edge, or clear the picks to machine the whole part';
   }
+  const before = hasAny(regions.cleared) ? ', or the passes before it have cleared that already' : '';
   if (hasAny(regions.include)) {
     return 'it is also restricted to the faces picked on the Regions tab, which may '
-      + 'leave it nothing to do at these heights';
+      + `leave it nothing to do at these heights${before}`;
   }
-  return 'the keep-outs on the Regions tab — and any clamps in the setup — may be '
-    + 'covering all of it';
+  if (hasAny(regions.avoid)) {
+    return 'the keep-outs on the Regions tab — and any clamps in the setup — may be '
+      + `covering all of it${before}`;
+  }
+  return 'the passes before it have already cleared all that this cutter gets to';
 }
 
 /**

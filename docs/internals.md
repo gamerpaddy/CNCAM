@@ -754,6 +754,16 @@ The 2026-09 speed round found most of the waiting outside the engine:
   unchanged file with a 304. `sw.js` asks the network with `no-cache` rather
   than `no-store`: still never stale, but a reload re-validates instead of
   downloading the whole engine again for the page and each worker.
+* **…and asked once, all at once.** Every worker loads the engine for itself, so a
+  load was some 750 questions to the server, a round trip for each step down the
+  imports. `sw.js` now asks about each file once per opening, about all the files of
+  the last time together, and hands out its own copy when the answer is that nothing
+  changed. At a 150 ms round trip the workers are ready after 0.8 s instead of 2.5, and
+  one started after a Stop after 80 ms instead of 960. It found a hole in the promise
+  as well: Chrome gives a reloaded page its modules from memory while their `max-age`
+  lasts, ten minutes on GitHub Pages, and never asks the service worker. A reload
+  after a push ran the old page on the new engine. The copies say `no-cache`, so they
+  are asked for, and a worker started later gets the engine its page was opened with.
 * **Generating again only computes what changed.** The fingerprint the tree's
   "out of date" badge already trusted decides it, so an unchanged job
   regenerates in ~25ms instead of ~1.4s and a one-operation change waits for

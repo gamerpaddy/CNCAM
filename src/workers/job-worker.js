@@ -18,6 +18,11 @@ const jobs = {
     return { result: { pong: args?.value ?? null } };
   },
 
+  /** The files this worker is made of, for the copy that starts without a network: see sw.js. */
+  async loaded() {
+    return { result: [self.location.href, ...performance.getEntriesByType('resource').map((entry) => entry.name)] };
+  },
+
   async toolpath(args, ctx) {
     const cl = generateToolpath(args);
     ctx.progress(1);

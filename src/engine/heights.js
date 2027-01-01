@@ -244,8 +244,9 @@ export function stepsTooTallFor(leftover, tool) {
   const mm = (v) => Math.round(v * 1000) / 1000;
   return `the roughing before this leaves steps up to ${mm(leftover)}mm tall on the slopes, and `
     + `this pass meets each one whole where a slope is shallow — up to ${mm(leftover)}mm at once, `
-    + `with the ⌀${tool.diameter} cutter buried across its width. Rough with a stepdown and `
-    + `allowance that come to no more than ${mm(radius)}mm, half this cutter, before finishing with it.`;
+    + `with the ⌀${tool.diameter} cutter buried across its width. Rough in lower steps first: the stepdown, `
+    + `or in an adaptive pass the intermediate levels, and the allowance on top of it to come to no more than ${mm(radius)}mm, `
+    + 'half this cutter.';
 }
 
 /**

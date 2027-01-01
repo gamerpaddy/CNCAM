@@ -438,9 +438,10 @@ Open the address the server prints, for example `http://localhost:8500`. That is
 the whole install.
 
 The build stamp in the bottom-right corner tells you which build you are looking
-at. On the deployed site a service worker (`sw.js`) fetches every module fresh
-from the network, so a push shows up on the next reload without a Ctrl-F5. If you
-develop against this repo, enable the hook that stamps the build on each commit:
+at. On the deployed site a service worker (`sw.js`) asks about every module each
+time the page is opened, so a push shows up on the next reload without a Ctrl-F5.
+It keeps what it gets: once it has been opened, the app opens without a network too.
+If you develop against this repo, enable the hook that stamps the build on each commit:
 
 ```bash
 git config core.hooksPath .githooks

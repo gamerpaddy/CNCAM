@@ -101,3 +101,4 @@ import './faces-rounded.test.js';
 import './selection.test.js';
 import './export-safety.test.js';
 import './guided.test.js';
+import './service-worker.test.js';

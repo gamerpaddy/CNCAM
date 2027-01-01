@@ -585,7 +585,8 @@ export function describeIntent(op, tool) {
         + `${p.leadAngle ?? 0}° of lead and at most ${p.maxTilt ?? 35}° from vertical — in `
         + `${({concentric:'concentric passes',spiral:'a continuous spiral',radial:'radial spokes'}[p.pattern] ?? `${p.angleDeg ?? 0}° passes`)} ${mm((p.stepover ?? 0.1) * (tool?.diameter ?? 6))} apart.`;
     case 'waterline':
-      return `Finishes the walls with ${cutter} in level contours ${mm(p.stepdown ?? 0.25)} apart, `
+      return `Finishes the walls with ${cutter} in level contours ${mm(p.stepdown ?? 0.25)} apart`
+        + `${p.cuspHeight > 0 ? `, and closer on a slope, so that no ridge over ${Math.round(p.cuspHeight * 1000) / 1000}mm is left there` : ''}, `
         + `from Z${p.topZ} down to Z${p.bottomZ}.`;
     case 'turnFace':
       return `Faces the end of the bar from Z${p.topZ} back to Z${p.bottomZ}, `

@@ -10,15 +10,18 @@
 
 const isNode = typeof process !== 'undefined' && process.versions?.node;
 
-export async function loadSampleBuffer(name) {
+export const loadSampleBuffer = (name) => loadRepoFile(`samples/${name}`);
+
+/** Any file of the repository, by its path in it. */
+export async function loadRepoFile(name) {
+  const url = new URL(`../../${name}`, import.meta.url);
   if (isNode) {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
-    const path = fileURLToPath(new URL(`../../samples/${name}`, import.meta.url));
-    const buf = readFileSync(path);
+    const buf = readFileSync(fileURLToPath(url));
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   }
-  const response = await fetch(new URL(`../../samples/${name}`, import.meta.url));
-  if (!response.ok) throw new Error(`could not load sample ${name}: ${response.status}`);
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`could not load ${name}: ${response.status}`);
   return response.arrayBuffer();
 }

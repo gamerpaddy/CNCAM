@@ -158,11 +158,14 @@ export function generatePocket({
   }
   if (cutAnything) ramps.report(cl, params.rampAngle ?? 0);
   if (!cutAnything) {
-    // "nothing here" and "nothing this tool can reach" are very different
-    // problems, and only one of them is fixed by picking a smaller cutter
-    cl.warn(sawRegion
-      ? `pocket found regions but none fit a ⌀${tool.diameter}mm tool — try a smaller cutter`
-      : 'pocket found no enclosed region to clear — pick the pocket floor face, or use Z-level clearing');
+    // "nothing here", "nothing this tool can reach" and "nothing left" are very
+    // different problems, and only one of them is fixed by picking a smaller cutter
+    const fits = levels.some((level) => level.area.length > 0);
+    cl.warn(fits && regions?.cleared?.length > 0
+      ? `pocket has nothing left to cut — the passes before it have already cleared all that a ⌀${tool.diameter}mm tool gets to`
+      : sawRegion
+        ? `pocket found regions but none fit a ⌀${tool.diameter}mm tool — try a smaller cutter`
+        : 'pocket found no enclosed region to clear — pick the pocket floor face, or use Z-level clearing');
   }
   if (cutAnything && asked > step + 1e-9) {
     cl.info(`stepped ${(step / tool.diameter).toFixed(2)}×D rather than the `
