@@ -15,7 +15,8 @@ import { createLevelContours } from '../geom/level-contours.js';
 import { loopArea } from '../geom/clipper.js';
 import { computeBounds } from '../geom/mesh.js';
 import {
-  makeBoss, makeBox, makeIslandPocket, makeMushroom, makePocketBlock, makeRamp, makeRoundedBox, makeTwoPockets,
+  makeBoss, makeBox, makeIslandPocket, makeMushroom, makePocketBlock, makeRamp, makeRevolved, makeRoundedBox,
+  makeTwoPockets,
 } from './fixtures.js';
 
 const BALL = {
@@ -197,6 +198,30 @@ test('the slope gets its cusp and the walls beside it are not cut again for it',
   assert.ok(worst <= needs * 1.01, `${worst.toFixed(3)}mm between passes on a slope that needs ${needs.toFixed(3)}`);
   assert.ok(wall.length * 3 < slope.length, `${wall.length} laps of the wall to ${slope.length} passes of the slope`);
   assert.ok(Math.max(...gaps(wall)) <= 1 + 1e-6, 'and those no more than the stepdown apart');
+});
+
+test('a coarser cusp is never more to cut, whatever the roughing left', () => {
+  // A roughing pass in steps of 2.4mm leaves stairs on this cone, which are taken 0.3 at
+  // a time whatever the cusp. Laps planned for the slope alone were halved for the stairs
+  // to a hair over that, and halved again: twice as many as at a finer cusp.
+  const cone = makeRevolved([[0, 0], [20, 0], [8, 24], [0, 24]], 48);
+  const wide = { ...FLAT, diameter: 12 };
+  const { min, max } = computeBounds(cone.positions);
+  const stock = { min: [min[0] - 3, min[1] - 3, min[2]], max: [max[0] + 3, max[1] + 3, max[2] + 1] };
+  const at = { stock, modelBounds: { min, max } };
+  const earlier = [{ type: 'adaptive', tool: wide, params: { ...defaultParamsFor('adaptive', { ...at, tool: wide }), stepUp: 0.2 } }];
+  const lengthAt = (cuspHeight) => {
+    const params = { ...defaultParamsFor('waterline', { ...at, tool: BALL }), cuspHeight };
+    const cl = generateToolpath({ type: 'waterline', name: 'w', tool: BALL, mesh: cone, stock, params, earlier });
+    return lengthByLevel(cl).reduce((sum, [, length]) => sum + length, 0);
+  };
+  const lengths = [0.01, 0.015, 0.02, 0.03].map(lengthAt);
+  for (let i = 1; i < lengths.length; i++) {
+    assert.ok(lengths[i] < lengths[i - 1] * 1.03, `cut at each cusp, mm: ${lengths.map((l) => l.toFixed(0)).join(', ')}`);
+  }
+  // all round it at every 0.3mm: a quarter again for the ladder not coming out even
+  const once = 24 / 0.3 * 2 * Math.PI * 16;
+  assert.ok(lengths[0] < once * 1.25, `${lengths[0].toFixed(0)}mm where ${once.toFixed(0)} would be all of it`);
 });
 
 test('a waterline saved before it knew of a cusp is stepped down evenly, as it was', () => {

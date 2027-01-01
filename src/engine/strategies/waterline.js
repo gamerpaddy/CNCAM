@@ -194,16 +194,21 @@ export function stepFor(slope, rounding, cusp) {
  * beside it: between two floors the depth is shared out evenly. How many laps that
  * is, is chosen for the part — halving is coarse, and a ramp that needs 0.22 steps
  * should be under laps 0.88 apart and not 1.0, which would halve to 0.125 there. So
- * every number of laps up to twice the fewest is tried against the ground there is,
- * weighed by its area.
+ * every number of laps up to twice the fewest is tried against the rings there are at
+ * a few heights, with everything that makes them step down lighter. Weighed by the
+ * slope of the ground alone it did not know of the stairs a roughing pass leaves, and
+ * a cone at a cusp of 0.02 took two thirds longer than at 0.015: the best step for the
+ * slope, halved for the stairs, came out a hair over what they need and was halved again.
  *
  * @param light the step for ground the roughing did not get to, and
  * @param thickAt (z) => whether a full lap at z meets any
+ * @param lengthAt (z) => (over) => how long the rings at that height are together, mm, as
+ *   far as their ground needs a finer step than `over`
  * @returns [{ z, over }] highest first; `over` is how coarse a step the ground has
  *   to need finer than to be cut at this height — Infinity for a full lap
  */
 function planLevels({
-  mesh, tool, topZ, floorZ, most, cusp, lift, light, thickAt,
+  mesh, tool, topZ, floorZ, most, cusp, lift, light, thickAt, lengthAt,
 }) {
   const rounding = roundingOf(tool);
   const r = cuttingRadiusOf(tool);
@@ -225,19 +230,12 @@ function planLevels({
     for (const g of ground) {
       const share = Math.min(top, g.hi) - Math.max(bottom, g.lo);
       if (!(share > 0) && !(g.hi - g.lo < 1e-9 && g.lo <= top && g.lo >= bottom)) continue;
-      here.push({ ...g, area: g.hi - g.lo > 1e-9 ? (g.area * share) / (g.hi - g.lo) : g.area });
+      here.push(g);
       if (g.step < finest) finest = g.step;
     }
     const fewest = Math.max(1, Math.ceil(height / most - 1e-9));
     if (!(fewest <= MAX_DEPTH_PASSES)) depthPasses(top, bottom, most);   // which says why not
-    let count = fewest;
-    let least = Infinity;
-    for (let n = fewest; n <= Math.max(fewest, Math.min(2 * fewest, 2000)); n++) {
-      const step = height / n;
-      let length = 0;
-      for (const { area, step: needs } of here) length += area / laddered(step, needs);
-      if (length < least - 1e-9) { least = length; count = n; }
-    }
+    const count = lapsFor(height, fewest, Math.min(finest, light), sampled(top, bottom, most).map(lengthAt));
     const step = height / count;
     // what is the finest anything needs near each height, so that a level nothing
     // needs is not worked out at all
@@ -272,16 +270,41 @@ function planLevels({
   return levels;
 }
 
-/** `step` halved until it is no more than `needs`. */
-function laddered(step, needs) {
-  let h = step;
-  for (let k = 0; k < HALVINGS && h > needs * 1.001; k++) h /= 2;
-  return h;
+/** At how many heights, at most, the rings between two floors are looked at to plan their laps. */
+const LOOKS = 24;
+
+/** Heights to look at between two floors: one for each full lap there has to be, as far as LOOKS go. */
+function sampled(top, bottom, most) {
+  const n = Math.max(1, Math.min(LOOKS, Math.ceil((top - bottom) / most)));
+  return Array.from({ length: n }, (_, i) => top - ((i + 0.5) * (top - bottom)) / n);
+}
+
+/**
+ * How many full laps to go down `height` in, for the least to cut: from the fewest to
+ * twice as many, which is what halving comes to.
+ *
+ * @param finest no ground needs a finer step than this
+ * @param rings what `lengthAt` says at each height looked at
+ */
+function lapsFor(height, fewest, finest, rings) {
+  let count = fewest;
+  let least = Infinity;
+  for (let n = fewest; n <= Math.max(fewest, Math.min(2 * fewest, 2000)); n++) {
+    const step = height / n;
+    let length = 0;
+    for (const needing of rings) {
+      length += needing(Infinity) / step;
+      let over = step;
+      for (let k = 0; k < HALVINGS && over > finest * 1.001; k++, over /= 2) length += needing(over) / over;
+    }
+    if (length < least - 1e-9) { least = length; count = n; }
+  }
+  return count;
 }
 
 /**
  * The ground a waterline is answerable for: per triangle, the heights the tip is
- * at when the cutter is on it, how much of it there is and the step it needs.
+ * at when the cutter is on it and the step it needs.
  */
 function slopesOf({ positions: p, indices }, rounding, cusp) {
   const out = [];
@@ -298,7 +321,6 @@ function slopesOf({ positions: p, indices }, rounding, cusp) {
     out.push({
       lo: Math.min(p[a + 2], p[b + 2], p[c + 2]) - below,
       hi: Math.max(p[a + 2], p[b + 2], p[c + 2]) - below,
-      area: len / 2,
       step: stepFor(Math.acos(Math.min(1, flat)), rounding, cusp),
     });
   }
@@ -345,19 +367,7 @@ export function generateWaterline({
   const light = Math.max(EVEN_STEP, UNROUGHED_STEP_D * tool.diameter);
   const thick = standingBeside(mesh, tool, earlier);
   const roughed = (earlier ?? []).some((op) => op.enabled !== false && ROUGHS.has(op.type));
-  const plan = cusp > 0
-    ? planLevels({
-      mesh, tool, cusp, topZ: params.topZ, floorZ,
-      most: roughed ? stepdown : Math.min(stepdown, light),
-      light,
-      thickAt: (z) => contours.at(z).some((loop) => anyPoint(loop, (x, y, nx, ny) => thick(x, y, nx, ny, z))),
-      // the least a cutter may stand over a floor and have the floor not hold it up
-      lift: stockToLeave + SKIN + 0.001,
-    })
-    : depthPasses(params.topZ, floorZ, stepdown).map((z) => ({ z, over: Infinity }));
-
   const rounding = roundingOf(tool);
-  const needs = (slope) => stepFor(slope, rounding, cusp);
   // how far a stretch nobody needs may be cut anyway, rather than lifted over: as
   // far as the cutter gets in the time the lift takes, most of which is feeding
   // back down through the entry gap
@@ -365,26 +375,45 @@ export function generateWaterline({
     cut: params.feedCut || tool.feedCut || 600, plunge: params.feedPlunge || tool.feedPlunge || 200,
   };
   const worthLifting = Math.max(2, (HOP_SECONDS + (entryGapOf(params) * 60) / feeds.plunge) * (feeds.cut / 60));
+  const ground = {
+    needs: (slope) => stepFor(slope, rounding, cusp), chord: Math.sqrt(8 * rounding * cusp), rounding, contours, thick, light,
+  };
+  // the rings of a level, and each of them as the pieces the regions leave of it
+  const ringsAt = (z) => {
+    const loops = contours.at(z);
+    return loops.map((loop) => {
+      const { closed, open } = applyRegionsToPaths([loop], regions, { radius: r, tolerance, z });
+      return {
+        loop,
+        pieces: [
+          ...closed.map((path) => ({ path, closed: true })),
+          ...open.map((path) => ({ path: metalOnLeft(path, loops), closed: false })),
+        ],
+      };
+    });
+  };
+  const plan = cusp > 0
+    ? planLevels({
+      mesh, tool, cusp, topZ: params.topZ, floorZ,
+      most: roughed ? stepdown : Math.min(stepdown, light),
+      light,
+      thickAt: (z) => contours.at(z).some((loop) => anyPoint(loop, (x, y, nx, ny) => thick(x, y, nx, ny, z))),
+      lengthAt: (z) => {
+        const rings = ringsAt(z).flatMap(({ pieces }) => pieces).map((piece) => stepsAlong(piece, z, Infinity, ground, 1.5));
+        return (over) => rings.reduce((sum, ring) => sum + lengthNeeding(ring, over, worthLifting), 0);
+      },
+      // the least a cutter may stand over a floor and have the floor not hold it up
+      lift: stockToLeave + SKIN + 0.001,
+    })
+    : depthPasses(params.topZ, floorZ, stepdown).map((z) => ({ z, over: Infinity }));
 
   const levels = [];
   for (const { z, over } of plan) {
-    const loops = contours.at(z);
-    if (loops.length === 0) continue;
-    const rings = [];
-    for (const loop of loops) {
-      const { closed, open } = applyRegionsToPaths([loop], regions, { radius: r, tolerance, z });
-      let pieces = [
-        ...closed.map((path) => ({ path, closed: true })),
-        ...open.map((path) => ({ path: metalOnLeft(path, loops), closed: false })),
-      ];
-      if (over < Infinity) {
-        pieces = pieces.flatMap((piece) => stretches(piece, {
-          over, needs, chord: Math.sqrt(8 * rounding * cusp), rounding, z, contours, worthLifting, thick, light,
-        }));
-      }
-      rings.push({ z, loop, pieces, box: boxOf(loop) });
-    }
-    levels.push({ z, region: loops, rings });
+    const rings = ringsAt(z).map(({ loop, pieces }) => ({
+      z, loop, box: boxOf(loop),
+      pieces: over < Infinity ? pieces.flatMap((piece) => stretches(stepsAlong(piece, z, over, ground), over, worthLifting)) : pieces,
+    }));
+    if (rings.length) levels.push({ z, region: rings.map(({ loop }) => loop), rings });
   }
 
   // Leads left off because they would have swung into the part or a clamp — see
@@ -591,8 +620,8 @@ function anyPoint(loop, ask) {
 const HOP_SECONDS = 0.6;
 
 /**
- * The stretches of a ring that need a level here: where the ground is such that a
- * step of `over` leaves more than the cusp asked for.
+ * How fine a step the ground needs all along a ring at `z`, as `{ pts, closed, along, step }`:
+ * for each point how far along the ring it is and the step there, Infinity where any will do.
  *
  * What the cutter stands on is asked of the drop cutter, at the ring and a pass's
  * width up the slope from it, and what counts is how far the *touch* moves between
@@ -603,67 +632,89 @@ const HOP_SECONDS = 0.6;
  * between, and the arithmetic of two circles says how: the cusp between passes is
  * less by exactly the share the touch moves of what the cutter does, so the step may
  * be more by the root of it — and less in a hollow, where the touch moves further.
+ *
+ * @param over nobody asks about a step coarser than this, so it is not worked out further
+ * @param every looked at this far apart, mm, and no nearer
  */
-function stretches({ path, closed }, {
-  over, needs, chord, rounding, z, contours, worthLifting, thick, light,
-}) {
+function stepsAlong({ path, closed }, z, over, {
+  needs, chord, rounding, contours, thick, light,
+}, every = 0) {
   const pts = dense(path, closed);
   const n = pts.length / 2;
-  if (n < 2) return [];
   const { height, sink } = contours;
-  if (!height) return [{ path, closed }];
-  const wanted = new Uint8Array(n);
   const along = new Float64Array(n + 1);
+  const steps = new Float64Array(n).fill(height ? Infinity : 0);
+  let last = -Infinity;
   for (let i = 0; i < n; i++) {
+    const j = i + 1 < n ? i + 1 : 0;
+    const x = pts[i * 2];
+    const y = pts[i * 2 + 1];
+    along[i + 1] = along[i] + Math.hypot(pts[j * 2] - x, pts[j * 2 + 1] - y);
+    if (!height || n < 2) continue;
+    if (along[i] - last < every) { steps[i] = steps[i - 1]; continue; }
+    last = along[i];
     const a = closed ? (i + n - 1) % n : Math.max(0, i - 1);
-    const b = closed ? (i + 1) % n : Math.min(n - 1, i + 1);
+    const b = closed ? j : Math.min(n - 1, i + 1);
     const tx = pts[b * 2] - pts[a * 2];
     const ty = pts[b * 2 + 1] - pts[a * 2 + 1];
     const len = Math.hypot(tx, ty) || 1;
     const nx = -ty / len;                    // into the metal, which is on the left
     const ny = tx / len;
-    const x = pts[i * 2];
-    const y = pts[i * 2 + 1];
     const slopeAt = (e) => {
       const low = height(x + nx * (e - 0.02), y + ny * (e - 0.02));
       const high = height(x + nx * (e + 0.02), y + ny * (e + 0.02));
       return [Math.atan((high - low) / 0.04), (high + low) / 2];
     };
     const [slope, z0] = slopeAt(0.03);
-    if (z0 > z - sink - 0.02) {
-      let step = needs(slope);
-      if (step * 1.001 < over && rounding > 0) {
-        const e = Math.max(0.05, chord * Math.cos(slope));
-        const [up, z1] = slopeAt(0.03 + e);
-        const cut = Math.hypot(e, z1 - z0);
-        const moved = Math.hypot(e + rounding * (Math.sin(up) - Math.sin(slope)),
-          z1 - z0 - rounding * (Math.cos(up) - Math.cos(slope)));
-        step /= Math.sqrt(Math.max(1e-6, moved / cut));
-      }
-      if (step > light && over > light * 1.001 && thick(x, y, nx, ny, z)) step = light;
-      wanted[i] = step * 1.001 < over ? 1 : 0;
+    if (!(z0 > z - sink - 0.02)) continue;
+    let step = needs(slope);
+    if (step * 1.001 < over && rounding > 0) {
+      const e = Math.max(0.05, chord * Math.cos(slope));
+      const [up, z1] = slopeAt(0.03 + e);
+      const cut = Math.hypot(e, z1 - z0);
+      const moved = Math.hypot(e + rounding * (Math.sin(up) - Math.sin(slope)),
+        z1 - z0 - rounding * (Math.cos(up) - Math.cos(slope)));
+      step /= Math.sqrt(Math.max(1e-6, moved / cut));
     }
-    const j = i + 1 < n ? i + 1 : 0;
-    along[i + 1] = along[i] + Math.hypot(pts[j * 2] - x, pts[j * 2 + 1] - y);
+    if (step > light && over > light * 1.001 && thick(x, y, nx, ny, z)) step = light;
+    steps[i] = step;
   }
-  return runsOf(wanted, along, closed, worthLifting).map((run) => {
-    if (run === null) return { path: pts, closed: true };
+  return { pts, closed, along, steps };
+}
+
+/** The stretches of a ring where a step of `over` is too coarse. */
+function stretches({ pts, closed, along, steps }, over, worthLifting) {
+  const n = steps.length;
+  if (n < 2) return [];
+  return runsOf(steps, over, along, closed, worthLifting).map((run) => {
+    if (run === null) return { path: pts, closed };
     const out = [];
     for (let i = run[0]; i <= run[1]; i++) out.push(pts[(i % n) * 2], pts[(i % n) * 2 + 1]);
     return { path: out, closed: false };
   });
 }
 
+/** How long those stretches are together, mm. Getting to each is next to nothing: they lie one under another. */
+function lengthNeeding({ closed, along, steps }, over, worthLifting) {
+  const n = steps.length;
+  const whole = along[closed ? n : n - 1];
+  if (over === Infinity || n < 2) return whole;
+  const at = (i) => along[i % n] + (i >= n ? along[n] : 0);
+  return runsOf(steps, over, along, closed, worthLifting)
+    .reduce((sum, run) => sum + (run === null ? whole : at(run[1]) - at(run[0])), 0);
+}
+
 /** A stretch shorter than this is a stray point and not ground, mm. */
 const SHORTEST = 1;
 
 /**
- * Runs of wanted points as [first, last] — `last` past the end where one goes round
- * the start of a ring — with the gaps not worth a lift closed; [null] when that is
- * the whole ring.
+ * Runs of the points that need a finer step than `over` as [first, last] — `last` past
+ * the end where one goes round the start of a ring — with the gaps not worth a lift
+ * closed; [null] when that is the whole ring.
  */
-function runsOf(wanted, along, closed, gapWorth) {
-  const n = wanted.length;
+function runsOf(steps, over, along, closed, gapWorth) {
+  const n = steps.length;
+  const wanted = steps.map((step) => (step * 1.001 < over ? 1 : 0));
   const total = along[n];
   const at = (i) => along[i % n] + (i >= n ? total : 0);
   let start = 0;
